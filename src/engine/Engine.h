@@ -204,6 +204,10 @@ class Engine {
   // One UI producer; latest-state mailbox. Clearing is independent of the command queue.
   void set_performance_macro(const PerformanceMacroRequest& request);
   bool performance_macro_busy() const { return macro_audible_.load(std::memory_order_acquire); }
+  enum class FillResult : uint8_t { Idle, Playing, Finished, Empty, Timing, Unsupported, Stale, Stopped, Exporting };
+  struct FillStatus { int row = -1; uint8_t mask = 0; FillResult result = FillResult::Idle; };
+  FillStatus fill_status() const;
+  uint32_t fill_missed_notes() const { return fill_missed_.load(std::memory_order_relaxed); }
   bool stop_music_capture(uint64_t take) { return music_capture_->request_end(take, false); }
   bool cancel_music_capture(uint64_t take) { return music_capture_->request_end(take, true); }
   MusicCaptureInfo music_capture_info(uint64_t take) const { return music_capture_->info(take); }
@@ -326,6 +330,7 @@ class Engine {
     float send_add[3] = {};    // kit slot sends (chorus, delay, reverb), added to the track's
     int choke = 0;
     uint64_t session_run = 0, session_occurrence = 0;
+    bool fill_source = false;
     bool arp_source = false;  // includes its release/cut tail; keeps modulation RNG independent
     bool sequenced = false;   // live and audition voices never belong to a playback handoff
     bool audition_sound = false;  // tagged through a voice's release or reuse of contaminated state
@@ -348,7 +353,8 @@ class Engine {
   void schedule_track(int track, double t0, double t1, double tps);
   void start_note(int track, const Note& n, double tps, const SnapClip& source, uint64_t run = 0);
   void start_voice(Voice& v, int track, const Note& n, int64_t gate, bool legato, int zone = -1,
-                   const SnapClip* source = nullptr, bool arp_generated = false, bool audition = false);
+                   const SnapClip* source = nullptr, bool arp_generated = false, bool audition = false,
+                   uint64_t fill_owner = 0);
   bool start_sampler(Voice& v, const SnapTrack& t, const SnapSampler& sampler, const Note& n, int zone);
   // A multisample's note: a voice for each zone it plays (layers, a round robin's turn), the track's
   // polyphony counted in notes. True if it's a multisample track (whether or not anything played).
@@ -402,6 +408,7 @@ class Engine {
   // A voice for a new note. A track's polyphony (t.voices) counts its notes; in a kit it counts
   // each drum's own, so drums never cut each other off.
   Voice* allocate(int track, const SnapTrack& t, uint8_t pitch);
+  Voice* allocate_fill(int track, const SnapTrack& t, uint8_t pitch, uint64_t run, bool layered = false);
   // A free voice, else the oldest released, else the oldest of all. For a macro note with the
   // synth voices all in use, one of those instead.
   Voice* any_voice(bool synth);
@@ -418,6 +425,8 @@ class Engine {
   static constexpr int kSeqGroups = 32;
   int seq_turn_[kMaxTracks][kSeqGroups] = {};
   int seq_last_[kMaxTracks][kSeqGroups] = {};
+  int fill_seq_turn_[kMaxTracks][kSeqGroups] = {};
+  int fill_seq_last_[kMaxTracks][kSeqGroups] = {};
   void release(Voice& v, uint64_t trace_sample = 0);
   void release_all();
   void drain_commands();
@@ -572,6 +581,7 @@ class Engine {
   struct MacroMailbox {
     std::atomic<uint64_t> version{0}, project{0}, stop{0}, solo{0};
     std::atomic<uint32_t> flags{0};
+    std::atomic<uint64_t> fill_token{0}, fill_epoch{0}, fill_layout{0};
   } macro_mailbox_;
   static_assert(std::atomic<uint64_t>::is_always_lock_free && std::atomic<uint32_t>::is_always_lock_free,
                 "Performance control must not take an audio-thread lock");
@@ -579,6 +589,23 @@ class Engine {
   std::atomic<bool> macro_audible_{false};
   void read_performance_macro();
   void publish_performance_macro();
+  struct FillRequest { uint64_t token = 0, project = 0, epoch = 0, layout = 0; int row = -1; } fill_request_;
+  struct FillPlayback {
+    struct Source { uint64_t track = 0, run = 0; ClipId clip = 0; };
+    std::array<Source, SessionGrid::kColumns> tracks{};
+    FillRequest key{};
+    uint8_t mask = 0;
+    double origin = 0, end = 0, last = -1;
+  } fill_;
+  uint64_t seen_fill_token_ = 0;
+  std::atomic<uint32_t> fill_public_{0}, fill_missed_{0};
+  uint32_t fill_rng_ = 0x23a6be67u;
+  void fill_status(FillResult result, int row, uint8_t mask = 0);
+  void fill_edges(double now, double tps);
+  void schedule_fill_notes(double now, double tps);
+  void finish_fill(double now, bool resume, FillResult result = FillResult::Finished);
+  uint64_t fill_run(int column) const { return column >= 0 && fill_.mask ? fill_.tracks[column].run : 0; }
+  void release_sequence_owner(int track, uint64_t track_id, uint64_t run);
   std::array<InsertProcessor, kMaxTracks> track_inserts_{};
   std::array<InsertProcessor, kMixGroupCount> group_inserts_{};
   InsertProcessor master_insert_{};
@@ -626,6 +653,7 @@ class Engine {
     double note_edge = 0;
     uint64_t note_edit_revision = 0, note_applied_revision = 0;
   };
+  void advance_silent_session_run(SessionRun& active, double until);
   struct SessionPending {
     int scene = -1;
     uint64_t sequence = 0;

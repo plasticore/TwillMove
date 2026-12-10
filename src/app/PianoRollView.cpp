@@ -299,7 +299,7 @@ void PianoRollView::lane_input() {
           change_editor_note(clip->id, copy);
           changed = true;
         }
-  } else if ((step || in.pressed(kB)) && !app_.session_roll_live()) {
+  } else if ((step || in.pressed(kB)) && !app_.session_roll_live() && !app_.fill_roll()) {
     const ParamId id = ParamId(lane_);
     float lo, hi;
     lane_range(lo, hi);
@@ -479,7 +479,7 @@ void PianoRollView::open_settings() {
     const int track = app.track();
     const Track& tr = app.project().tracks[size_t(track)];
     // MIDI CC A/B keep the original Piano Roll's explicit external-controller behavior.
-    const auto lock_params = live ? std::vector<ParamId>{} : tr.instrument == InstrumentType::MidiOut
+    const auto lock_params = live || app.fill_roll() ? std::vector<ParamId>{} : tr.instrument == InstrumentType::MidiOut
         ? std::vector<ParamId>{kParamMidiCcA, kParamMidiCcB} : lockable_params(tr);
     for (ParamId pid : lock_params) {
       fields.push_back({"Lock: " + param_name(app.project().tracks[size_t(track)], pid),
@@ -530,7 +530,7 @@ void PianoRollView::open_clip_settings() {
   const uint32_t cid = clip->id;
   std::vector<InspectorField> fields;
   // The clip's loop first (what a placement in the arrangement repeats), then the grid and the rest.
-  if (!live) fields.push_back({"Loop length", [&app, cid] {
+  if (!live && !app.fill_roll()) fields.push_back({"Loop length", [&app, cid] {
                       const Clip* c = app.project().find_clip(cid);
                       char b[24];
                       std::snprintf(b, sizeof b, "%.2f bars", c ? double(c->loopLengthTicks()) / app.project().bar_ticks() : 0.0);
@@ -585,7 +585,7 @@ void PianoRollView::open_clip_settings() {
                     [this, &app, live](int step, bool) {
                       // Off, Velocity, then each automatable setting.
                       std::vector<int> options = {-1, 0};
-                      if (!live) for (ParamId pid : automatable_params(app.project().tracks[size_t(app.track())].instrument))
+                      if (!live && !app.fill_roll()) for (ParamId pid : automatable_params(app.project().tracks[size_t(app.track())].instrument))
                           options.push_back(int(pid));
                       auto it = std::find(options.begin(), options.end(), lane_);
                       int idx = it == options.end() ? 1 : int(it - options.begin());
@@ -615,7 +615,7 @@ void PianoRollView::open_clip_settings() {
                       app.history().change_clip(copy);
                       app.message("Snapped to the grid");
                     }});
-  if (!live && !step_mode_) fields.push_back({"Remove automation lane", [this] {
+  if (!live && !app.fill_roll() && !step_mode_) fields.push_back({"Remove automation lane", [this] {
                       return lane_ > 0 ? lane_name() : std::string("Select automation");
                     }, nullptr, [this, &app, cid] {
                       const Clip* source = app.project().find_clip(cid);
@@ -627,13 +627,16 @@ void PianoRollView::open_clip_settings() {
                       app.history().change_clip(updated);
                       app.message("Automation lane removed");
                     }});
-  if (!live) fields.push_back({"Arpeggiator", [&app] { return app.arp_mode_text(); }, nullptr,
+  if (!live && !app.fill_roll()) fields.push_back({"Arpeggiator", [&app] { return app.arp_mode_text(); }, nullptr,
                     [&app] { app.open_arpeggiator(); }});
-  if (app.session_roll())
+  if (app.fill_roll())
+    fields.push_back({"Back to Fill grid", [] { return std::string("press A"); }, nullptr,
+                      [&app] { app.return_fill_scenes(); }});
+  else if (app.session_roll())
     fields.push_back({"Back to Session", [] { return std::string("press A"); }, nullptr, [&app] { app.show(App::View::Session); }});
   else
     fields.push_back({"Main menu", [] { return std::string("press A"); }, nullptr, [&app] { app.open_main_menu(); }});
-  app.open_inspector(app.session_roll() ? "Session clip" : "Clip", std::move(fields));
+  app.open_inspector(app.fill_roll() ? "Fill clip" : app.session_roll() ? "Session clip" : "Clip", std::move(fields));
   if (live) app.set_session_edit_panel();
 }
 
@@ -679,6 +682,7 @@ void PianoRollView::handle_input() {
   EditHistory& h = app_.history();
   Clip* clip = app_.open_clip();
   const int track = app_.track();
+  if (app_.fill_roll() && lane_ > 0) { lane_ = -1; lane_focus_ = false; }
   const Layout l = layout();
   rebuild_rows();
 
@@ -1068,7 +1072,7 @@ void PianoRollView::open_step_settings() {
                     }, [this] { toggle_step(); }});
   const Track& tr = app_.project().tracks[size_t(app_.track())];
   const bool live = app_.session_roll_live();
-  const auto options = live ? std::vector<ParamId>{} : lockable_params(tr);
+  const auto options = live || app_.fill_roll() ? std::vector<ParamId>{} : lockable_params(tr);
   if (!options.empty()) {
     if (std::find(options.begin(), options.end(), step_param_) == options.end()) step_param_ = options.front();
     // One compact picker, not a separate panel for every parameter. A toggles just this lock;
@@ -1147,7 +1151,8 @@ void PianoRollView::open_step_settings() {
   }, [this](int dir, bool) { cycle_step_hit(dir); }});
   step_pin_field(fields);
   app_.open_inspector("Step settings", std::move(fields),  // the Pitch row stays live when transposing
-                      live ? "Existing locks are read-only while playing."
+                      app_.fill_roll() ? "P-Locks and automation are not available in Fill clips."
+                           : live ? "Existing locks are read-only while playing."
                            : options.empty() ? "Instrument P-Locks are available on built-in synth and sampler tracks."
                                              : "A on P-Lock value adds or clears that lock.");
   if (live) app_.set_session_edit_panel();
@@ -1719,7 +1724,7 @@ void PianoRollView::select_area(Tick t0, Tick t1, int pitch0, int pitch1, bool a
 
 void PianoRollView::pointer_lane(const Layout& l, int x, int y, bool remove) {
   Clip* clip = app_.open_clip();
-  if (!clip || l.lane.empty() || (app_.session_roll_live() && lane_ > 0)) return;
+  if (!clip || l.lane.empty() || ((app_.session_roll_live() || app_.fill_roll()) && lane_ > 0)) return;
   const Tick s = snap();
   x = std::max(l.lane.x, std::min(l.lane.right() - 1, x));
   const Tick t = std::max<Tick>(0, tick_at(l, x) / s * s);

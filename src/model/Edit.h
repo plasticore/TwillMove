@@ -34,6 +34,7 @@ struct Edit {
     AddNote, RemoveNote, ChangeNote, SetTrackParam, SetTempo,
     AddClip, RemoveClip, ChangeClip,  // clip: `clip` (ChangeClip: before), `clip_after`
     SetSessionSlot,                   // a stable scene/track key and its old/new reference
+    SetFillBars,                      // one Fill row and its authoring length
     SetArrangement,                   // track's placements: `placements` before, `placements_after`
     SetKeyScale,                      // before/after = key + 12 * scale
     SetTrackFlags,                    // before/after = mute | solo << 1 | voices << 2
@@ -126,6 +127,8 @@ class EditHistory {
   ClipId write_arrangement_clip(int track, Placement geometry,
                                 const std::optional<Placement>& expected, Clip content);
   bool set_session_slot(SessionSlotKey key, SessionSlot slot);
+  bool resize_fill_row(int row, uint8_t bars);
+  bool erase_fill_clip(SessionSlotKey key);
   bool set_song(uint64_t expected_epoch, const std::vector<SongSection>& sections);
   bool append_song_arrangement(const SongExportBatch& batch, std::string& reason);
   bool set_clip_loop_length(ClipId id, Tick length);

@@ -140,9 +140,18 @@ bool EditHistory::apply(const Edit& e) {
         const Clip* clip = p_.find_clip(id);
         if (!clip || clip->loopLengthTicks() <= 0 || std::count_if(p_.clips.begin(), p_.clips.end(),
               [id](const Clip& candidate) { return candidate.id == id; }) != 1) return false;
+        if (fill_row_for_scene(e.slot_key.scene) >= 0) {
+          if (!clip->session_only || clip->track < 0 || clip->track >= int(p_.tracks.size()) ||
+              p_.tracks[clip->track].session_id != e.slot_key.track) return false;
+          for (const Track& t : p_.tracks)
+            if (std::any_of(t.arrangement.begin(), t.arrangement.end(),
+                            [id](const Placement& placement) { return placement.clip_id == id; })) return false;
+        }
       }
       return session_->set_slot(e.slot_key, e.slot_after);
     }
+    case Edit::Kind::SetFillBars:
+      return session_ && session_->epoch == e.slot_key.epoch && session_->set_fill_bars(e.track, uint8_t(e.after));
     case Edit::Kind::SetSong: {
       const auto& s = *e.song_change;
       if (!session_ || session_->epoch != s.epoch ||
@@ -189,6 +198,14 @@ bool EditHistory::apply(const Edit& e) {
       Track t = std::move(p_.tracks[size_t(from)]);
       p_.tracks.erase(p_.tracks.begin() + from);
       p_.tracks.insert(p_.tracks.begin() + to, std::move(t));
+      // File-coordinate validation can prove a Fill slot's dedicated Clip is
+      // still owned by that track. Update only Fill clips on Move, Undo and Redo;
+      // the stable live key is unchanged and ordinary shared Clip metadata stays untouched.
+      if (session_) for (int i = std::min(from, to); i <= std::max(from, to); ++i)
+        for (int row = 0; row < kFillRows; ++row) {
+          auto slot = session_->slot({session_->epoch, fill_scene_id(row), p_.tracks[i].session_id});
+          if (auto* clip = slot && slot->clip ? p_.find_clip(slot->clip) : nullptr) clip->track = i;
+        }
       return true;
     }
     case Edit::Kind::SetTrackPerformanceArp: {
@@ -268,6 +285,7 @@ Edit EditHistory::inverse(const Edit& e) {
     case Edit::Kind::SetTrackFlags:
     case Edit::Kind::SetProjectParam:
     case Edit::Kind::MoveTrack:
+    case Edit::Kind::SetFillBars:
     case Edit::Kind::SetSong:
     case Edit::Kind::AppendSong:
     case Edit::Kind::SetTrackMixGroup:
@@ -649,6 +667,10 @@ ClipId EditHistory::write_session_clip(SessionSlotKey key, SessionSlot expected,
   if (!before || !(*before == expected)) return 0;
   const int track = session_->track_index(p_, session_->column_for_track(key.track));
   if (track < 0 || content.loopLengthTicks() <= 0) return 0;
+  const int fill = fill_row_for_scene(key.scene);
+  if (fill >= 0 && (before->clip || content.length != session_->fill_length(p_, fill) ||
+                    !content.lanes.empty() || std::any_of(content.notes.begin(), content.notes.end(),
+                        [](const Note& n) { return n.num_locks; }))) return 0;
   content.track = track;
   content.session_only = true;
   Edit bind = Edit::of(Edit::Kind::SetSessionSlot);
@@ -737,6 +759,51 @@ bool EditHistory::set_session_slot(SessionSlotKey key, SessionSlot slot) {
   edit.slot_after = slot;
   if (!apply(edit)) return false;
   record(edit);
+  return true;
+}
+
+
+bool EditHistory::erase_fill_clip(SessionSlotKey key) {
+  if (!session_ || fill_row_for_scene(key.scene) < 0) return false;
+  const auto old = session_->slot(key);
+  const Clip* clip = old && old->clip ? p_.find_clip(old->clip) : nullptr;
+  if (!clip || !clip->session_only) return false;
+  Edit unbind = Edit::of(Edit::Kind::SetSessionSlot), remove = Edit::of(Edit::Kind::RemoveClip);
+  unbind.slot_key = key;
+  unbind.slot_before = *old;
+  remove.clip = *clip;
+  if (!apply(unbind)) return false;
+  if (!apply(remove)) { apply(inverse(unbind)); return false; }
+  begin_group();
+  record(unbind); record(remove);
+  end_group();
+  return true;
+}
+
+bool EditHistory::resize_fill_row(int row, uint8_t bars) {
+  if (!session_ || row < 0 || row >= kFillRows || (bars != 1 && bars != 2)) return false;
+  std::array<ClipId, kMaxTracks> changed{};
+  size_t count = 0;
+  const Tick length = p_.bar_ticks() * bars;
+  for (const Track& track : p_.tracks) {
+    const auto slot = session_->slot({session_->epoch, fill_scene_id(row), track.session_id});
+    if (!slot || !slot->clip) continue;
+    const Clip* clip = p_.find_clip(slot->clip);
+    if (!clip || !clip->session_only || count == changed.size()) return false;
+    if (clip->length != length) changed[count++] = clip->id;
+  }
+  begin_group();
+  if (session_->fill_bars[row] != bars) {
+    Edit e = Edit::of(Edit::Kind::SetFillBars);
+    e.slot_key.epoch = session_->epoch;
+    e.track = row;
+    e.before = float(session_->fill_bars[row]); e.after = float(bars);
+    if (!apply(e)) { end_group(); return false; }
+    record(e);
+  }
+  // As in ordinary Clips, shortening hides late events, which are retained for Undo or re-extension.
+  for (size_t i = 0; i < count; ++i) set_clip_loop_length(changed[i], length);
+  end_group();
   return true;
 }
 
@@ -987,6 +1054,9 @@ void EditHistory::clear_track(int track) {
   } else {
     ++fresh.session_reset;
   }
+  if (session_)
+    for (int row = 0; row < kFillRows; ++row)
+      erase_fill_clip({session_->epoch, fill_scene_id(row), fresh.session_id});
   set_arrangement(track, {});
   change_track_settings(track, fresh, true);
   end_group();

@@ -17,6 +17,8 @@ struct PerformanceMacroRequest {
   uint8_t muted_groups = 0;
   PerformanceFilter filter = PerformanceFilter::Off;
   bool releasing = false;
+  uint64_t fill_token = 0, fill_epoch = 0, fill_layout = 0;
+  int fill_row = -1;
 
   bool enabled() const { return solo || muted_groups || filter != PerformanceFilter::Off; }
 };

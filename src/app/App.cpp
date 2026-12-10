@@ -196,9 +196,10 @@ void App::validate_open_clips() {
     const int column = session_grid_.column_for_track(session_editor_.track);
     const int track = session_grid_.track_index(project_, column);
     const auto slot = session_grid_.slot(session_editor_);
-    if (track < 0 || !slot || slot->stop || (session_editor_clip_ && slot->clip != session_editor_clip_))
-      show(View::Session);
-    else set_track(track);
+    if (track < 0 || !slot || slot->stop || (session_editor_clip_ && slot->clip != session_editor_clip_)) {
+      if (fill_roll()) return_fill_scenes();
+      else show(View::Session);
+    } else set_track(track);
   }
   for (size_t t = 0; t < project_.tracks.size(); ++t) {
     const auto& arr = project_.tracks[t].arrangement;
@@ -281,6 +282,7 @@ void App::show(View v) { switch_view(v, false); }
 void App::switch_view(View v, bool transfer_arp) {
   if (v == view_ || (v == View::Session && !session_prototype_)) return;
   close_performance_macro();
+  fill_edit_ = false;
   session_launch_press_ = {};
   // Leaving Song is navigation only: the callback owns its chain and continues playing.
   if (song_open_) {
@@ -1132,6 +1134,9 @@ void App::replace_project(Project p, const SessionFileLayout& saved, const AppPo
   song_start_request_ = 0;
   leave_performance(false);  // never write a pending gesture into a replacement project
   if (session_roll()) show(View::Session);
+  fill_edit_ = false;
+  fill_row_ = fill_column_ = 0;
+  armed_fill_ = -1;
   release_midi_inputs(true);
   roll_->let_go();
   engine_->stop();
@@ -1969,7 +1974,7 @@ void App::handle_global() {
     toggle_screen_menu();  // a second tap puts it away
     return;
   }
-  if (!song_open_ && !in.held(kSelect) && !in.held(kMenu) && in.held(kR) && in.pressed(kX) &&
+  if (!fill_edit_ && !song_open_ && !in.held(kSelect) && !in.held(kMenu) && in.held(kR) && in.pressed(kX) &&
       !name_edit_ && !notice_open() && !inspector_open()) {
     session_launch_press_ = {};
     input_.consume_held();
@@ -1980,7 +1985,8 @@ void App::handle_global() {
   const bool live_now = view_ == View::Session && !song_open_ && in.held(kR) && in.pressed(kR2) && !in.pressed(kL2);
   if (!name_edit_ && !live_now && (in.pressed(kL2) || in.pressed(kR2))) {
     if (session_roll() && in.pressed(kL2) && !in.pressed(kR2)) {
-      show(View::Session);           // return to the original focused cell, not the previous top tab
+      if (fill_roll()) return_fill_scenes();
+      else show(View::Session);      // return to the original focused cell, not the previous top tab
       input_.wait_for_neutral();
     } else step_view(in.pressed(kR2) ? 1 : -1);
     return;
@@ -2039,6 +2045,7 @@ void App::handle_global() {
     }
     return;
   }
+  if (fill_edit_ && in.pressed(kStart)) return;  // an authoring screen never launches transport
   // L or R + Start plays from the cursor. Any app-owned save-and-exit chord was handled first.
   if (view_ != View::Session && in.pressed(kStart) && (in.held(kL) || in.held(kR))) {
     play_from(view_ == View::PianoRoll ? roll_->cursor_song_position() : arrangement_->cursor_song_position());
@@ -2210,6 +2217,12 @@ bool App::frame(const InputState& state, Canvas& canvas) {
   pump_portable();
   pump_capture();
   pump_loads();
+  if (fill_edit_ && engine_->playing()) {
+    if (fill_roll()) show(View::Session);
+    fill_edit_ = false;  // e.g. an external start can never leave this editor live
+    input_.wait_for_neutral();
+    invalidate_all();
+  }
   if (exit_pressed) {
     close_performance_macro();
     menu_used_ = true;
@@ -2632,6 +2645,7 @@ void App::draw(Canvas& c) {
         else if (view_ == View::Instrument) instrument_->draw(c);
         else if (view_ == View::Session) {
           if (song_open_) draw_song(c);
+          else if (fill_edit_) draw_fill_scenes(c);
           else draw_session(c);
         }
         else mixer_->draw(c);
@@ -2853,6 +2867,8 @@ void App::draw_hint_bar(Canvas& c) {
     if (presses) hints.push_back({"A", "do"});
     if (adjusts) hints.push_back({"R+", "bigger steps"});
     hints.push_back({"X/B", "close"});
+  } else if (view_ == View::Session && fill_edit_) {
+    hints = {{"A", "new/edit"}, {"X", "arm/length"}, {"B", "Session"}};
   } else if (view_ == View::Session && song_open_) {
     hints = {{"Start", song_busy() ? "stop song" : "play song"}, {"X", "actions"}, {"B", "session"}};
   } else if (view_ == View::Session) {

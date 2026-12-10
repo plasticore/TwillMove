@@ -511,6 +511,8 @@ void Engine::apply_command(const Command& c) {
       finish_song(SessionResult::Applied);
       break;
     case Command::Stop:
+      fill_request_ = {};
+      finish_fill(grid_phase_, false, FillResult::Stopped);
       macro_dsp_.set({}, snap_);
       publish_performance_macro();
       music_capture_->refuse_loop(MusicCaptureState::LoopChanged);
@@ -547,6 +549,8 @@ void Engine::apply_command(const Command& c) {
       stop_generation_.fetch_add(1, std::memory_order_release);
       break;
     case Command::Locate:
+      fill_request_ = {};
+      finish_fill(grid_phase_, false, FillResult::Stopped);
       music_capture_->refuse_loop(MusicCaptureState::LoopChanged);
       arp_transport_change(false);
       reset_midi_cc();
@@ -712,6 +716,41 @@ Engine::Voice* Engine::allocate(int track, const SnapTrack& t, uint8_t pitch) {
   return any_voice(synth);
 }
 
+
+Engine::Voice* Engine::allocate_fill(int track, const SnapTrack& t, uint8_t pitch, uint64_t run, bool layered) {
+  const bool synth = t.instrument == InstrumentType::Macro;
+  const bool kit = t.instrument == InstrumentType::Sampler && t.sampler.mode == SamplerMode::Kit;
+  Voice* free = nullptr;
+  Voice* own = nullptr;
+  Voice* own_held = nullptr;
+  int busy = 0, synths = 0, held = 0;
+  for (auto& entry : voices_) {
+    Voice* v = entry.get();
+    if (v->track < 0) { if (!free) free = v; continue; }
+    if (v->cut_left) continue;
+    ++busy;
+    synths += v->instrument == InstrumentType::Macro;
+    if (v->track != track) continue;
+    const bool matching = !kit || v->note.pitch == pitch;
+    const bool ours = v->sequenced && v->session_run == run && (!layered || v->started != clock_);
+    if (matching && v->gate > 0) {
+      ++held;
+      if (ours && (!own_held || v->started < own_held->started)) own_held = v;
+    }
+    if (ours && (!own || v->gate < own->gate)) own = v;  // prefer a quiet/old release in this run
+  }
+  const bool track_limit = !layered && held >= t.voices;
+  const bool pool_limit = busy >= max_voices_ || (synth && max_synth_voices_ && synths >= max_synth_voices_);
+  if (synth && t.voices == 1 && track_limit && own_held) return own_held;
+  Voice* replace = track_limit ? own_held : pool_limit ? own : nullptr;
+  if (!free || ((track_limit || pool_limit) && !replace)) {
+    fill_missed_.fetch_add(1, std::memory_order_relaxed);
+    return nullptr;
+  }
+  if (replace) cut(*replace);  // never cut another sequencer, external key, or live pad
+  return free;
+}
+
 void Engine::cut(Voice& v) {
   if (v.track < 0 || v.cut_left > 0) return;
   if (arp_voice_ == &v) close_arp_pulse(arp_phase());  // precise gate on a higher-priority steal
@@ -862,12 +901,13 @@ bool Engine::start_sampler(Voice& v, const SnapTrack& t, const SnapSampler& sm, 
   // Choke: other notes on this track in the same group stop quickly.
   if (v.choke > 0)
     for (auto& o : voices_)
-      if (o.get() != &v && o->track == v.track && o->choke == v.choke) o->env.kill(kChokeSeconds);
+      if (o.get() != &v && o->track == v.track && o->choke == v.choke &&
+          (!v.fill_source || (o->sequenced && o->session_run == v.session_run))) o->env.kill(kChokeSeconds);
   return true;
 }
 
 void Engine::start_voice(Voice& v, int track, const Note& n, int64_t gate, bool legato, int zone,
-                         const SnapClip* source, bool arp_generated, bool audition) {
+                         const SnapClip* source, bool arp_generated, bool audition, uint64_t fill_owner) {
   if (arp_voice_ == &v) close_arp_pulse(arp_phase());  // a mono retrigger can reuse without cut()
   const SnapTrack& t = snap_->tracks[size_t(track)];
   if (v.track >= 0 && v.gate > 0 && v.session_run)
@@ -883,8 +923,10 @@ void Engine::start_voice(Voice& v, int track, const Note& n, int64_t gate, bool 
   v.last_peak = 0;
   v.started = clock_;  // clock_ is the start of the current sub-block
   v.arp_source = arp_generated;
+  v.fill_source = fill_owner != 0;
   v.live_owner = arp_generated ? kArpVoiceOwner : -1;
-  v.session_run = v.session_occurrence = 0;
+  v.session_run = fill_owner;
+  v.session_occurrence = 0;
   v.sequenced = source != nullptr;
   // Sampler start below resets its tone/envelope and holds no dormant audio block.
   // A retriggered Macro may keep resonator/FM/oscillator and filter history.
@@ -898,7 +940,7 @@ void Engine::start_voice(Voice& v, int track, const Note& n, int64_t gate, bool 
     v.mod_started = clock_;
     for (int m = 0; m < kModulators; ++m) {
       v.mod_phase[m] = 0;
-      auto& random = v.arp_source ? arp_dsp_rng_ : rng_;
+      auto& random = v.arp_source ? arp_dsp_rng_ : v.fill_source ? fill_rng_ : rng_;
       random = random * 1664525u + 1013904223u;
       v.mod_random[m] = (random >> 8) / float(1 << 24) * 2 - 1;
       v.mod_out[m] = 0;
@@ -955,12 +997,16 @@ bool Engine::start_multi(int track, const SnapTrack& t, const Note& n, int64_t g
   constexpr int kMaxLayers = 16;
   int play[kMaxLayers], count = 0;
   const int tr = std::min(track, kMaxTracks - 1);
+  const bool fill = run && fill_run(session_column_for_track(track)) == run;
+  auto& random = fill ? fill_rng_ : rng_;
+  auto& turns = fill ? fill_seq_turn_[tr] : seq_turn_[tr];
+  auto& last = fill ? fill_seq_last_[tr] : seq_last_[tr];
   bool turned[kSeqGroups] = {};
   int candidates[kSeqGroups] = {}, pick[kSeqGroups];
   bool last_there[kSeqGroups] = {};
   // One random number for the note, for zones that play over a range of it.
-  rng_ = rng_ * 1664525u + 1013904223u;
-  const float chance = (rng_ >> 8) / float(1 << 24);
+  random = random * 1664525u + 1013904223u;
+  const float chance = (random >> 8) / float(1 << 24);
   auto matches = [&](const SnapZone& z) {
     return n.pitch >= z.lo_key && n.pitch <= z.hi_key && n.velocity >= z.lo_vel && n.velocity <= z.hi_vel &&
            chance >= z.lo_rand && (chance < z.hi_rand || z.hi_rand >= 1);
@@ -973,14 +1019,14 @@ bool Engine::start_multi(int track, const SnapTrack& t, const Note& n, int64_t g
     if (!is_random(z) || !matches(z)) continue;
     const int g = z.seq_group % kSeqGroups;
     ++candidates[g];
-    if (z.seq == SeqMode::Random && i == seq_last_[tr][g]) last_there[g] = true;
+    if (z.seq == SeqMode::Random && i == last[g]) last_there[g] = true;
   }
   for (int g = 0; g < kSeqGroups; ++g) {
     pick[g] = -1;
     const bool skip_last = last_there[g] && candidates[g] > 1;
     if (candidates[g] == 0) continue;
-    rng_ = rng_ * 1664525u + 1013904223u;
-    pick[g] = int((rng_ >> 8) % uint32_t(candidates[g] - (skip_last ? 1 : 0)));  // the pick-th, counting on
+    random = random * 1664525u + 1013904223u;
+    pick[g] = int((random >> 8) % uint32_t(candidates[g] - (skip_last ? 1 : 0)));  // the pick-th, counting on
   }
   for (int i = 0; i < int(t.zones.size()); ++i) {
     const SnapZone& z = t.zones[size_t(i)];
@@ -988,28 +1034,30 @@ bool Engine::start_multi(int track, const SnapTrack& t, const Note& n, int64_t g
     const int g = z.seq_group % kSeqGroups;
     if (is_random(z)) {
       if (pick[g] < 0) continue;
-      if (z.seq == SeqMode::Random && i == seq_last_[tr][g] && candidates[g] > 1) continue;
+      if (z.seq == SeqMode::Random && i == last[g] && candidates[g] > 1) continue;
       if (pick[g]-- == 0) {
         if (count < kMaxLayers) play[count++] = i;
-        seq_last_[tr][g] = i;
+        last[g] = i;
         pick[g] = -1;
       }
       continue;
     }
     if (z.seq == SeqMode::RoundRobin && z.seq_length > 0) {
       turned[g] = true;
-      if (seq_turn_[tr][g] % z.seq_length + 1 != z.seq_position) continue;
+      if (turns[g] % z.seq_length + 1 != z.seq_position) continue;
     }
     if (count < kMaxLayers) play[count++] = i;
   }
   for (int g = 0; g < kSeqGroups; ++g)
-    if (turned[g]) ++seq_turn_[tr][g];
+    if (turned[g]) ++turns[g];
   if (count == 0) return true;
 
   // Polyphony in notes: a mono track lets its last note go; at the limit, the oldest held note goes.
   int held = 0;
   uint64_t oldest = UINT64_MAX;
   int oldest_pitch = -1;
+  uint64_t oldest_fill = UINT64_MAX;
+  int oldest_fill_pitch = -1;
   for (size_t i = 0; i < voices_.size(); ++i) {
     const Voice* v = voices_[i].get();
     if (v->track == track && v->gate > 0) {
@@ -1024,14 +1072,20 @@ bool Engine::start_multi(int track, const SnapTrack& t, const Note& n, int64_t g
       if (!first) continue;
       ++held;
       if (v->started < oldest) oldest = v->started, oldest_pitch = v->note.pitch;
+      if (fill && v->session_run == run && v->started < oldest_fill)
+        oldest_fill = v->started, oldest_fill_pitch = v->note.pitch;
     }
   }
-  if (held >= t.voices && oldest_pitch >= 0)
+  if (held >= t.voices && oldest_pitch >= 0) {
+    if (fill && oldest_fill_pitch < 0) { fill_missed_.fetch_add(1, std::memory_order_relaxed); return true; }
     for (auto& v : voices_)
-      if (v->track == track && v->gate > 0 && (t.voices == 1 || v->note.pitch == oldest_pitch)) cut(*v);
+      if (v->track == track && v->gate > 0 && (!fill || v->session_run == run) &&
+          (t.voices == 1 || v->note.pitch == (fill ? oldest_fill_pitch : oldest_pitch))) cut(*v);
+  }
   for (int k = 0; k < count; ++k) {
-    Voice* v = any_voice(false);
-    start_voice(*v, track, n, gate, false, play[k], source, false, audition);
+    Voice* v = fill ? allocate_fill(track, t, n.pitch, run, true) : any_voice(false);
+    if (!v) break;  // no more layers at the bounded voice limit
+    start_voice(*v, track, n, gate, false, play[k], source, false, audition, fill ? run : 0);
     v->live_owner = v->track == track ? live_owner : -1;
     if (v->track == track && run) {
       v->session_run = run;
@@ -1043,11 +1097,13 @@ bool Engine::start_multi(int track, const SnapTrack& t, const Note& n, int64_t g
 }
 
 void Engine::start_note(int track, const Note& n, double tps, const SnapClip& source, uint64_t run) {
+  const bool fill = run && fill_run(session_column_for_track(track)) == run;
   if (n.probability < 100) {
-    rng_ ^= rng_ << 13;
-    rng_ ^= rng_ >> 17;
-    rng_ ^= rng_ << 5;
-    if (int(rng_ % 100) >= n.probability) return;
+    auto& random = fill ? fill_rng_ : rng_;
+    random ^= random << 13;
+    random ^= random >> 17;
+    random ^= random << 5;
+    if (int(random % 100) >= n.probability) return;
   }
   const SnapTrack& t = snap_->tracks[size_t(track)];
 #if TWILL_PLUGINS
@@ -1075,7 +1131,8 @@ void Engine::start_note(int track, const Note& n, double tps, const SnapClip& so
     if (observer_) observer_->note_on(track, n.pitch, clock_, MacroParams());
     return;
   }
-  Voice* v = allocate(track, t, n.pitch);
+  Voice* v = fill ? allocate_fill(track, t, n.pitch, run) : allocate(track, t, n.pitch);
+  if (!v) return;
   // Legato (no retrigger) on a one-voice macro track, when this note overlaps the last or starts
   // where it ended (its gate closed within the last couple of grid blocks): for gliding notes, and
   // for every note on a legato track.
@@ -1083,7 +1140,8 @@ void Engine::start_note(int track, const Note& n, double tps, const SnapClip& so
       v->track == track && v->sequenced && v->session_run == run && v->live_owner < 0 && (v->gate > 0 || clock_ - v->released <= uint64_t(2 * kSubBlock));
   const bool legato =
       t.instrument == InstrumentType::Macro && t.voices == 1 && touching && (n.glide || t.legato);
-  start_voice(*v, track, n, std::max<int64_t>(kSubBlock, int64_t(n.length / tps)), legato, -1, &source);
+  start_voice(*v, track, n, std::max<int64_t>(kSubBlock, int64_t(n.length / tps)), legato, -1,
+              &source, false, false, fill ? run : 0);
   if (v->track == track) {
     v->session_run = run;
     v->session_occurrence = run ? ++session_note_counter_ : 0;
@@ -1096,7 +1154,7 @@ void Engine::schedule(double t0, double t1, double phase) {
   const double tps = tempo() * kTicksPerQuarter / (60.0 * kSampleRate);
   for (int ti = 0; ti < int(snap_->tracks.size()); ++ti) {
     const int col = session_column_for_track(ti);
-    if (col >= 0 && session_runs_[col].scene >= 0) continue;
+    if (col >= 0 && (session_runs_[col].scene >= 0 || fill_run(col))) continue;
     // The transport itself ends at Song EOF, including for untouched Arrangement tracks.
     // Clip the look-ahead before it can emit an onset beyond the final edge one grid early.
     double end = t1;
@@ -1304,6 +1362,7 @@ void Engine::update_lanes(double tick) {
   for (int ti = 0; ti < int(snap_->tracks.size()) && ti < kMaxTracks; ++ti) {
     int& count = lane_counts_[ti];
     const int col = session_column_for_track(ti);
+    if (fill_run(col)) { count = 0; continue; }
     if (col >= 0 && session_runs_[col].scene >= 0) continue;  // active Session/STOP filled it
     count = 0;
     for (const SnapPlacement& pl : snap_->tracks[size_t(ti)].placements) {
@@ -1380,7 +1439,7 @@ void Engine::update_modulators(Voice& v, const SnapTrack& t) {
         ph += lfo_hz_now(m) * kSubBlock / sr;
         if (ph >= 1) {
           ph -= std::floor(ph);
-          auto& random = v.arp_source ? arp_dsp_rng_ : rng_;
+          auto& random = v.arp_source ? arp_dsp_rng_ : v.fill_source ? fill_rng_ : rng_;
           random = random * 1664525u + 1013904223u;
           v.mod_random[i] = (random >> 8) / float(1 << 24) * 2 - 1;
         }
@@ -1406,8 +1465,10 @@ void Engine::render_voice(Voice& v, int n, bool grid_start, bool grid_end, float
   const SnapTrack& t = snap_->tracks[size_t(v.track)];
   const int tl = v.track < kMaxTracks ? v.track : 0;
   const int column = session_column_for_track(tl);
+  const uint64_t fill = fill_run(column);
   const bool current = !v.sequenced || column < 0 ||
-      (v.session_run ? session_runs_[column].run == v.session_run : session_runs_[column].scene < 0);
+      (fill ? v.session_run == fill :
+       v.session_run ? session_runs_[column].run == v.session_run : session_runs_[column].scene < 0);
   const int lanes = current && v.track < kMaxTracks ? lane_counts_[tl] : 0;
   Settings set = locked(t, v.note, lane_values_[tl], lanes);
   // Mixer automation: level and pan.
@@ -1890,8 +1951,11 @@ void Engine::set_performance_macro(const PerformanceMacroRequest& request) {
   m.project.store(request.project);
   m.stop.store(request.stop);
   m.solo.store(request.solo);
+  m.fill_token.store(request.fill_token);
+  m.fill_epoch.store(request.fill_epoch);
+  m.fill_layout.store(request.fill_layout);
   m.flags.store(uint32_t(request.muted_groups & 3u) | (uint32_t(request.filter) << 2) |
-                (request.releasing ? 16u : 0u));
+                (request.releasing ? 16u : 0u) | ((uint32_t(request.fill_row + 1) & 3u) << 5));
   m.version.store(version);
 }
 
@@ -1903,20 +1967,30 @@ void Engine::read_performance_macro() {
   request.project = m.project.load();
   request.stop = m.stop.load();
   request.solo = m.solo.load();
+  request.fill_token = m.fill_token.load();
+  request.fill_epoch = m.fill_epoch.load();
+  request.fill_layout = m.fill_layout.load();
   const uint32_t flags = m.flags.load();
   if (m.version.load() != version) return;
   macro_seen_ = version;
   request.muted_groups = uint8_t(flags & 3u);
   request.filter = PerformanceFilter((flags >> 2) & 3u);
   request.releasing = (flags & 16u) != 0;
-  if (request.stop != stop_generation_.load(std::memory_order_relaxed) || music_capture_->audio_loop_active())
+  request.fill_row = int((flags >> 5) & 3u) - 1;
+  if (request.stop != stop_generation_.load(std::memory_order_relaxed) || music_capture_->audio_loop_active()) {
+    if (request.fill_token) {
+      seen_fill_token_ = request.fill_token;
+      fill_status(music_capture_->audio_loop_active() ? FillResult::Exporting : FillResult::Stopped, request.fill_row);
+    }
     request = {};  // a held command from the old transport or a running bounce is never replayed
+  }
+  fill_request_ = {request.fill_token, request.project, request.fill_epoch, request.fill_layout, request.fill_row};
   macro_dsp_.set(request, snap_);
   publish_performance_macro();
 }
 
 void Engine::publish_performance_macro() {
-  const bool active = macro_dsp_.active();
+  const bool active = macro_dsp_.active() || fill_.mask;
   if (macro_audible_.load(std::memory_order_relaxed) != active)
     macro_audible_.store(active, std::memory_order_release);
 }
@@ -1958,7 +2032,7 @@ void Engine::capture_boundary(bool frames) {
   music_capture_->audio_boundary(clock_, snapshot != nullptr, frames,
       snapshot ? snapshot->mix_project_generation : 0, snapshot ? snapshot->session.epoch : 0,
       [this] { return audition_blocks_capture(); });
-  if (macro_dsp_.active()) music_capture_->refuse_loop(MusicCaptureState::PerformanceBusy);
+  if (macro_dsp_.active() || fill_.mask) music_capture_->refuse_loop(MusicCaptureState::PerformanceBusy);
 }
 
 bool Engine::audition_blocks_capture() {
@@ -2120,8 +2194,11 @@ void Engine::render_block(float* out, int frames) {
     // Read the previous acknowledged turn before scheduling this one. A request
     // serviced at the next edge can capture that edge, without waiting an extra turn.
     if (music_capture_->audio_loop_active()) loop_capture_clock(false, tps);
-    if (playing && grid_start) {
+    if (grid_start && (playing || fill_request_.token || fill_.mask)) {
       grid_phase_ = transport_phase(clock_, tps);
+      if (fill_request_.token || fill_.mask) fill_edges(grid_phase_, tps);
+    }
+    if (playing && grid_start) {
       if (session) {
         session_grid(tps, grid_phase_);
         // Song can finish between two scheduler grids of this SAME callback. Do not run any
@@ -2129,6 +2206,7 @@ void Engine::render_block(float* out, int frames) {
         playing = playing_.load(std::memory_order_relaxed);
         session = session_mode_.load(std::memory_order_relaxed);
       }
+      if (fill_.mask) schedule_fill_notes(grid_phase_, tps);
       if (music_capture_->audio_loop_active()) loop_capture_clock(true, tps);
     }
     if (playing && grid_start) {

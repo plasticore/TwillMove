@@ -115,6 +115,7 @@ bool App::send_session_at(SessionSlotKey target, Engine::SessionAction action, b
 }
 
 void App::handle_session() {
+  if (fill_edit_) { handle_fill_scenes(); return; }
   using Action = Engine::SessionAction;
   const auto& input = input_;
   const bool shift = input.held(kR);
@@ -278,6 +279,7 @@ Engine::SessionCaptureStamp App::editor_session_capture() const {
 
 std::string App::editor_session_status(const Engine::SessionCaptureStamp& stamp) const {
   if (!session_roll()) return {};
+  if (fill_roll()) return "FILL EDIT";
   const int col = session_grid_.column_for_track(session_editor_.track);
   const int row = session_grid_.row_for_scene(session_editor_.scene);
   if (col < 0 || row < 0) return "SESSION / STALE";
@@ -300,6 +302,11 @@ std::optional<SnapSession::NoteEdit> App::admit_editor_note(ClipId id, bool lock
   };
   if (!session_roll()) return !session_locked() ? std::optional{SnapSession::NoteEdit{}} : std::nullopt;
   if (id != session_editor_clip_ || !open_clip()) return refuse("The Session clip changed. Open it again.");
+  if (fill_roll()) {
+    if (locked) return refuse("P-Locks are not available in Fill clips");
+    if (!fill_edit_allowed()) return std::nullopt;
+    return SnapSession::NoteEdit{};
+  }
   if (!session_roll_live()) return SnapSession::NoteEdit{};
   if (!engine_->playing() || song_busy() || sampling_ || recording_ || music_capture_claimed() || arp_.take)
     return refuse("Finish transport or recording before editing notes");
@@ -384,7 +391,7 @@ void App::undo_editor_notes(bool redo) {
 }
 
 bool App::create_clip_in_session_roll() {
-  if (!session_roll() || !edit_session_cell_allowed()) return false;
+  if (!session_roll() || fill_roll() || !edit_session_cell_allowed()) return false;
   const auto slot = session_grid_.slot(session_editor_);
   if (!slot || slot->clip || slot->stop || session_editor_clip_) return false;
   session_editor_clip_ = history_.create_session_clip(session_editor_, new_session_clip_length());
@@ -392,7 +399,7 @@ bool App::create_clip_in_session_roll() {
 }
 
 void App::play_session_editor() {
-  if (!open_clip() || !focus_session_slot(session_editor_)) return;
+  if (fill_roll() || !open_clip() || !focus_session_slot(session_editor_)) return;
   roll_->finish_edit();
   close_inspector();
   send_session(Engine::SessionAction::LaunchSlot, true);
@@ -424,7 +431,7 @@ void App::open_session_reference_menu(SessionSlotKey key) {
   }
   int library = 0;
   for (const Clip& clip : project_.clips) {
-    if (!clip.id || clip.loopLengthTicks() <= 0 ||
+    if (!clip.id || session_grid_.uses_fill_clip(clip.id) || clip.loopLengthTicks() <= 0 ||
         std::any_of(local.begin(), local.end(), [&clip](const auto& item) { return item.clip == &clip; }))
       continue;
     // Library entries do not yet have a Clip number on this track. Give them an
@@ -533,9 +540,12 @@ void App::open_session_cell_menu() {
         set_new_clip_bars(*this, std::clamp(new_clip_bars_index(*this) + step, 0, int(kNewClipBars.size()) - 1));
       },
       [this] { set_new_clip_bars(*this, (new_clip_bars_index(*this) + 1) % int(kNewClipBars.size())); }};
+  const InspectorField fill_item{"Edit Fill Scenes", [] { return std::string("8 x 3"); }, nullptr,
+                                  [this] { open_fill_scenes(); }};
   if (song_busy() || !slot) {
-    open_inspector("Session", {quantization, clip_length, song_item},
-                   "The launch grid and new clip length are independent.");
+    std::vector<InspectorField> items{quantization, clip_length, song_item};
+    if (!engine_->playing() && !session_locked() && !song_busy()) items.push_back(fill_item);
+    open_inspector("Session", std::move(items), "The launch grid and new clip length are independent.");
     session_route_panel_ = true;
     return;
   }
@@ -602,6 +612,7 @@ void App::open_session_cell_menu() {
   items.push_back(quantization);
   items.push_back(clip_length);
   items.push_back(song_item);
+  items.push_back(fill_item);
   add_keyboard();  // last while on clean Arrangement routes
   if (engine_->session_mode()) {
     items.push_back({"Return track to Arrangement", [] { return std::string(); }, nullptr, back_to_arrangement});
@@ -687,6 +698,7 @@ Rect App::session_cell(int row, int column) const {
 }
 
 void App::pointer_session(const Gesture& g) {
+  if (fill_edit_) { pointer_fill_scenes(g); return; }
   if (g.kind != Gesture::Press || (g.button != 1 && g.button != 2)) return;
   for (int row = 0; row < SessionGrid::kScenes; ++row)
     for (int col = 0; col < SessionGrid::kColumns; ++col)

@@ -142,12 +142,19 @@ struct SnapSession {
     uint64_t track = 0;
     int render_index = -1;
     std::array<Slot, SessionGrid::kScenes> slots{};
+    std::array<Slot, kFillRows> fills{};
     NoteEdit note_edit{};
   };
   uint64_t epoch = 0;
   uint64_t generation = 0;
   std::array<Column, SessionGrid::kColumns> columns{};
   std::array<uint64_t, SessionGrid::kScenes> scenes{};
+  struct FillRow {
+    Tick length = 0;
+    bool bad_length = false, unsupported_controls = false;
+  };
+  std::array<FillRow, kFillRows> fill_rows{};
+  bool fill_internal_clock = true;
 };
 
 enum class SongAdmission : uint8_t { Empty, Ready, Invalid, Conflict, Unsupported };

@@ -10,7 +10,8 @@ namespace twill {
 void App::publish_performance_macro(bool releasing) {
   const auto& m = perf_macro_;
   const uint64_t solo = m.solo && m.target.epoch == session_grid_.epoch ? m.target.track : 0;
-  engine_->set_performance_macro({mix_project_generation_, m.stop, solo, m.groups, m.filter, releasing});
+  engine_->set_performance_macro({mix_project_generation_, m.stop, solo, m.groups, m.filter, releasing,
+                                   m.fill_token, m.fill_epoch, m.fill_layout, m.fill_row});
 }
 
 void App::close_performance_macro() {
@@ -30,7 +31,7 @@ bool App::handle_performance_macro_input(const InputState& state, bool app_has_b
   const uint32_t raw = state.held, previous = m.raw, down = raw & ~previous, up = previous & ~raw;
   m.raw = raw;
   const bool eligible = session_prototype_ && (view_ == View::Session || performance_open()) &&
-                        !song_open_ && !song_busy();
+                        !fill_edit_ && !song_open_ && !song_busy();
   const bool modal = inspector_open() || name_edit_ || notice_open();
   if (!app_has_buttons || !eligible || (modal && m.open) || state.input_discontinuity || state.quit_requested ||
       (raw & (kSelect | kMenu)) || (m.open && (m.stop != engine_->stop_generation() || session_loop_exporting()))) {
@@ -81,6 +82,7 @@ bool App::handle_performance_macro_input(const InputState& state, bool app_has_b
           SessionSlotKey{session_grid_.epoch, session_grid_.scenes[session_row_],
                          session_grid_.columns[session_column_].track};
       m.stop = engine_->stop_generation();
+      m.shown_fill_missed = engine_->fill_missed_notes();
       invalidate_all();
     }
     m.r2 = m.bare_r2 = false;
@@ -115,16 +117,56 @@ bool App::handle_performance_macro_input(const InputState& state, bool app_has_b
     else if (session_grid_.slot(m.target)) send_session_at(m.target, Engine::SessionAction::LaunchSlot, false, true);
     return true;
   }
-  if (raw == kStart && input_.pressed(kStart)) {
+  if (input_.pressed(kStart) && !(raw & (kL | kR | kR2)))
     send_session_at(m.target, Engine::SessionAction::LaunchScene);
-    return true;
-  }
 
   // L1 chords aren't gestures in this layer. Still release effects that began earlier.
   m.inhibited &= raw;
   if (raw & kL) m.inhibited |= down & pads;
   const uint32_t usable = raw & ~m.inhibited;
   bool changed = false;
+  if (!(usable & kRight) && m.fill_token) {
+    m.fill_token = 0;
+    changed = true;
+  }
+  if ((usable & kRight) && input_.pressed(kRight)) {
+    if (armed_fill_ < 0) message("Arm a row in Session > Edit Fill Scenes", 4);
+    else if (!engine_->playing()) message("Start Session or Arrangement before playing a Fill", 4);
+    else if (project_.midi_clock == MidiClock::Follow)
+      message("Fill is available with the internal clock only", 4);
+    else if (!fill_row_timing_ok(armed_fill_))
+      message("Fill length does not match the meter. Repair it in Fill Edit.", 5);
+    else {
+      sync_engine();
+      if (synced_session_ != session_grid_.generation || engine_->playing_revision() < session_layout_snapshot_)
+        message("Fill is waiting for the audio snapshot. Press again.", 4);
+      else {
+        if (++fill_press_serial_ == 0) ++fill_press_serial_;
+        m.fill_token = fill_press_serial_;
+        m.fill_epoch = session_grid_.epoch;
+        m.fill_layout = session_grid_.generation;
+        m.fill_row = armed_fill_;
+        changed = true;
+      }
+    }
+  }
+  const auto status = engine_->fill_status();
+  if (m.shown_fill.row != status.row || m.shown_fill.mask != status.mask || m.shown_fill.result != status.result) {
+    m.shown_fill = status;
+    invalidate(content_);
+    if (m.fill_token && status.row == armed_fill_) {
+      using R = Engine::FillResult;
+      if (status.result == R::Empty) message("This Fill has no playable internal notes", 4);
+      if (status.result == R::Timing) message("Repair the Fill length for the current meter", 4);
+      if (status.result == R::Unsupported) message("Fill does not play P-Locks, automation or external clock", 5);
+      if (status.result == R::Stale) message("Fill changed. Release and press Right again.", 4);
+      if (status.result == R::Exporting) message("Finish the loop WAV before playing a Fill", 4);
+    }
+  }
+  if (const auto missed = engine_->fill_missed_notes(); missed != m.shown_fill_missed) {
+    m.shown_fill_missed = missed;
+    if (m.fill_token) message("Fill voices full: held notes protected", 3);
+  }
   if ((usable & kDown) && input_.pressed(kDown)) { m.groups ^= 1; changed = true; }
   if ((usable & kLeft) && input_.pressed(kLeft)) { m.groups ^= 2; changed = true; }
   const bool solo = (usable & kUp) && m.target.epoch == session_grid_.epoch &&
@@ -167,8 +209,9 @@ void App::draw_performance_macro(Canvas& c) {
   const char* exit = "R2+Y EXIT";
   c.text(body, x + w - body.measure(exit), y + u(17), exit, theme_.text);
   const int track = session_grid_.track_index(project_, session_grid_.column_for_track(m.target.track));
+  const auto fill_name = armed_fill_ < 0 ? std::string("FILL --") : "FILL " + std::to_string(armed_fill_+1);
   const auto stat = (track >= 0 ? "TR " + std::to_string(track + 1) : std::string("NO TRACK")) +
-                    "  /  FILL --";
+                    "  /  " + fill_name + (m.shown_fill.mask ? " PLAYING" : armed_fill_ < 0 ? "" : " ARMED");
   c.text(body, x, y + u(34), stat.c_str(), theme_.text_secondary);
 
   const int roof = y + u(49), height = std::max(3, (r.bottom() - roof - margin * 2) / 3);
@@ -193,7 +236,7 @@ void App::draw_performance_macro(Canvas& c) {
   };
   tile(0, 1, 0, "UP", "SOLO TRK", "HOLD", m.solo);
   tile(0, 0, 1, "LEFT", "MUTE B", "TGL", bool(m.groups & 2));
-  tile(0, 2, 1, "RIGHT", "FILL", "", false, false);
+  tile(0, 2, 1, "RIGHT", fill_name.c_str(), "HOLD", m.shown_fill.mask != 0, armed_fill_ >= 0);
   tile(0, 1, 2, "DOWN", "MUTE A", "TGL", bool(m.groups & 1));
   tile(1, 1, 0, "Y", "HIGH PASS", "HOLD", m.filter == PerformanceFilter::HighPass);
   tile(1, 0, 1, "X", "", "", false, false);

@@ -184,7 +184,7 @@ void Engine::publish_session_captures() {
     auto& c = capture_columns_[i];
     const auto& active = session_runs_[i];
     const auto* col = grid ? &grid->columns[i] : nullptr;
-    const auto* slot = col && active.run && active.scene >= 0 && active.scene < kScenes &&
+    const auto* slot = col && !fill_run(i) && active.run && active.scene >= 0 && active.scene < kScenes &&
         col->render_index >= 0 && col->render_index < int(snap_->tracks.size()) &&
         snap_->tracks[col->render_index].audible ? &col->slots[active.scene] : nullptr;
     const uint64_t previous = c.run.load(std::memory_order_relaxed);  // sole writer
@@ -399,17 +399,7 @@ void Engine::release_session(int column) {
   arp_handoff(track);
   release_track_expression(track);
   if (source.scene == kMute) return;
-  // run == 0 is Arrangement only for sequenced owners. Never touch live/preview/other tracks.
-  for (auto& v : voices_)
-    if (v->track == track && v->sequenced && v->session_run == source.run && v->gate > 0)
-      release(*v);
-  for (auto& p : pending_offs_)
-    if (p.samples > 0 && p.track >= 0 && p.epoch == snap_->session.epoch &&
-        p.track_id == binding.track && p.run == source.run) {
-      session_trace(SessionEvent::Off, p.run, p.pitch, 0, clock_, p.occurrence);
-      release_midi(MidiEvent{MidiEvent::Message, clock_, 0, MidiMessage{p.status, p.pitch, 0}});
-      p.samples = 0;
-    }
+  release_sequence_owner(track, binding.track, source.run);
   lane_counts_[track] = 0;
   cc_sent_[track][0] = cc_sent_[track][1] = -1;
   cc_held_until_[track][0] = cc_held_until_[track][1] = 0;
@@ -649,6 +639,13 @@ uint64_t Engine::session_run_for_track(int track) const {
 void Engine::session_trace(SessionEvent::Kind kind, uint64_t run, int id, float value, uint64_t sample,
                            uint64_t occurrence) {
   if (!observer_ || !run) return;
+  if (fill_.mask) for (const auto& source : fill_.tracks) {
+    if (source.run != run) continue;
+    observer_->session_event(SessionEvent{kind, fill_.key.epoch, snap_->revision, fill_.key.token,
+        source.track, run, sample, occurrence, source.clip, grid_phase_,
+        std::clamp(grid_phase_ - fill_.origin, 0., fill_.end - fill_.origin), id, -1, value});
+    return;
+  }
   for (int col = 0; col < kColumns; ++col) {
     const auto& active = session_runs_[col];
     if (active.run != run) continue;
@@ -714,7 +711,11 @@ void Engine::session_grid(double tps, double now) {
         // preceding the bar. Include that fraction, but exclude the incoming downbeat.
         schedule_session_notes(col, std::nextafter(pending.tick - active.origin, -INFINITY), tps);
       }
-      if (was_claimed || pending.scene != kReturn) release_session(col);
+      if (was_claimed || pending.scene != kReturn) {
+        // A cue under an audible Fill updates the base source but does not own
+        // the Fill, live pads or axes. Its old sequence already left on punch-in.
+        if (!fill_run(col)) release_session(col);
+      }
       const double origin = pending.immediate ? now : pending.tick;
       if (pending.scene == kReturn) {
         active = {};
@@ -722,7 +723,7 @@ void Engine::session_grid(double tps, double now) {
         // Session evaluates a quantized edge on the first sub-block on or after it.
         // Chase only onsets in that sub-block fragment, never an older sustained note.
         // Arrangement's normal forward scheduler handles everything from tick_ onwards.
-        if (was_claimed && !pending.immediate && now > origin + kTickTolerance) {
+        if (!fill_run(col) && was_claimed && !pending.immediate && now > origin + kTickTolerance) {
           const int ti = snap_->session.columns[col].render_index;
           double from = tick_ - (now - origin);
           if (std::abs(from - std::round(from)) < kTickTolerance) from = std::round(from);
@@ -777,13 +778,8 @@ void Engine::session_grid(double tps, double now) {
     lane_counts_[track] = 0;
     if (active.scene == kMute) continue;
     const double at = std::max(0.0, now - active.origin);
-    if (!snap_->tracks[track].audible) {
-      if (active.earlier_notes && at + kTickTolerance >= active.note_edge) {
-        active.earlier_notes = nullptr;
-        active.note_owner = nullptr;
-        active.note_applied_revision = active.note_edit_revision;
-      }
-      active.last = at + kTickTolerance;  // advance silently, never replay an entire muted interval
+    if (fill_run(col) || !snap_->tracks[track].audible) {
+      advance_silent_session_run(active, at + kTickTolerance);
       continue;
     }
     const auto& clip = *column.slots[active.scene].clip;
@@ -804,6 +800,7 @@ void Engine::session_grid(double tps, double now) {
 void Engine::schedule_session_notes(int col, double end, double tps) {
   auto& active = session_runs_[col];
   if (end <= active.last) return;
+  if (fill_run(col)) { advance_silent_session_run(active, end); return; }
   const auto& column = snap_->session.columns[col];
   if (column.render_index < 0 || !snap_->tracks[column.render_index].audible) return;
   const auto schedule = [&](const SnapClip& clip, double through) {

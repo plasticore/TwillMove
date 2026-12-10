@@ -374,6 +374,17 @@ void project_session(Snapshot& snapshot, const Project& project, const SessionGr
   session.epoch = grid.epoch;
   session.generation = grid.generation;
   session.scenes = grid.scenes;
+  session.fill_internal_clock = project.midi_clock != MidiClock::Follow;
+  for (int row = 0; row < kFillRows; ++row) session.fill_rows[row].length = snapshot.bar_ticks * grid.fill_bars[row];
+  const auto resolve_clip = [&](ClipId id) {
+    size_t found = project.clips.size();
+    if (id) for (size_t i = 0; i < project.clips.size(); ++i) {
+      if (project.clips[i].id != id) continue;
+      if (found != project.clips.size()) return project.clips.size();
+      found = i;
+    }
+    return found;
+  };
   for (int column = 0; column < SessionGrid::kColumns; ++column) {
     auto& projected = session.columns[column];
     projected.track = grid.columns[column].track;
@@ -390,20 +401,35 @@ void project_session(Snapshot& snapshot, const Project& project, const SessionGr
       slot.id = grid.columns[column].clips[scene];
       slot.stop = grid.columns[column].stops[scene] && projected.render_index >= 0;
       if (!slot.id || projected.render_index < 0) continue;
-      size_t found = project.clips.size();
-      for (size_t i = 0; i < project.clips.size(); ++i) {
-        if (project.clips[i].id != slot.id) continue;
-        if (found != project.clips.size()) {
-          found = project.clips.size();
-          break;
-        }
-        found = i;
-      }
+      const size_t found = resolve_clip(slot.id);
       if (found == project.clips.size() || found >= snapshot.clips.size() ||
           snapshot.clips[found].id != slot.id || project.clips[found].length <= 0 ||
           snapshot.clips[found].length != project.clips[found].loopLengthTicks()) continue;
       slot.clip = &snapshot.clips[found];
       slot.cc = slot.clip->cc;
+    }
+    for (int row = 0; row < kFillRows; ++row) {
+      auto& slot = projected.fills[row];
+      auto& timing = session.fill_rows[row];
+      slot.id = grid.columns[column].fills[row];
+      if (!slot.id || projected.render_index < 0) continue;
+      const auto instrument = snapshot.tracks[projected.render_index].instrument;
+      if (instrument != InstrumentType::Sampler && instrument != InstrumentType::Macro) continue;
+      const size_t found = resolve_clip(slot.id);
+      if (found >= project.clips.size() || found >= snapshot.clips.size() ||
+          snapshot.clips[found].id != slot.id || project.clips[found].length != timing.length ||
+          !project.clips[found].session_only || project.clips[found].track != index) {
+        timing.bad_length = true; continue;
+      }
+      const auto& source = project.clips[found];
+      if (!source.lanes.empty() || std::any_of(source.notes.begin(), source.notes.end(),
+                                        [](const Note& n) { return n.num_locks; })) {
+        timing.unsupported_controls = true;
+        continue;
+      }
+      const auto& clip = snapshot.clips[found];
+      if (std::any_of(clip.notes.begin(), clip.notes.end(),
+                      [](const Note& n) { return n.velocity && n.probability; })) slot.clip = &clip;
     }
   }
   snapshot.song_admission = project_song(snapshot, project, grid);

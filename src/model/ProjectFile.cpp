@@ -128,12 +128,14 @@ std::vector<uint8_t> save_project(const Project& p) {
 }
 
 std::vector<uint8_t> save_project(const Project& p, const SessionFileLayout* session) {
-  if (!valid_mix_routing(p) || !valid_insert_fx(p) || (session && !session->valid_song(p))) return {};
+  if (!valid_mix_routing(p) || !valid_insert_fx(p) ||
+      (session && (!session->valid_song(p) || !session->valid_fill(p)))) return {};
+  const bool fill_layout = session && session->has_fill();
   const bool inserts = has_insert_fx_settings(p);
   const bool mix_layout = inserts || has_mix_routing(p);
   Writer w;
   w.tag("TWIL");
-  w.u32(mix_layout ? kProjectFormatRouting : kProjectFormatLegacy);
+  w.u32(fill_layout ? kProjectFormatFill : mix_layout ? kProjectFormatRouting : kProjectFormatLegacy);
 
   size_t c = w.begin_chunk("PROJ");
   // Opt in only to tails the song actually needs. Legacy files and sound presets keep their
@@ -273,7 +275,7 @@ std::vector<uint8_t> save_project(const Project& p, const SessionFileLayout* ses
           return std::any_of(track.arrangement.begin(), track.arrangement.end(),
                              [&](const Placement& placement) { return placement.clip_id == cl.id; });
         });
-    if (standalone && !(session && session->present)) continue;
+    if (standalone && !(session && (session->present || fill_layout))) continue;
     c = w.begin_chunk(standalone ? "SCLP" : "CLIP");
     const bool has_muted_notes = std::any_of(cl.notes.begin(), cl.notes.end(),
                                              [](const Note& note) { return !note.enabled; });
@@ -323,7 +325,7 @@ std::vector<uint8_t> save_project(const Project& p, const SessionFileLayout* ses
     }
     w.end_chunk(c);
   }
-  if (session && session->present) {
+  if (session && (session->present || fill_layout)) {
     c = w.begin_chunk("SESS");
     w.u16(1);
     const size_t count = std::min(p.tracks.size(), session->tracks.size());
@@ -347,6 +349,15 @@ std::vector<uint8_t> save_project(const Project& p, const SessionFileLayout* ses
       }
       w.end_chunk(c);
     }
+  }
+  if (fill_layout) {
+    c = w.begin_chunk("FILL");
+    w.u16(1);
+    w.u8(uint8_t(p.tracks.size()));
+    for (uint8_t bars : session->fill_bars) w.u8(bars);
+    for (size_t t = 0; t < p.tracks.size(); ++t)
+      for (ClipId id : session->fill_tracks[t]) w.u32(id);
+    w.end_chunk(c);
   }
   if (mix_layout) {
     c = w.begin_chunk("ROUT");
@@ -420,9 +431,22 @@ bool load_project(const uint8_t* data, size_t size, Project& out, std::string& e
   }
   const uint32_t format = r.u32();
   if (!r.ok() || (format != kProjectFormatLegacy &&
-      (format != kProjectFormatRouting || std::memcmp(tag, "TWIL", 4) != 0))) {
+      ((format != kProjectFormatRouting && format != kProjectFormatFill) ||
+       std::memcmp(tag, "TWIL", 4) != 0))) {
     error = "project file is from a newer version of the app";
     return false;
+  }
+  if (format == kProjectFormatFill && !session) {
+    // Follow the established Arrangement-only projection (see SONG), but validate every
+    // authored Fill reference first. Portable resource verification also uses this API.
+    SessionFileLayout checked;
+    Project projected;
+    if (!load_project(data, size, projected, error, &checked)) return false;
+    auto& clips = projected.clips;
+    clips.erase(std::remove_if(clips.begin(), clips.end(),
+                               [](const Clip& c) { return c.session_only; }), clips.end());
+    out = std::move(projected);
+    return true;
   }
 
   Project p;
@@ -432,6 +456,7 @@ bool load_project(const uint8_t* data, size_t size, Project& out, std::string& e
   int layout_tracks = 0;
   bool have_standalone = false;
   bool have_song = false;
+  int fill_tracks = -1;
   int route_tracks = -1;  // ROUT need not follow TRAK; bind its file-order IDs only after all tracks exist.
   std::array<uint8_t, kMaxTracks> routes{};
   std::array<InsertFxSettings, kMaxTracks> track_inserts{};
@@ -506,7 +531,7 @@ bool load_project(const uint8_t* data, size_t size, Project& out, std::string& e
       const int groups = r.u8(), tracks = r.u8();
       const bool inserts = version >= kMixRoutingChunkVersionWithInserts;
       routing_with_bus_comp = version == kMixRoutingChunkWithBusComp;
-      if (!r.ok() || format != kProjectFormatRouting || route_tracks >= 0 ||
+      if (!r.ok() || format == kProjectFormatLegacy || route_tracks >= 0 ||
           !supported_mix_routing_chunk(version) || groups != kMixGroupCount || tracks > kMaxTracks ||
           len != route_payload_size(tracks, inserts, routing_with_bus_comp)) {
         error = "invalid or unsupported mix routing layout";
@@ -548,7 +573,7 @@ bool load_project(const uint8_t* data, size_t size, Project& out, std::string& e
         }
       }
     } else if (std::memcmp(tag, "TRAK", 4) == 0) {
-      if (format == kProjectFormatRouting && p.tracks.size() >= size_t(kMaxTracks)) {
+      if (format != kProjectFormatLegacy && p.tracks.size() >= size_t(kMaxTracks)) {
         error = "too many tracks in routed project";
         return false;
       }
@@ -723,6 +748,19 @@ bool load_project(const uint8_t* data, size_t size, Project& out, std::string& e
         }
         slot.stop = stop_bit != 0;
       }
+    } else if (std::memcmp(tag, "FILL", 4) == 0) {
+      const uint16_t version = r.u16();
+      const int tracks = r.u8();
+      if (!r.ok() || format != kProjectFormatFill || fill_tracks >= 0 ||
+          version != 1 || tracks > kMaxTracks ||
+          len != size_t(3 + kFillRows + 4 * kFillRows * tracks)) {
+        error = "invalid or unsupported Fill layout";
+        return false;
+      }
+      fill_tracks = tracks;
+      for (uint8_t& bars : loaded.fill_bars) bars = r.u8();
+      for (int t = 0; t < tracks; ++t)
+        for (ClipId& id : loaded.fill_tracks[t]) id = r.u32();
     } else if (std::memcmp(tag, "SONG", 4) == 0) {
       if (!session) {
         // The Arrangement-only API historically skips SCLP/SESS. Preserve this for
@@ -789,7 +827,7 @@ bool load_project(const uint8_t* data, size_t size, Project& out, std::string& e
     error = "project file has no project settings";
     return false;
   }
-  if (format == kProjectFormatRouting) {
+  if (format == kProjectFormatRouting || route_tracks >= 0) {
     if (route_tracks != int(p.tracks.size())) {
       error = "missing mix routing layout or track count mismatch";
       return false;
@@ -821,6 +859,11 @@ bool load_project(const uint8_t* data, size_t size, Project& out, std::string& e
     if (track < p.tracks.size()) p.tracks[track].plugin = std::move(pl);
 #endif
   if (session) {
+    if (format == kProjectFormatFill && (!loaded.present || fill_tracks != int(p.tracks.size()) ||
+                                       !loaded.has_fill() || !loaded.valid_fill(p))) {
+      error = "Fill layout or Clip references do not match this project";
+      return false;
+    }
     if (((have_standalone || have_song) && !loaded.present) ||
         (loaded.present && size_t(layout_tracks) != p.tracks.size())) {
       error = "Session layout does not match the project's tracks";

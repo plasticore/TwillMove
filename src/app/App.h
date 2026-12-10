@@ -138,6 +138,8 @@ class App {
   Clip* open_clip();
   const Clip* open_clip() const { return const_cast<App*>(this)->open_clip(); }
   bool session_roll() const { return view_ == View::PianoRoll && session_editor_.epoch != 0; }
+  bool fill_roll() const { return session_roll() && fill_row_for_scene(session_editor_.scene) >= 0; }
+  void return_fill_scenes();
   bool session_roll_live() const { return session_roll() && (engine_->playing() || session_locked()); }
   bool create_clip_in_session_roll();
   Engine::SessionCaptureStamp editor_session_capture() const;
@@ -551,6 +553,20 @@ class App {
   std::array<SnapSession::NoteEdit, SessionGrid::kColumns> session_note_edits_{};
   int session_row_ = 0, session_column_ = 0;
   SessionSlotKey session_cursor_{};  // keep the cell attached to its track/scene across view changes
+  bool fill_edit_ = false;
+  int fill_row_ = 0, fill_column_ = 0, armed_fill_ = -1;
+  uint64_t fill_press_serial_ = 0;
+  void open_fill_scenes();
+  void open_fill_clip(SessionSlotKey key);
+  void use_fill_cell();
+  bool fill_edit_allowed();
+  bool fill_row_used(int row) const;
+  bool fill_row_timing_ok(int row) const;
+  void open_fill_menu();
+  void handle_fill_scenes();
+  void pointer_fill_scenes(const Gesture& gesture);
+  void draw_fill_scenes(Canvas& canvas);
+  Rect fill_cell(int row, int col) const;
   SessionSlotKey session_launch_press_{};  // L1 tap: remember its cell while checking for L1+Y
   uint64_t synced_session_ = 0;
   uint64_t session_layout_snapshot_ = 0;  // first submitted revision of this generation
@@ -586,7 +602,11 @@ class App {
     PerformanceFilter filter = PerformanceFilter::Off;
     SessionSlotKey target{};
     uint64_t stop = 0;
-    bool active() const { return solo || groups || filter != PerformanceFilter::Off; }
+    uint64_t fill_token = 0, fill_epoch = 0, fill_layout = 0;
+    int fill_row = -1;
+    Engine::FillStatus shown_fill{};
+    uint32_t shown_fill_missed = 0;
+    bool active() const { return solo || groups || filter != PerformanceFilter::Off || fill_token; }
   } perf_macro_;
   bool handle_performance_macro_input(const InputState& state, bool app_has_buttons);
   void close_performance_macro();

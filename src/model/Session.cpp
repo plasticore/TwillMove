@@ -51,10 +51,45 @@ bool SessionFileLayout::valid_song(const Project& project) const {
   return true;
 }
 
+
+bool SessionFileLayout::has_fill() const {
+  if (fill_bars != decltype(fill_bars){{1, 1, 1}}) return true;
+  return std::any_of(fill_tracks.begin(), fill_tracks.end(), [](const auto& cells) {
+    return std::any_of(cells.begin(), cells.end(), [](ClipId id) { return id != 0; });
+  });
+}
+
+bool SessionFileLayout::valid_fill(const Project& project) const {
+  if (!has_fill()) return true;
+  if (project.tracks.size() > fill_tracks.size() ||
+      std::any_of(fill_bars.begin(), fill_bars.end(), [](uint8_t bars) { return bars != 1 && bars != 2; }))
+    return false;
+  std::array<ClipId, kFillRows * kMaxTracks> seen{};
+  size_t used = 0;
+  for (size_t track = 0; track < fill_tracks.size(); ++track) for (ClipId id : fill_tracks[track]) {
+    if (!id) continue;
+    if (track >= project.tracks.size() || std::find(seen.begin(), seen.begin() + used, id) != seen.begin() + used)
+      return false;
+    const Clip* clip = project.find_clip(id);
+    if (!clip || !clip->session_only || clip->track != int(track) || clip->loopLengthTicks() <= 0 ||
+        std::count_if(project.clips.begin(), project.clips.end(), [id](const Clip& c) { return c.id == id; }) != 1)
+      return false;
+    for (size_t t = 0; t < project.tracks.size(); ++t) {
+      if (std::any_of(tracks[t].begin(), tracks[t].end(), [id](const auto& slot) { return slot.clip == id; }) ||
+          std::any_of(project.tracks[t].arrangement.begin(), project.tracks[t].arrangement.end(),
+                      [id](const auto& placement) { return placement.clip_id == id; })) return false;
+    }
+    // Meter changes and unsupported authored data remain readable, not silently rewritten.
+    seen[used++] = id;
+  }
+  return true;
+}
+
 void SessionGrid::install(Project& project) {
   ++epoch;
   ++generation;
   columns = {};
+  fill_bars = {{1, 1, 1}};
   song.clear();
   removed_tracks_.clear();
   for (int row = 0; row < kScenes; ++row) scenes[row] = uint64_t(row + 1);
@@ -115,7 +150,7 @@ void SessionGrid::refresh(Project& project, int playable_tracks) {
 }
 
 void SessionGrid::replace_scene(int row) {
-  if (row < 0 || row >= kScenes || next_scene_ == UINT64_MAX) return;
+  if (row < 0 || row >= kScenes || next_scene_ + 1 >= kFirstFillScene) return;
   scenes[row] = ++next_scene_;
   for (auto& column : removed_tracks_) {
     column.clips[row] = 0;
@@ -131,10 +166,36 @@ void SessionGrid::replace_scene(int row) {
 bool SessionGrid::uses_clip(uint32_t clip) const {
   if (!clip) return false;
   const auto bound = [&](const Column& column) {
-    return std::find(column.clips.begin(), column.clips.end(), clip) != column.clips.end();
+    return std::find(column.clips.begin(), column.clips.end(), clip) != column.clips.end() ||
+           std::find(column.fills.begin(), column.fills.end(), clip) != column.fills.end();
   };
   return std::any_of(columns.begin(), columns.end(), bound) ||
       std::any_of(removed_tracks_.begin(), removed_tracks_.end(), bound);
+}
+
+
+bool SessionGrid::uses_fill_clip(ClipId clip) const {
+  if (!clip) return false;
+  const auto bound = [clip](const Column& col) {
+    return std::find(col.fills.begin(), col.fills.end(), clip) != col.fills.end();
+  };
+  return std::any_of(columns.begin(), columns.end(), bound) ||
+         std::any_of(removed_tracks_.begin(), removed_tracks_.end(), bound);
+}
+
+SessionSlotKey SessionGrid::fill_key(int row, int column) const {
+  if (row < 0 || row >= kFillRows || column < 0 || column >= kColumns || !columns[column].track) return {};
+  return {epoch, fill_scene_id(row), columns[column].track};
+}
+
+bool SessionGrid::set_fill_bars(int row, uint8_t bars) {
+  if (row < 0 || row >= kFillRows || (bars != 1 && bars != 2)) return false;
+  if (fill_bars[row] != bars) { fill_bars[row] = bars; ++generation; }
+  return true;
+}
+
+Tick SessionGrid::fill_length(const Project& project, int row) const {
+  return row >= 0 && row < kFillRows ? project.bar_ticks() * fill_bars[row] : 0;
 }
 
 SessionSlotKey SessionGrid::slot_key(int row, int column) const {
@@ -166,17 +227,30 @@ const SessionGrid::Column* SessionGrid::find_column(uint64_t track) const {
 
 std::optional<SessionSlot> SessionGrid::slot(SessionSlotKey key) const {
   if (!key.epoch || key.epoch != epoch) return std::nullopt;
-  const int row = row_for_scene(key.scene);
   const Column* col = find_column(key.track);
-  if (row < 0 || !col) return std::nullopt;
+  if (!col) return std::nullopt;
+  const int fill = fill_row_for_scene(key.scene);
+  if (fill >= 0) return SessionSlot{col->fills[fill], false};
+  const int row = row_for_scene(key.scene);
+  if (row < 0) return std::nullopt;
   return SessionSlot{col->clips[row], col->stops[row]};
 }
 
 bool SessionGrid::set_slot(SessionSlotKey key, SessionSlot value) {
   if (!key.epoch || key.epoch != epoch || (value.clip && value.stop)) return false;
-  const int row = row_for_scene(key.scene);
   auto* column = const_cast<Column*>(find_column(key.track));
-  if (row < 0 || !column) return false;
+  if (!column) return false;
+  const int fill = fill_row_for_scene(key.scene);
+  if (fill >= 0) {
+    if (value.stop) return false;
+    if (column->fills[fill] == value.clip) return true;
+    if (value.clip && uses_clip(value.clip)) return false;
+    column->fills[fill] = value.clip;
+    ++generation;
+    return true;
+  }
+  const int row = row_for_scene(key.scene);
+  if (row < 0 || uses_fill_clip(value.clip)) return false;
   if (SessionSlot{column->clips[row], column->stops[row]} == value) return true;
   column->clips[row] = value.clip;
   column->stops[row] = value.stop;
@@ -231,6 +305,7 @@ void SessionGrid::seed(const Project& project) {
 
 SessionFileLayout SessionGrid::file_layout(const Project& project) const {
   SessionFileLayout saved;
+  saved.fill_bars = fill_bars;
   if (!song.empty()) {
     saved.present = true;  // never reconstruct a chained scene from Arrangement seed order
     saved.song.reserve(song.size());
@@ -246,6 +321,7 @@ SessionFileLayout SessionGrid::file_layout(const Project& project) const {
     if (c && c->reset == track.session_reset) {
       for (int row = 0; row < kScenes; ++row)
         saved.tracks[i][row] = {c->clips[row], c->stops[row]};
+      saved.fill_tracks[i] = c->fills;
     }
     const auto implicit = column_for_track(track.session_id) >= 0
         ? seeded(project, track) : std::array<SessionSlot, kScenes>{};
@@ -258,10 +334,11 @@ SessionFileLayout SessionGrid::file_layout(const Project& project) const {
 }
 
 bool SessionGrid::restore_layout(const Project& project, const SessionFileLayout& saved) {
-  if ((!epoch && !saved.song.empty()) || !saved.valid_song(project)) return false;
+  if ((!epoch && (!saved.song.empty() || saved.has_fill())) || !saved.valid_song(project) || !saved.valid_fill(project)) return false;
   if (!song.empty()) ++generation;
   song.clear();
-  if (!saved.present) { seed(project); return true; }
+  fill_bars = saved.fill_bars;
+  if (!saved.present && !saved.has_fill()) { seed(project); return true; }
   // install/refresh have already given this song fresh live identities. Track order is only
   // consulted here; moves and undo after load still follow the runtime track IDs.
   for (size_t i = 0; i < project.tracks.size() && i < saved.tracks.size(); ++i) {
@@ -270,10 +347,12 @@ bool SessionGrid::restore_layout(const Project& project, const SessionFileLayout
     if (!track.session_id) continue;
     if (col < 0) {
       if (std::none_of(saved.tracks[i].begin(), saved.tracks[i].end(),
-                       [](const SessionSlot& s) { return s.clip || s.stop; })) continue;
+                       [](const SessionSlot& s) { return s.clip || s.stop; }) &&
+          std::none_of(saved.fill_tracks[i].begin(), saved.fill_tracks[i].end(), [](ClipId id) { return id != 0; })) continue;
       removed_tracks_.push_back(Column{track.session_id, track.session_reset});
     }
     Column& column = col >= 0 ? columns[col] : removed_tracks_.back();
+    column.fills = saved.fill_tracks[i];
     for (int row = 0; row < kScenes; ++row) {
       column.clips[row] = saved.tracks[i][row].clip;
       column.stops[row] = saved.tracks[i][row].stop;

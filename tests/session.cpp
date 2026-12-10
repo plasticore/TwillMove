@@ -1825,6 +1825,275 @@ void ui_performance_macro() {
   app.stop();
 }
 
+void fill_model_and_portable() {
+  auto p = project();
+  for (auto& c : p.clips) for (auto& n : c.notes) n.id = c.next_note_id++;
+  SessionGrid grid;
+  grid.install(p); grid.refresh(p, 8); grid.seed(p);
+  EditHistory edits(p, &grid);
+  const auto old = save_project(p);
+  const auto key = grid.fill_key(1, 0);
+  const ClipId id = edits.create_session_clip(key, p.bar_ticks());
+  CHECK(id && edits.add_note(id, note(Q, 79, Q / 2)));
+  CHECK(!edits.set_session_slot(grid.slot_key(2, 0), {id, false}));
+  CHECK(!edits.set_session_slot(grid.fill_key(2, 1), {id, false}));
+  CHECK(edits.resize_fill_row(1, 2));
+  CHECK(edits.add_note(id, note(p.bar_ticks() + Q, 84, Q)));
+  const auto count = p.find_clip(id)->notes.size();
+  CHECK(edits.resize_fill_row(1, 1) && p.find_clip(id)->notes.size() == count);
+  CHECK(edits.undo() && grid.fill_bars[1] == 2 && p.find_clip(id)->length == 2 * p.bar_ticks());
+  CHECK(edits.redo() && grid.fill_bars[1] == 1 && p.find_clip(id)->notes.size() == count);
+  edits.move_track(0, 1);
+  grid.refresh(p, 8);
+  CHECK(grid.fill_key(1, 1).track == key.track && grid.slot(key)->clip == id && p.find_clip(id)->track == 1);
+  CHECK(edits.undo()); grid.refresh(p, 8);
+  CHECK(grid.fill_key(1, 0).track == key.track && p.find_clip(id)->track == 0);
+  CHECK(edits.redo()); grid.refresh(p, 8);
+  CHECK(grid.fill_key(1, 1).track == key.track && p.find_clip(id)->track == 1);
+  edits.clear_track(1);
+  CHECK(!p.find_clip(id) && !grid.slot(key)->clip);
+  CHECK(edits.undo());
+  CHECK(p.find_clip(id) && grid.slot(key)->clip == id);
+  const auto saved = grid.file_layout(p);
+  CHECK(saved.valid_fill(p) && saved.fill_tracks[1][1] == id);
+  const auto bytes = save_project(p, &saved);
+  CHECK(bytes.size() > 8 && bytes[4] == kProjectFormatFill);
+  CHECK(!old.empty() && old[4] != kProjectFormatFill);
+  Project loaded;
+  SessionFileLayout layout;
+  std::string error;
+  CHECK(load_project(bytes.data(), bytes.size(), loaded, error, &layout));
+  CHECK(layout.fill_tracks == saved.fill_tracks && save_project(loaded, &layout) == bytes);
+  Project projected;
+  CHECK(load_project(bytes.data(), bytes.size(), projected, error) && !projected.find_clip(id));
+  auto swapped = saved;
+  std::swap(swapped.fill_tracks[0], swapped.fill_tracks[1]);
+  CHECK(!swapped.valid_fill(p) && save_project(p, &swapped).empty());
+  auto malformed = bytes;
+  const std::array<uint8_t, 4> tag{{'F','I','L','L'}};
+  auto chunk = std::search(malformed.begin(), malformed.end(), tag.begin(), tag.end());
+  CHECK(chunk != malformed.end());
+  if (chunk == malformed.end() || chunk + 8 + 6 + 2*kFillRows*4 > malformed.end()) return;
+  // The owner has a duplicate-safe, independently serialized second binding to compare.
+  const auto lanes = chunk + 8 + 6;
+  for (int i = 0; i < kFillRows*4; ++i) std::iter_swap(lanes + i, lanes + kFillRows*4 + i);
+  CHECK(!load_project(malformed.data(), malformed.size(), loaded, error, &layout));
+  auto old_header = bytes;
+  old_header[4] = uint8_t(kProjectFormatRouting);
+  CHECK(!load_project(old_header.data(), old_header.size(), loaded, error, &layout));
+  p.set_time_signature(7, 8); // meter transition must preserve and show old authored notes
+  const auto old_meter = save_project(p, &saved);
+  CHECK(load_project(old_meter.data(), old_meter.size(), loaded, error, &layout));
+  CHECK(loaded.find_clip(id) && loaded.find_clip(id)->length != loaded.bar_ticks());
+  // Real App portable Save, then open from its committed bundle rather than a model in memory.
+  std::string path = "/tmp/twill-fill-portable-XXXXXX";
+  if (!::mkdtemp(path.data())) { CHECK(false); return; }
+  const int fd = ::open(path.c_str(), O_DIRECTORY | O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+  CHECK(fd >= 0);
+  if (fd >= 0) {
+    ExitUi ui;
+    ui.host.root = fd;
+    ui.host.files[App::kAutosaveName] = bytes;
+    ui.start();
+    CHECK(ui.app.save_portable_copy("Fill proof"));
+    ui.wait_for_portable();
+    PortableBundle bundle;
+    CHECK(portable_open(fd, "Fill proof", false, bundle, error) &&
+          bundle.song == bytes && ui.app.project().find_clip(id));
+    ui.app.stop();
+    ::close(fd);
+  }
+  std::error_code cleanup;
+  std::filesystem::remove_all(path, cleanup);
+  CHECK(!cleanup);
+}
+
+void fill_phase(bool session, bool early, int frames) {
+  Rig r(false, frames, 0, 120, session ? 7 : 4, session ? 8 : 4);
+  r.trace.storage.resize(300000);
+  const Tick beat = r.p.beat_ticks(), bar = r.p.bar_ticks();
+  const int bar_samples = bar * 25, beat_samples = beat * 25;
+  const int row = session ? 1 : 0;
+  CHECK(r.model.set_fill_bars(row, session ? 2 : 1));
+  r.p.loop_end = bar;
+  const auto arrangement = [&](int track, size_t index, std::initializer_list<Note> notes) {
+    auto& cl = r.p.clips[index];
+    cl.length = bar; cl.notes = notes; cl.lanes.clear();
+    r.p.tracks[track].arrangement = {{0, cl.id, 0, bar}};
+  };
+  arrangement(0, 0, {note(0, 41, bar), note(3*beat, 43, beat/2)});
+  arrangement(1, 1, {note(0, 51, beat), note(2*beat, 52, beat/2), note(3*beat, 53, beat/2)});
+  const ClipId next = r.p.clips[2].id;
+  r.p.clips[2].length = bar;
+  r.p.clips[2].notes = {note(0, 60, beat/2), note(beat, 61, beat/2), note(2*beat, 62, beat/2)};
+  r.p.clips[2].lanes.clear();
+  auto& filler = r.p.add_clip(0, r.model.fill_length(r.p, row));
+  const ClipId id = filler.id;
+  filler.session_only = true;
+  filler.notes = {note(0, 77, beat/8), note(2*beat, 78, bar), note(3*beat, 79, beat/2)};
+  if (session) filler.notes.push_back(note(bar+beat, 80, beat/2));
+  CHECK(r.model.set_slot(r.model.fill_key(row, 0), {id, false}));
+  auto s = build_snapshot(r.p, 8, ++r.version);
+  s->mix_project_generation = 42;
+  project_session(*s, r.p, r.model);
+  CHECK(r.engine.submit(std::move(s)));
+  r.render(12);
+  const auto start = r.samples;
+  if (session) r.send(Action::LaunchScene);
+  else r.engine.play();
+  r.render(2*beat_samples);
+  CHECK(r.engine.playing() && r.engine.session_mode() == session);
+  const auto other = r.engine.session_capture(1);
+  // Request a normal cue before punching. At its bar boundary the hidden track
+  // changes its base source, without playing any of its new history over Fill.
+  if (session) r.send(Action::LaunchSlot, 2);
+  PerformanceMacroRequest hold{42, r.engine.stop_generation(), 0, 0, PerformanceFilter::Off, false,
+                                1, r.model.epoch, r.model.generation, row};
+  r.engine.set_performance_macro(hold);
+  r.render(12);
+  CHECK(r.engine.fill_status().mask == 1 && r.engine.fill_status().result == Engine::FillResult::Playing);
+  const auto has = [&](int track, int pitch, uint64_t at) {
+    return std::any_of(r.trace.on.begin(), r.trace.on.begin()+r.trace.count_on, [&](const auto& on) {
+      return on.track == track && on.pitch == pitch && on.sample == at;
+    });
+  };
+  CHECK(has(0, 78, start + 2*beat_samples) && !has(0, 77, start + 2*beat_samples));
+  CHECK(has(1, 52, start + 2*beat_samples));
+  auto advance = [&](uint64_t end) { if (end > r.samples) r.render(int(end - r.samples)); };
+  if (early) {
+    const auto release = start + (session ? bar_samples + beat_samples + 12 : 3*beat_samples);
+    advance(release);
+    if (session) {
+      CHECK(r.engine.session_state(0).active == 1 && !r.engine.session_capture(0).run);
+      CHECK(r.engine.fill_status().mask == 1 && !has(0, 60, start+bar_samples) && !has(0, 61, start+bar_samples+beat_samples));
+    }
+    r.engine.set_performance_macro({});
+    r.render(12);
+    CHECK(r.engine.fill_status().result == Engine::FillResult::Finished && !r.engine.fill_status().mask);
+    if (session) {
+      const auto resumed = r.engine.session_capture(0);
+      CHECK(resumed.clip == next && resumed.local >= beat && resumed.run);
+      CHECK(r.engine.session_capture(1).run == other.run);
+      advance(start+bar_samples+2*beat_samples+12);
+      CHECK(has(0, 62, start+bar_samples+2*beat_samples));
+    } else {
+      CHECK(has(0, 43, release) && !has(0, 79, release));
+      CHECK(has(1, 53, release));
+    }
+  } else {
+    const auto end = start + bar_samples * (session ? 2 : 1);
+    advance(end+12);
+    CHECK(r.engine.fill_status().result == Engine::FillResult::Finished && !r.engine.fill_status().mask);
+    advance(end+beat_samples*3);
+    CHECK(!has(0, 77, end) && !has(0, 78, end+2*beat_samples));  // key still down, no autorepeat
+    if (session) CHECK(r.engine.session_capture(0).clip == next && r.engine.session_capture(1).run == other.run);
+    else CHECK(has(0, 41, end));
+  }
+  CHECK(std::count_if(r.trace.begin(), r.trace.end(), [&](const auto& e) {
+    return e.clip == id && e.kind == Event::Off && e.id == 78;
+  }) == 1);
+  CHECK(!r.trace.overflow);
+}
+
+
+void fill_voice_ownership(bool kit) {
+  Project p;
+  auto& track = p.tracks.emplace_back();
+  track.voices = 1;
+  SampleData sample;
+  if (kit) {
+    track.instrument = InstrumentType::Sampler;
+    track.sampler.mode = SamplerMode::Kit;
+    track.sampler.kit[0].pan = -1;
+    track.sampler.kit[1].pan = 1;
+    track.sampler.kit[0].choke = track.sampler.kit[1].choke = 1;
+    sample.frames = 32000;
+    sample.channels = 1;
+    sample.pcm.resize(size_t(sample.frames));
+    for (int i = 0; i < sample.frames; ++i)
+      sample.pcm[size_t(i)] = int16_t(10000 * std::sin(i * .023));
+  }
+  SessionGrid grid;
+  grid.install(p); grid.refresh(p, 8);
+  auto& f = p.add_clip(0, p.bar_ticks());
+  f.session_only = true;
+  f.notes = {note(Q/8, kit ? kKitFirstNote+1 : 99, Q)};
+  CHECK(grid.set_slot(grid.fill_key(0,0), {f.id, false}));
+  auto s = build_snapshot(p, 8, 1);
+  s->mix_project_generation = 42;
+  project_session(*s, p, grid);
+  if (kit) s->tracks[0].kit[0] = s->tracks[0].kit[1] = &sample;
+  Engine engine(8);
+  CHECK(engine.submit(std::move(s)));
+  std::array<float, 2 * 256> out{};
+  engine.render(out.data(), 12);
+  CHECK(engine.live_input(0, 0, kit ? kKitFirstNote : 53, 100));
+  engine.play();
+  engine.render(out.data(), 12);
+  engine.set_performance_macro({42, engine.stop_generation(), 0, 0, PerformanceFilter::Off, false,
+                                1, grid.epoch, grid.generation, 0});
+  for (int i = 0; i < 18; ++i) {
+    HeapCalls count;
+    callback_heap = &count;
+    engine.render(out.data(), 256);
+    callback_heap = nullptr;
+    CHECK(!(count.allocated || count.freed));
+  }
+  CHECK(engine.fill_status().result == Engine::FillResult::Playing);
+  double left = 0., right = 0.;
+  for (int i = 0; i < 256; ++i) { left += std::abs(out[2*i]); right += std::abs(out[2*i+1]); }
+  CHECK(left > .01);  // held external note is still playing; scoped kit choke did not kill it
+  if (kit) CHECK(right > .01 && !engine.fill_missed_notes());
+  else CHECK(engine.fill_missed_notes() == 1);  // mono held owner wins over the Fill hit
+  const auto before = engine.stop_generation();
+  for (int i = 0; i < 512; ++i) engine.live_input(63, 0, 0, 0);
+  engine.stop();
+  engine.render(out.data(), 256);
+  CHECK(engine.stop_generation() > before && !engine.fill_status().mask && !engine.playing());
+}
+
+void ui_fill_author_and_trigger() {
+  auto p = project();
+  for (auto& c : p.clips)
+    for (auto& n : c.notes) n.id = c.next_note_id++;
+  SessionFileLayout board;
+  board.present = true;
+  board.tracks[0][0] = {p.clips[0].id, false};
+  board.tracks[1][0] = {p.clips[1].id, false};
+  SessionScreen ui(p, board);
+  auto& app = ui.app;
+  ui.frame(); ui.tap(kR2); ui.tap(kX);
+  if (ui.menu_row("Edit Fill Scenes") >= 0) ui.tap(kA);
+  ui.tap(kStart); ui.tap(kL);
+  CHECK(!app.engine().playing() && app.view() == App::View::Session);
+  ui.tap(kA);  // new blank Fill stays on the grid
+  CHECK(app.view() == App::View::Session && !app.fill_roll() && app.project().clips.size() == p.clips.size() + 1);
+  const auto id = app.project().clips.back().id;
+  ui.tap(kA);
+  CHECK(app.fill_roll() && app.open_clip()->id == id && id != p.clips[0].id);
+  CHECK(app.editor_session_status(app.editor_session_capture()) == "FILL EDIT");
+  const auto plain = app.add_editor_note(id, note(0, 87, Q));
+  CHECK(plain);
+  auto locked = note(Q, 88, Q); locked.set_lock(kParamTimbre, .5f);
+  CHECK(!app.add_editor_note(id, locked));
+  ui.tap(kL | kX);
+  ui.tap(kStart);
+  CHECK(app.fill_roll() && !app.engine().playing());
+  ui.tap(kL2);
+  ui.tap(kX);
+  if (ui.menu_row("Arm Fill 1") >= 0) ui.tap(kA);
+  ui.tap(kDown); // browsing another row cannot arm it
+  ui.tap(kB);    // back to main grid
+  ui.tap(kStart); CHECK(app.engine().playing());
+  ui.tap(kR2 | kY); CHECK(app.performance_macro_open());
+  ui.frame(kRight);
+  CHECK(app.engine().fill_status().result == Engine::FillResult::Playing &&
+        app.engine().fill_status().row == 0 && app.engine().fill_status().mask == 1);
+  ui.frame(); CHECK(app.engine().fill_status().result == Engine::FillResult::Finished);
+  ui.tap(kR | kStart); CHECK(!app.engine().playing() && !app.performance_macro_open());
+  app.stop();
+}
+
 }
 
 int main() {
@@ -1855,6 +2124,14 @@ int main() {
   performance_macro_audio();
   performance_macro_filters_and_wav();
   ui_performance_macro();
+  fill_model_and_portable();
+  fill_phase(false, true, 257);
+  fill_phase(false, false, 12);
+  fill_phase(true, true, 257);
+  fill_phase(true, false, 12);
+  fill_voice_ownership(false);
+  fill_voice_ownership(true);
+  ui_fill_author_and_trigger();
   std::printf("Session gates: %d failed checks\n", failures);
   return failures ? 1 : 0;
 }
