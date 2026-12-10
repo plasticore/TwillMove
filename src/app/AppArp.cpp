@@ -66,7 +66,8 @@ bool App::arp_editor_matches() const {
 }
 
 bool App::arp_matches_input(SessionSlotKey key) const {
-  return arp_.settings.mode != PerfArpMode::Off && arp_.clip && arp_.key.epoch == key.epoch &&
+  return arp_.listening && (engine_->arp_config_pending() || engine_->arp_active()) &&
+         arp_.clip && arp_.key.epoch == key.epoch &&
          arp_.key.track == key.track && (!arp_.key.scene || arp_.key.scene == key.scene);
 }
 
@@ -92,7 +93,7 @@ void App::discard_arp_take() {
 
 void App::clear_arp(const char* reason) {
   if (!arp_.key.epoch) return;
-  const bool was_on = arp_.settings.mode != PerfArpMode::Off;
+  const bool was_on = arp_.listening;
   discard_arp_take();
   if (was_on) engine_->set_arp({}, 0, {});  // guaranteed disable even under queue pressure
   arp_ = {};
@@ -100,30 +101,84 @@ void App::clear_arp(const char* reason) {
   invalidate_all();
 }
 
-void App::apply_arp_settings(PerfArpSettings settings) {
-  if (!arp_editor_matches()) { message("Open Arpeggiator on the target clip again", 3); return; }
-  if (settings == arp_.settings) return;
-  if (arp_.take) { message("Commit or discard this take before changing ARP", 3); return; }
-  if (const auto error = arp_binding_error()) { clear_arp(); message(error, 4); return; }
-  // Only accepted settings own new physical keys. Already-held keys keep their original route.
-  if (settings.mode != PerfArpMode::Off || arp_.settings.mode != PerfArpMode::Off) {
+bool App::apply_arp_settings(PerfArpSettings settings, bool activate) {
+  if (!arp_editor_matches()) { message("Open Arpeggiator on the target clip again", 3); return false; }
+  if (const auto error = arp_binding_error()) { clear_arp(); message(error, 4); return false; }
+  // Remembered defaults are not a live route. Open/browse/Undo must never arm it by accident.
+  // Choosing a new mode, recalling defaults, or starting an audition explicitly arms that clip.
+  const bool listen = settings.mode != PerfArpMode::Off &&
+                      (activate || arp_.listening || settings.mode != arp_.settings.mode);
+  if (settings == arp_.settings && arp_.listening == listen) return true;
+  if (arp_.take && settings.mode != PerfArpMode::Off) {
+    message("Commit or discard this take before changing ARP", 3);
+    return false;
+  }
+  if (listen || arp_.listening) {
     sync_engine();
-    if (settings.mode != PerfArpMode::Off && (synced_revision_ != history_.revision() ||
-        synced_session_ != session_grid_.generation)) {
-      message("Audio layout updating; change ARP mode again", 3);
-      return;
+    if (listen && (synced_revision_ != history_.revision() || synced_session_ != session_grid_.generation)) {
+      message("Audio layout updating; try again", 3);
+      return false;
     }
-    if (!engine_->set_arp(arp_.key, arp_.clip, settings, arp_.reset)) {
-      message("Audio queue busy; ARP settings unchanged", 3);
-      return;
+    if (!engine_->set_arp(arp_.key, arp_.clip, settings, arp_.reset, listen && arp_.latch)) {
+      // Do not let the last accepted chord continue if a reconfiguration could not enter the FIFO.
+      engine_->set_arp({}, 0, {});
+      arp_.listening = arp_.latch = false;
+      discard_arp_take();
+      invalidate_all();
+      message("Audio queue busy; ARP muted, track defaults unchanged", 3);
+      return false;
     }
   }
+  if (!listen) {
+    arp_.latch = false;
+    if (arp_.take) discard_arp_take();
+  }
+  arp_.listening = listen;
   arp_.settings = settings;
+  invalidate_all();
+  return true;
+}
+
+void App::save_arp_defaults() {
+  if (!arp_editor_matches()) return;
+  if (const auto error = arp_binding_error()) { clear_arp(); message(error, 4); return; }
+  if (arp_.take) { message("Commit or discard the take before saving track defaults", 3); return; }
+  if (project_.tracks[size_t(arp_.track_at_bind)].performance_arp == arp_.settings) {
+    message("Track defaults already match"); return;
+  }
+  history_.end_gesture();
+  if (!history_.set_track_performance_arp(arp_.track_at_bind, arp_.settings)) {
+    message("Cannot save defaults to the original track", 3); return;
+  }
+  arp_.saved = arp_.settings;
+  message("Saved to this track. Latch stays live only.", 3);
+  invalidate_all();
+}
+
+void App::toggle_arp_latch() {
+  if (!arp_editor_matches() && !(performance_open() && performance_.control && arp_matches_input(performance_.focus)))
+    return;
+  if (const auto error = arp_binding_error()) { clear_arp(); message(error, 4); return; }
+  if (!arp_.listening || (!engine_->arp_config_pending() && !engine_->arp_active())) {
+    message("Start an ARP audition before enabling Latch", 3); return;
+  }
+  const bool latch = !arp_.latch;
+  if (!engine_->set_arp(arp_.key, arp_.clip, arp_.settings, arp_.reset, latch)) {
+    engine_->set_arp({}, 0, {});
+    arp_.listening = arp_.latch = false;
+    discard_arp_take();
+    message("Audio queue busy; ARP muted", 3);
+  } else {
+    arp_.latch = latch;
+    message(latch ? "Latch on: the next chord replaces the last" : "Latch off: held chord released", 2);
+  }
   invalidate_all();
 }
 
 std::string App::arp_mode_text() const {
-  return arp_editor_matches() ? perf_arp_name(arp_.settings.mode) : "Off";
+  if (!arp_editor_matches()) return "Off";
+  if (arp_.listening || arp_.settings.mode == PerfArpMode::Off) return perf_arp_name(arp_.settings.mode);
+  return std::string(perf_arp_name(arp_.settings.mode)) + " (idle)";
 }
 
 std::string App::arp_take_text() const {
@@ -146,14 +201,31 @@ void App::update_arp() {
   if (!arp_.key.epoch) return;
   // A UI-accepted command can later be rejected by an incompatible snapshot (e.g. missing
   // sample data), or an active route can be invalidated. Never keep eating untransformed keys.
-  if (arp_.settings.mode != PerfArpMode::Off && !engine_->arp_config_pending() && !engine_->arp_active()) {
-    clear_arp("ARP audio route unavailable; audition cleared");
-    return;
+  if (arp_.listening && !engine_->arp_config_pending()) {
+    if (!engine_->arp_active()) {
+      arp_.listening = arp_.latch = false;
+      discard_arp_take();
+      message("ARP audio route unavailable; audition cleared", 3);
+      invalidate_all();
+    } else if (arp_.latch != engine_->arp_latch_enabled()) {
+      arp_.latch = engine_->arp_latch_enabled();
+      invalidate_all();
+    }
   }
+  const bool retained = arp_.listening && arp_.latch && engine_->arp_has_latched_input();
+  if (retained != arp_.retained) { arp_.retained = retained; invalidate_all(); }
   if (arp_.checked_revision != history_.revision() || arp_.checked_generation != session_grid_.generation) {
     arp_.checked_revision = history_.revision();
     arp_.checked_generation = session_grid_.generation;
     if (const auto error = arp_binding_error()) { clear_arp(error); return; }
+    const auto& saved = project_.tracks[size_t(arp_.track_at_bind)].performance_arp;
+    if (saved != arp_.saved) {
+      // Follow Undo/Redo in the inspector. An explicit preview remains independent of the
+      // preset; never transform another live key or restart a latch merely because history moved.
+      if (!arp_.listening && arp_.settings == arp_.saved) arp_.settings = saved;
+      arp_.saved = saved;
+      invalidate_all();
+    }
     const Clip& source = *project_.find_clip(arp_.clip);
     if (arp_.take && (!arp_.original || !(*arp_.original == source) ||
                       arp_.original->session_only != source.session_only)) {
@@ -191,6 +263,7 @@ void App::start_arp_take() {
   if (arp_.take) { message("Commit or discard the existing take first", 3); return; }
   if (const auto error = arp_binding_error()) { message(error, 4); return; }
   if (arp_.settings.mode == PerfArpMode::Off) { message("Choose an ARP mode first"); return; }
+  if (!arp_.listening && !apply_arp_settings(arp_.settings, true)) return;
   const Clip& clip = *project_.find_clip(arp_.clip);
   if (arp_.placement && (arp_.placement->offset || arp_.placement->length < clip.length)) {
     message("Use an untrimmed placement starting at clip tick zero", 4);
@@ -203,7 +276,11 @@ void App::start_arp_take() {
   }
   sync_engine();
   const auto id = engine_->begin_arp_take(clip.length);
-  if (!id) { message("Audio queue busy; take was not armed", 3); return; }
+  if (!id) {
+    engine_->reset_arp_input();
+    message("Audio queue busy; chord released, take not armed", 3);
+    return;
+  }
   arp_.original = clip;
   arp_.take = id;
   arp_.receipts.clear();
@@ -281,9 +358,10 @@ void App::play_arp_pads() {
   if (!arp_editor_matches() || arp_.settings.mode == PerfArpMode::Off) { message("Choose an ARP mode first"); return; }
   if (const auto error = arp_binding_error()) { message(error, 4); return; }
   if (song_busy()) { message("Stop Song before playing ARP pads", 3); return; }
+  if (!arp_.listening && !apply_arp_settings(arp_.settings, true)) return;
   const int col = session_grid_.column_for_track(arp_.key.track);
   const auto focus = arp_.key.scene ? arp_.key : session_grid_.slot_key(session_row_, col);
-  show(View::Session);
+  switch_view(View::Session, true);
   open_performance(focus);  // no implicit transport launch and no raw note-record arm
 }
 
@@ -311,13 +389,14 @@ void App::open_arpeggiator() {
     arp_.clip = open_clip()->id;
     arp_.track_at_bind = track_;
     arp_.reset = track.session_reset;
+    arp_.settings = arp_.saved = track.performance_arp;  // display only; no audio command
     arp_.checked_revision = history_.revision();
     arp_.checked_generation = session_grid_.generation;
   }
   if (const auto error = arp_binding_error()) { clear_arp(); message(error, 4); return; }
   const auto id = arp_.clip;
   open_inspector("Arpeggiator", {
-    {"Mode", [this] { return std::string(perf_arp_name(arp_.settings.mode)); }, [this](int d, bool) {
+    {"Mode", [this] { return arp_mode_text(); }, [this](int d, bool) {
       auto s = arp_.settings; s.mode = cycle(s.mode, d); apply_arp_settings(s);
     }},
     {"Division", [this] { return std::string(perf_arp_name(arp_.settings.rate)); }, [this](int d, bool) {
@@ -329,12 +408,23 @@ void App::open_arpeggiator() {
     {"Pattern", [this] { return std::string(perf_arp_name(arp_.settings.pattern)); }, [this](int d, bool) {
       auto s = arp_.settings; s.pattern = cycle(s.pattern, d); apply_arp_settings(s);
     }},
+    {"Chord", [this] { return std::string(perf_arp_name(arp_.settings.chord)); }, [this](int d, bool) {
+      auto s = arp_.settings; s.chord = cycle(s.chord, d); apply_arp_settings(s);
+    }},
+    {"Latch", [this] { return std::string(arp_.latch ? (arp_.retained ? "On: holding" : "On: ready") : "Off"); },
+              [this](int d, bool) { if ((d > 0) != arp_.latch) toggle_arp_latch(); },
+              [this] { toggle_arp_latch(); }},
     {"Arm one loop", [this] { return arp_take_text(); }, nullptr, [this] { start_arp_take(); }},
     {"Play pads", [] { return std::string("Performance keyboard"); }, nullptr, [this] { play_arp_pads(); }},
     {"Commit to Clip", [this] { return arp_.take ? arp_take_text() : std::string("Overdub"); }, nullptr,
                       [this] { commit_arp_take(); }},
     {"Discard take", [this] { return arp_.take ? std::string("Keep original") : std::string("-"); }, nullptr,
         [this] { if (arp_.take) { discard_arp_take(); message("ARP take discarded"); } }},
+    {"Use track defaults", [this] {
+      return std::string(perf_arp_name(arp_.saved.mode)) + " / " + perf_arp_name(arp_.saved.chord);
+    }, nullptr, [this] { update_arp(); apply_arp_settings(arp_.saved, true); }},
+    {"Save track defaults", [this] { return std::string(arp_.settings == arp_.saved ? "Already saved" : "Save preview"); },
+                           nullptr, [this] { save_arp_defaults(); }},
   }, "Track " + std::to_string(track_ + 1) + " / Clip #" + std::to_string(id));
 }
 }  // namespace twill

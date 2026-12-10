@@ -782,7 +782,7 @@ bool Track::operator==(const Track& o) const {
   return name == o.name && colour == o.colour && instrument == o.instrument && voices == o.voices &&
          macro == o.macro && sampler == o.sampler && tone == o.tone && level == o.level && pan == o.pan &&
          send_chorus == o.send_chorus && send_delay == o.send_delay && send_reverb == o.send_reverb &&
-         timing_ms == o.timing_ms && swing == o.swing &&
+         timing_ms == o.timing_ms && swing == o.swing && performance_arp == o.performance_arp &&
          std::equal(std::begin(mods), std::end(mods), std::begin(o.mods)) && midi_channel == o.midi_channel &&
          midi_cc[0] == o.midi_cc[0] && midi_cc[1] == o.midi_cc[1] &&
 #if TWILL_PLUGINS

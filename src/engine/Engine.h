@@ -7,6 +7,7 @@
 #pragma once
 #include <array>
 #include <atomic>
+#include <bitset>
 #include <cmath>
 #include <condition_variable>
 #include <cstdint>
@@ -180,7 +181,14 @@ class Engine {
   // UI producer. A scene-less target addresses an Arrangement clip on that stable track.
   // Only the internal macro and single pitched sampler are supported. Empty/Off always
   // releases the old target, including under queue saturation.
-  bool set_arp(SessionSlotKey target, ClipId clip, const PerfArpSettings& settings, uint64_t track_reset = UINT64_MAX);
+  // Latch is live input policy, not a stored Track setting or a second playback source.
+  bool set_arp(SessionSlotKey target, ClipId clip, const PerfArpSettings& settings,
+               uint64_t track_reset = UINT64_MAX, bool latch = false);
+  // Ordered even with a saturated FIFO. Kill only the generated gesture; leave the current
+  // route and a completed take intact. A still-held former owner needs an actual Off.
+  void reset_arp_input();
+  bool arp_latch_enabled() const { return arp_latch_enabled_.load(std::memory_order_acquire); }
+  bool arp_has_latched_input() const { return arp_latch_populated_.load(std::memory_order_acquire); }
   bool arp_config_pending() const { return arp_config_ack_.load(std::memory_order_acquire) < arp_ui_config_; }
   bool arp_active() const { return arp_enabled_.load(std::memory_order_acquire); }
   enum class ArpTakeState : uint8_t { Pending, Recording, Ready, Stale, Overflow, Unsupported, Empty };
@@ -218,7 +226,8 @@ class Engine {
  private:
   struct Command {
     enum Kind : uint8_t { Play, Stop, Locate, Audition, Preview, LiveOn, LiveOff, Tempo, Session, StopSong,
-                          SetArp, ClearArp, BeginArpTake, CancelArpTake } kind;
+                          SetArp, ClearArp, BeginArpTake, CancelArpTake,
+                          ResetArpInput, ArpQueuePressure, DisableArpLatch } kind;
     int track;
     uint8_t pitch;
     double value;
@@ -229,6 +238,7 @@ class Engine {
     ClipId arp_clip = 0;
     PerfArpSettings arp_settings{};
     uint64_t arp_reset = UINT64_MAX;
+    bool arp_latch = false;
   };
   struct Voice {
     int track = -1;            // -1: free
@@ -369,7 +379,9 @@ class Engine {
   static constexpr int kArpVoiceOwner = int(kLiveKeys);
   static_assert(kInputSlots == PerfArpHeld::kOwners, "keep ARP physical ownership disjoint");
   void apply_arp_command(const Command& cmd);
-  void arp_release_input(int owner);
+  void arp_press_input(unsigned slot, uint8_t pitch, uint8_t velocity);
+  void arp_release_input(int owner, bool physical_off);
+  void arp_forget_inputs();
   void arp_grid(double tps);
   void arp_transport_change(bool keep_keys);
   void arp_reanchor_preview(double old_tps);
@@ -386,11 +398,18 @@ class Engine {
   int arp_track_ = -1;
   Tick arp_length_ = 0;
   PerfArpSettings arp_settings_{};
-  PerfArpHeld arp_held_;
+  PerfArpHeld arp_held_;      // actually-down owners (including distinct sources sharing a root)
+  PerfArpHeld arp_gesture_;   // latch: union of the roots in this gesture, indexed by pitch
+  std::array<uint8_t, kMidiPitches> arp_gesture_peak_{};
+  PerfArpPool arp_pool_;      // pre-voiced on input changes, consumed once per existing grid edge
+  std::bitset<kInputSlots> arp_claimed_, arp_wait_off_;
+  bool arp_latch_ = false;
+  std::atomic<bool> arp_latch_enabled_{false}, arp_latch_populated_{false};
   PerfArpCursor arp_cursor_;
   std::atomic<bool> arp_enabled_{false};
   std::atomic<uint64_t> arp_config_ack_{0};
   uint64_t arp_ui_config_ = 0;  // UI producer only
+  Command arp_ui_last_{Command::ClearArp, 0, 0, 0, nullptr};  // recognize latch-only Off for guaranteed delivery
   uint32_t arp_dsp_rng_ = 0x54f1a4b3u;  // never perturb ordinary note probability or modulation draws
   uint64_t arp_preview_clock_ = 0, arp_watchdog_ = 0;
   double arp_preview_phase_ = 0;
@@ -408,8 +427,10 @@ class Engine {
   SpscQueue<PerfArpReceipt, kArpReceiptCapacity> arp_receipts_;
   std::atomic<uint64_t> arp_published_{0};
   uint64_t arp_ui_take_ = 0;  // UI producer/consumer; never read by audio
-  uint64_t arp_clear_sequence_ = 0, arp_cancel_sequence_ = 0;
+  uint64_t arp_clear_sequence_ = 0, arp_cancel_sequence_ = 0, arp_input_barrier_ = 0;
+  uint64_t arp_pressure_barrier_ = 0;  // a queued latch-enable can be older than an urgent barrier
   std::atomic<uint64_t> urgent_arp_clear_{0}, urgent_arp_cancel_{0};
+  std::atomic<uint64_t> urgent_arp_reset_{0}, urgent_arp_pressure_{0}, urgent_latch_off_{0};
   static constexpr size_t live_key(int track, uint8_t pitch) {
     return size_t(track) * kMidiPitches + pitch;
   }
@@ -591,9 +612,9 @@ class Engine {
   // Reused as scratch when there are overflow releases.
   struct UrgentCommand {
     uint64_t sequence;
-    size_t key;  // physical owner, or kLiveKeys+[0: Stop, 1: SongStop, 2: ArpOff, 3: CancelTake]
+    size_t key;  // physical owner, or kLiveKeys+[Stop, SongStop, ArpOff, CancelTake, InputReset, Pressure, LatchOff]
   };
-  std::array<UrgentCommand, kLiveKeys + 4> urgent_commands_{};
+  std::array<UrgentCommand, kLiveKeys + 7> urgent_commands_{};
 
   // Audio thread.
   Snapshot* snap_ = nullptr;

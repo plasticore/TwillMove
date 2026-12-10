@@ -40,7 +40,8 @@ Binding binding(const Snapshot& s, SessionSlotKey key, ClipId id) {
 }
 }  // namespace
 
-bool Engine::set_arp(SessionSlotKey target, ClipId clip, const PerfArpSettings& settings, uint64_t track_reset) {
+bool Engine::set_arp(SessionSlotKey target, ClipId clip, const PerfArpSettings& settings,
+                     uint64_t track_reset, bool latch) {
   const bool clear = !target.epoch || settings.mode == PerfArpMode::Off;
   if (!clear && (!target.track || !clip || !perf_arp_valid(settings))) return false;
   Command cmd{clear ? Command::ClearArp : Command::SetArp, 0, 0, 0, nullptr};
@@ -50,9 +51,33 @@ bool Engine::set_arp(SessionSlotKey target, ClipId clip, const PerfArpSettings& 
   cmd.arp_reset = track_reset;  // a queued UI snapshot may not yet be the playing revision
   cmd.arp_clip = clip;
   cmd.arp_settings = settings;
-  if (!queue_command(cmd)) return false;
+  cmd.arp_latch = !clear && latch;
+  // A latch-only Off must not be lost to a full command queue. Its sole safe effect is
+  // to disable this transient policy, so its overflow mailbox only needs the sequence.
+  const auto& last = arp_ui_last_;
+  const bool off_only = !clear && !latch && last.kind == Command::SetArp && last.arp_latch &&
+      last.session.epoch == target.epoch && last.session.scene == target.scene &&
+      last.session.track == target.track && last.arp_clip == clip &&
+      last.arp_settings == settings && last.arp_reset == track_reset;
+  auto message = cmd;
+  if (off_only) message.kind = Command::DisableArpLatch;
+  if (!queue_command(message)) {
+    // With latch Off throughout, keep P5A's unchanged still-physical route on refusal.
+    // When latch was or would be involved, never leave an ambiguous sustained selection.
+    if (!last.arp_latch && !latch) return false;
+    Command panic{Command::ClearArp, 0, 0, 0, nullptr};
+    queue_command(panic);
+    arp_ui_last_ = panic;
+    arp_ui_config_ = command_sequence_;
+    return false;
+  }
+  arp_ui_last_ = cmd;
   arp_ui_config_ = command_sequence_;
   return true;
+}
+
+void Engine::reset_arp_input() {
+  queue_command(Command{Command::ResetArpInput, 0, 0, 0, nullptr});
 }
 
 uint64_t Engine::begin_arp_take(Tick length) {
@@ -119,26 +144,77 @@ void Engine::close_arp_pulse(double end) {
   if (!actual.fits(arp_take_length_) || arp_take_notes_ >= kArpReceiptCapacity ||
       !arp_receipts_.push(actual)) {
     arp_next_step_ = -1;
+    arp_forget_inputs();  // losing an edge cancels this gesture, not another voice on this pitch
     publish_arp(ArpTakeState::Overflow);  // earlier receipts cannot authorize a partial write
   } else {
     ++arp_take_notes_;
   }
 }
 
-void Engine::arp_release_input(int owner) {
-  if (arp_track_ < 0 || owner < int(kTrackLiveKeys) || owner >= int(kLiveKeys)) return;
-  if (!arp_held_.release(unsigned(owner - int(kTrackLiveKeys))) || arp_held_.size()) return;
+void Engine::arp_press_input(unsigned slot, uint8_t pitch, uint8_t velocity) {
+  const bool first_physical = !arp_held_.size();
+  const bool was_silent = !arp_pool_.size();
+  if (!arp_held_.set(slot, pitch, velocity)) return;
+  arp_claimed_.set(slot);
+  if (arp_latch_) {
+    if (first_physical) {
+      // New gesture after all previous fingers went up: replace (never append to) the
+      // previous selection. Do not cut the incumbent gate or seek the running grid.
+      arp_gesture_.clear();
+      arp_gesture_peak_.fill(0);
+      arp_cursor_.rewind();
+    }
+    if (velocity > arp_gesture_peak_[pitch]) {
+      arp_gesture_peak_[pitch] = velocity;
+      arp_gesture_.set(pitch, pitch, velocity);  // one retained root, even across recycled slots
+      arp_pool_ = arp_gesture_.chord_pool(arp_settings_.chord);
+    }
+    arp_latch_populated_.store(true, std::memory_order_release);
+  } else {
+    arp_pool_ = arp_held_.chord_pool(arp_settings_.chord);
+  }
+  if (first_physical) arp_watchdog_ = clock_ + 120u * kSampleRate;
+  if (was_silent)
+    arp_new_preview_ = !playing_.load(std::memory_order_relaxed) && arp_state_ != ArpTakeState::Recording;
+}
+
+void Engine::arp_release_input(int owner, bool physical_off) {
+  if (owner < int(kTrackLiveKeys) || owner >= int(kLiveKeys)) return;
+  const auto slot = unsigned(owner - int(kTrackLiveKeys));
+  if (physical_off) arp_wait_off_.reset(slot);  // valid even after disable, reroute or project replacement
+  if (!arp_claimed_.test(slot)) return;
+  arp_claimed_.reset(slot);
+  if (!arp_held_.release(slot)) return;
+  if (arp_latch_) {
+    if (arp_held_.size() == 0) arp_watchdog_ = 0;  // no lost physical Off: intentional sustain
+    return;  // retain the whole gesture, including fingers that were released first
+  }
+  arp_pool_ = arp_held_.chord_pool(arp_settings_.chord);
+  if (arp_pool_.size()) return;
   close_arp_pulse(arp_phase());
   arp_cursor_.rewind();
   arp_next_step_ = -1;
   if (arp_state_ == ArpTakeState::Pending) arp_take_origin_ = -1;
 }
 
+void Engine::arp_forget_inputs() {
+  // Old owners cannot sound on a replacement track (even as raw notes) until they
+  // really release. Other players' held notes and their MIDI debts are untouched.
+  arp_wait_off_ |= arp_claimed_;
+  arp_claimed_.reset();
+  arp_held_.clear();
+  arp_gesture_.clear();
+  arp_gesture_peak_.fill(0);
+  arp_pool_ = {};
+  arp_watchdog_ = 0;
+  arp_latch_populated_.store(false, std::memory_order_release);
+}
+
 void Engine::arp_transport_change(bool keep_keys) {
   if (arp_track_ < 0) return;
   if (!keep_keys || arp_state_ == ArpTakeState::Recording) invalidate_arp(ArpTakeState::Stale, false);
   close_arp_pulse(arp_phase());
-  if (!keep_keys) arp_held_.clear();
+  if (!keep_keys) arp_forget_inputs();
   arp_cursor_.rewind();
   arp_next_step_ = -1;
   arp_take_origin_ = -1;
@@ -161,6 +237,8 @@ void Engine::reconcile_arp(const Snapshot& next) {
     invalidate_arp(ArpTakeState::Stale, true);
     arp_transport_change(false);
     arp_track_ = -1;
+    arp_latch_ = false;
+    arp_latch_enabled_.store(false, std::memory_order_release);
     arp_enabled_.store(false, std::memory_order_release);
     return;
   }
@@ -171,6 +249,26 @@ void Engine::reconcile_arp(const Snapshot& next) {
 }
 
 void Engine::apply_arp_command(const Command& c) {
+  if (c.kind == Command::ResetArpInput || c.kind == Command::ArpQueuePressure) {
+    // Urgent mailboxes can precede a previously enqueued config outside this callback's
+    // FIFO watermark. Remember pressure even while latch is Off, then reject older latched
+    // Ons/takes when that config arrives. Do not reject ordinary nonlatched P5A input.
+    const bool pressure = c.kind == Command::ArpQueuePressure;
+    auto& barrier = pressure ? arp_pressure_barrier_ : arp_input_barrier_;
+    if (c.sequence <= barrier) return;
+    barrier = c.sequence;
+    if (!pressure || arp_latch_) arp_transport_change(false);  // Ready survives gesture-only release
+    return;
+  }
+  if (c.kind == Command::DisableArpLatch) {
+    if (c.sequence <= arp_clear_sequence_) return;
+    arp_clear_sequence_ = c.sequence;
+    arp_transport_change(false);
+    arp_latch_ = false;
+    arp_latch_enabled_.store(false, std::memory_order_release);
+    arp_config_ack_.store(c.sequence, std::memory_order_release);
+    return;
+  }
   if (c.kind == Command::CancelArpTake) {
     if (c.sequence <= arp_cancel_sequence_) return;
     arp_cancel_sequence_ = c.sequence;
@@ -185,12 +283,19 @@ void Engine::apply_arp_command(const Command& c) {
         arp_key_.epoch == key.epoch && arp_key_.track == key.track && arp_key_.scene == key.scene &&
         c.arp_clip == arp_clip_ && c.arp_settings == arp_settings_ &&
         (c.arp_reset == UINT64_MAX || c.arp_reset == snap_->tracks[arp_track_].track_reset)) {
+      // Only the transient switch changed: a Ready take still describes this exact Clip.
+      if (c.arp_latch != arp_latch_) {
+        arp_transport_change(false);
+        arp_latch_ = c.arp_latch;
+        arp_latch_enabled_.store(arp_latch_, std::memory_order_release);
+      }
       arp_config_ack_.store(c.sequence, std::memory_order_release);
       return;
     }
     invalidate_arp(ArpTakeState::Stale, true);
     arp_transport_change(false);
     arp_track_ = -1;
+    arp_latch_ = false;
     if (c.kind == Command::SetArp && snap_) {
       const Binding dest = binding(*snap_, key, c.arp_clip);
       if (dest.track >= 0 && dest.length > 0 && perf_arp_valid(c.arp_settings) &&
@@ -200,11 +305,13 @@ void Engine::apply_arp_command(const Command& c) {
         arp_key_ = key;
         arp_clip_ = c.arp_clip;
         arp_settings_ = c.arp_settings;
+        arp_latch_ = c.arp_latch;
         arp_cursor_.reset();
         arp_next_step_ = -1;
         arp_new_preview_ = true;
       }
     }
+    arp_latch_enabled_.store(arp_latch_, std::memory_order_release);
     arp_enabled_.store(arp_track_ >= 0, std::memory_order_release);
     arp_config_ack_.store(c.sequence, std::memory_order_release);
     return;
@@ -216,7 +323,8 @@ void Engine::apply_arp_command(const Command& c) {
   arp_take_length_ = Tick(c.value);
   arp_take_notes_ = 0;
   arp_take_origin_ = -1;
-  if (c.sequence <= std::max({arp_cancel_sequence_, arp_clear_sequence_, applied_stop_}) ||
+  if (c.sequence <= std::max({arp_cancel_sequence_, arp_clear_sequence_, arp_input_barrier_, applied_stop_,
+                               arp_latch_ ? arp_pressure_barrier_ : uint64_t(0)}) ||
       (arp_track_ >= 0 && arp_take_length_ != arp_length_)) { publish_arp(ArpTakeState::Stale); return; }
   if (arp_track_ < 0 || arp_take_length_ <= 0) { publish_arp(ArpTakeState::Unsupported); return; }
   const auto& t = snap_->tracks[arp_track_];
@@ -246,11 +354,11 @@ void Engine::arp_grid(double tps) {
   if (!(tps > 0) || !std::isfinite(tps)) {
     invalidate_arp(ArpTakeState::Unsupported, false);
     close_arp_pulse(arp_off_);
-    arp_held_.clear();
+    arp_forget_inputs();
     return;
   }
   const bool playing = playing_.load(std::memory_order_relaxed);
-  if (!playing && arp_new_preview_ && arp_held_.size() && arp_state_ != ArpTakeState::Recording) {
+  if (!playing && arp_new_preview_ && arp_pool_.size() && arp_state_ != ArpTakeState::Recording) {
     // The actual first audio grid is preview zero, even if the UI On arrived mid-grid.
     arp_preview_clock_ = clock_;
     arp_preview_phase_ = 0;
@@ -264,12 +372,12 @@ void Engine::arp_grid(double tps) {
     close_arp_pulse(arp_take_origin_ + arp_take_length_);
     if (arp_state_ == ArpTakeState::Recording)
       publish_arp(arp_take_notes_ ? ArpTakeState::Ready : ArpTakeState::Empty);
-    arp_held_.clear();  // stop the audition at the take boundary; no unintended second pass
+    arp_forget_inputs();  // stop the audition at the take boundary; no unintended second pass
     arp_cursor_.rewind();
     arp_next_step_ = -1;
     return;
   }
-  if (!arp_held_.size()) return;
+  if (!arp_pool_.size()) return;
   if (!playing && arp_watchdog_ && clock_ >= arp_watchdog_ &&
       arp_state_ != ArpTakeState::Pending && arp_state_ != ArpTakeState::Recording) {
     arp_transport_change(false);  // a stuck key cannot keep a stopped preview running indefinitely
@@ -305,7 +413,7 @@ void Engine::arp_grid(double tps) {
   if (now + kEdgeTolerance < edge) return;
   ++arp_next_step_;  // step ordinal, not accumulated floating time; no burst of missed events
   close_arp_pulse(edge);  // gate 100%: Off unambiguously precedes the following On
-  const PerfArpNote choice = arp_cursor_.next(arp_settings_, arp_held_);
+  const PerfArpNote choice = arp_cursor_.next(arp_settings_, arp_pool_);
   if (!choice.velocity) return;
 
   // The transformer must not steal somebody else's held key to make a generated attack.
@@ -335,7 +443,7 @@ void Engine::arp_grid(double tps) {
       ((synth_limited && !synth_released) ||
        (!synth_limited && (busy >= max_voices_ || (!free && busy > 0)) && !released)))) {
     invalidate_arp(ArpTakeState::Unsupported, false);  // no partial write and no unrelated Off
-    arp_held_.clear();
+    arp_forget_inputs();
     arp_cursor_.rewind();
     arp_next_step_ = -1;
     return;

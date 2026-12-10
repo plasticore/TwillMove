@@ -45,7 +45,10 @@ bool App::send_session_at(SessionSlotKey target, Engine::SessionAction action, b
   const uint64_t sequence = engine_->request_session({action, target.epoch, snapshot_counter_,
       session_grid_.generation, target.track, target.scene, immediate, cancel_cue});
   if (sequence) session_request_ = sequence;
-  else message("Audio queue full", 3);
+  else {
+    if (arp_matches_input(target)) engine_->reset_arp_input();
+    message("Audio queue full", 3);
+  }
   invalidate(content_);
   return sequence != 0;
 }
@@ -120,8 +123,15 @@ void App::handle_session() {
 
 void App::move_session_cursor(int rows, int columns) {
   if (!rows && !columns) return;
-  session_row_ = std::clamp(session_row_ + rows, 0, SessionGrid::kScenes - 1);
-  session_column_ = std::clamp(session_column_ + columns, 0, SessionGrid::kColumns - 1);
+  const int row = std::clamp(session_row_ + rows, 0, SessionGrid::kScenes - 1);
+  const int col = std::clamp(session_column_ + columns, 0, SessionGrid::kColumns - 1);
+  if (row == session_row_ && col == session_column_) return;
+  // In Control, only A confirms a new playable target. In Browse the cursor itself selects MIDI input.
+  if (view_ == View::Session && !performance_open() &&
+      arp_matches_input(session_grid_.slot_key(session_row_, session_column_)))
+    engine_->reset_arp_input();
+  session_row_ = row;
+  session_column_ = col;
   invalidate(content_);
 }
 
@@ -136,8 +146,7 @@ bool App::focus_session_slot(SessionSlotKey key) {
   const int row = session_grid_.row_for_scene(key.scene);
   const int column = session_grid_.column_for_track(key.track);
   if (row < 0 || session_grid_.track_index(project_, column) < 0) return false;
-  session_row_ = row;
-  session_column_ = column;
+  move_session_cursor(row - session_row_, column - session_column_);
   return true;
 }
 
@@ -276,7 +285,7 @@ void App::open_session_cell_menu() {
       if (edit_session_cell_allowed() && history_.set_session_slot(key, {})) close_inspector();
     }});
   }
-  if (arp_.key.epoch && arp_.settings.mode != PerfArpMode::Off)
+  if (arp_.key.epoch && (arp_.listening || arp_.take))
     items.push_back({"Return to ARP clip", [this] { return arp_take_text(); }, nullptr,
                      [this] { return_to_arp_clip(); }});
   items.push_back(song_item);
@@ -369,9 +378,7 @@ void App::pointer_session(const Gesture& g) {
   for (int row = 0; row < SessionGrid::kScenes; ++row)
     for (int col = 0; col < SessionGrid::kColumns; ++col)
       if (session_cell(row, col).contains(g.x, g.y)) {
-        session_row_ = row;
-        session_column_ = col;
-        invalidate(content_);
+        move_session_cursor(row - session_row_, col - session_column_);
         session_launch_press_ = {};
         if (performance_open()) {
           if (performance_.control && g.button == 1 && g.taps >= 2)
@@ -407,7 +414,9 @@ void App::draw_session(Canvas& c) {
   const std::string mode = song.active ? (song.entry >= 0 ? "SONG: SECTION " + std::to_string(song.entry + 1) : "SONG: STARTING")
                                        : engine_->playing() ? "TRANSPORT: PLAYING" : "TRANSPORT: STOPPED";
   c.text(body, content_.right() - u(8) - body.measure(mode.c_str()), y + int(u(17)), mode.c_str(), th.text);
-  const char* keys = control ? "L1+A: REC ARM   R2: LAUNCH" : "L1+Y: PLAY PADS   R1+START: STOP ALL";
+  const char* keys = control && arp_matches_input(performance_.focus)
+      ? (arp_.latch ? (arp_.retained ? "Y: LATCH (HELD)" : "Y: LATCH (ON)") : "Y: LATCH (OFF)")
+      : control ? "L1+A: REC ARM   R2: LAUNCH" : "L1+Y: PLAY PADS   R1+START: STOP ALL";
   c.text(body, content_.right() - u(8) - body.measure(keys), y + int(u(30)), keys, th.text_secondary);
   c.text(status_font, x, y + int(u(47)), "SCENE", th.text_secondary);
 

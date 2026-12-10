@@ -1,34 +1,19 @@
-// Live performance arpeggiation. Independent of both the chiptune oscillator's ArpRate
-// and the Project file format. These small values cross the UI/audio boundary by copy.
+// Bounded runtime live arpeggiation. Track defaults live in PerformanceArpSettings.h;
+// input owners, playback state and take receipts never enter the project file.
 #pragma once
 
 #include <array>
 #include <cstdint>
 
+#include "model/PerformanceArpSettings.h"
 #include "model/Project.h"
 
 namespace twill {
 
-enum class PerfArpMode : uint8_t { Off, Up, Down, UpDown, Random, Pattern, kCount };
-enum class PerfArpRate : uint8_t { Eighth, Sixteenth, ThirtySecond, kCount };
-enum class PerfArpPattern : uint8_t { Pulse, Skip, kCount };
-
-struct PerfArpSettings {
-  PerfArpMode mode = PerfArpMode::Off;
-  PerfArpRate rate = PerfArpRate::Sixteenth;
-  int gate_percent = 50;  // 1..100; a full gate ends exactly at the following grid boundary
-  PerfArpPattern pattern = PerfArpPattern::Pulse;
-
-  bool operator==(const PerfArpSettings& o) const noexcept {
-    return mode == o.mode && rate == o.rate && gate_percent == o.gate_percent && pattern == o.pattern;
-  }
-  bool operator!=(const PerfArpSettings& o) const noexcept { return !(*this == o); }
-};
-
-bool perf_arp_valid(const PerfArpSettings& settings) noexcept;
 const char* perf_arp_name(PerfArpMode mode) noexcept;
 const char* perf_arp_name(PerfArpRate rate) noexcept;
 const char* perf_arp_name(PerfArpPattern pattern) noexcept;
+const char* perf_arp_name(PerfArpChord chord) noexcept;
 // Straight nominal clip ticks only. A malformed rate/setting returns zero, not a silently
 // substituted clock. The engine owns transport phase, including tempo changes and stops.
 Tick perf_arp_step_ticks(PerfArpRate rate) noexcept;
@@ -37,6 +22,22 @@ Tick perf_arp_gate_ticks(const PerfArpSettings& settings) noexcept;
 struct PerfArpNote {
   uint8_t pitch = 0;
   uint8_t velocity = 0;  // 0 = rest, not MIDI pitch 0 (which is playable)
+};
+
+// Already-voiced, ascending unique pitches for one gesture. No physical owner semantics:
+// two sources may contribute to one output pitch; only the louder present velocity wins.
+// Copyable by value for an incumbent selection; never send 3 independent MIDI owners.
+class PerfArpPool {
+ public:
+  int size() const noexcept { return size_; }
+  PerfArpNote at(int ordinal) const noexcept {
+    return ordinal >= 0 && ordinal < size_ ? notes_[unsigned(ordinal)] : PerfArpNote{};
+  }
+
+ private:
+  friend class PerfArpHeld;
+  std::array<PerfArpNote, 128> notes_{};
+  int size_ = 0;
 };
 
 // Physical owner indices 0..135 are distinct even when notes share a pitch. The engine
@@ -53,6 +54,7 @@ class PerfArpHeld {
   void clear() noexcept;
   int size() const noexcept { return size_; }
   PerfArpNote at(int ordinal) const noexcept;  // invalid ordinal = rest
+  PerfArpPool chord_pool(PerfArpChord chord) const noexcept;
 
  private:
   struct PitchState { uint8_t owners = 0, peak = 0; };
@@ -73,8 +75,12 @@ class PerfArpCursor {
   void reset(uint32_t seed = kDefaultSeed) noexcept;
   void rewind() noexcept;  // first ordinal and first draw for this seed
   PerfArpNote next(const PerfArpSettings& settings, const PerfArpHeld& held) noexcept;
+  // Select from a pre-voiced pool; never expand it a second time.
+  PerfArpNote next(const PerfArpSettings& settings, const PerfArpPool& pool) noexcept;
 
  private:
+  template<typename Pitches>
+  PerfArpNote next_pitches(const PerfArpSettings& settings, const Pitches& pitches) noexcept;
   uint64_t occurrence_ = 0;
   uint32_t seed_ = kDefaultSeed;
   uint32_t random_ = kDefaultSeed;

@@ -249,7 +249,9 @@ void App::step_view(int by) {
   show(order[(current + by % count + count) % count]);
 }
 
-void App::show(View v) {
+void App::show(View v) { switch_view(v, false); }
+
+void App::switch_view(View v, bool transfer_arp) {
   if (v == view_ || (v == View::Session && !session_prototype_)) return;
   session_launch_press_ = {};
   // Leaving Song is navigation only: the callback owns its chain and continues playing.
@@ -261,6 +263,9 @@ void App::show(View v) {
     roll_->finish_edit();
     session_editor_ = {};
   }
+  // Moving from the Arpeggiator directly to its own pads is an explicit handoff of the same
+  // bound target (including an armed empty take). Ordinary tab navigation never holds its chord.
+  if (!transfer_arp && !performance_open() && arp_.listening) engine_->reset_arp_input();
   leave_performance(true);  // a sounding pad belongs to the old Session subview
   if (view_ == View::Instrument) instrument_->leave();  // the sample recorder closes
   view_ = v;
@@ -1074,12 +1079,32 @@ void App::release_midi_inputs(bool wait_for_physical_off) {
   }
 }
 
-void App::handle_midi() {
+void App::handle_midi(bool interrupt_arp_input) {
   MidiPort* port = p_.midi();
-  if (!port) return;
+  if (!port) {
+    if (had_midi_port_) {
+      release_midi_inputs();
+      if (arp_.listening) engine_->reset_arp_input();
+    }
+    had_midi_port_ = false;
+    return;
+  }
+  had_midi_port_ = true;
   // Notes from the keyboard: play the current track, and record them if armed and playing.
   std::vector<MidiMessage> in;
-  port->poll(in);
+  std::vector<int32_t> lost_sources;
+  if (port->poll_with_input_loss(in, lost_sources)) {
+    // The port presents this loss boundary before any surviving fresh events. Unplugging
+    // one keyboard must not release another device's ordinary live, MIDI Thru or drum notes.
+    for (size_t i = 0; i < live_inputs_.size(); ++i) {
+      const auto& owner = live_inputs_[i];
+      if (owner.input_channel >= 0 && (lost_sources.empty() ||
+          std::find(lost_sources.begin(), lost_sources.end(), owner.source) != lost_sources.end()))
+        release_midi_input(i);
+    }
+    // A latched chord can be entirely released on the physical keyboard already.
+    if (arp_.listening) engine_->reset_arp_input();
+  }
   if (!in.empty()) last_midi_in_us_ = p_.micros();
   const Placement* pl = open_placement();
   const auto clip_time = [this](const Placement& at, const Clip& clip) -> Tick {
@@ -1117,18 +1142,24 @@ void App::handle_midi() {
     });
     if (m.is_note_on()) {
       if (sampling || held != live_inputs_.end()) continue;
-      held = std::find_if(live_inputs_.begin(), live_inputs_.end(),
-                          [](const LiveInput& key) { return key.input_channel < 0; });
-      if (held == live_inputs_.end()) continue;
-      *held = LiveInput{m.channel(), m.source, m.data1, to_midi_out ? cur->midi_channel & 15 : -1};
       SessionSlotKey input_target{};
       if (!to_midi_out && cur) {
         if (performance_open()) input_target = performance_.focus;
         else if (view_ == View::Session) input_target = session_grid_.slot_key(session_row_, session_column_);
-        else if (session_roll()) input_target = session_editor_;
-        else if (!arp_.key.scene) input_target = {session_grid_.epoch, 0, cur->session_id};
+        else if (arp_editor_matches()) input_target = arp_.key;
       }
       const bool arp_input = cur && input_target.track == cur->session_id && arp_matches_input(input_target);
+      held = std::find_if(live_inputs_.begin(), live_inputs_.end(),
+                          [](const LiveInput& key) { return key.input_channel < 0; });
+      if (held == live_inputs_.end()) {
+        if (arp_input) engine_->reset_arp_input();  // an incomplete chord is not a valid latched gesture
+        continue;
+      }
+      *held = LiveInput{m.channel(), m.source, m.data1, to_midi_out ? cur->midi_channel & 15 : -1};
+      if (arp_input && interrupt_arp_input) {
+        held->until_physical_off = true;  // Notes already delivered at a focus boundary are not a fresh chord.
+        continue;
+      }
       if (to_midi_out) {
         const auto ch = uint8_t(held->output_channel);
         midi_sender_->send_live(MidiMessage{uint8_t(0x90 | ch), m.data1, m.data2}, m.source);
@@ -1810,10 +1841,10 @@ void App::autosave(bool force) {
 bool App::frame(const InputState& state, Canvas& canvas) {
   const uint64_t now = p_.micros();
   input_.update(state.held, now);
-  if (state.input_discontinuity && arp_.key.epoch) clear_arp("ARP input interrupted; audition cleared");
-  if (view_ == View::Session && state.input_discontinuity) {
-    session_launch_press_ = {};
-    input_.wait_for_neutral();
+  if (state.input_discontinuity) {
+    if (arp_.listening) engine_->reset_arp_input();
+    if (view_ == View::Session) session_launch_press_ = {};
+    if (view_ == View::Session || arp_.listening) input_.wait_for_neutral();
   }
   if (state.quit_requested) quit_ = true;
   if (canvas.width() != size_.w || canvas.height() != size_.h) layout(canvas);
@@ -1913,7 +1944,7 @@ bool App::frame(const InputState& state, Canvas& canvas) {
     invalidate_all();
   }
   update_arp();
-  handle_midi();
+  handle_midi(state.input_discontinuity || state.quit_requested);
   // Playing music, or played on a MIDI keyboard in the last five minutes: no dimming or sleeping.
   const bool awake = engine_->playing() || (last_midi_in_us_ && p_.micros() - last_midi_in_us_ < 300000000ull);
   if (awake != awake_) {
@@ -2341,9 +2372,12 @@ void App::draw_hint_bar(Canvas& c) {
   } else if (performance_open()) {
     if (performance_.control && inspector_open())
       hints = {{"Up/Down", "axis"}, {"Left/Right", "assign"}, {"B", "back"}};
-    else if (performance_.control)
-      hints = {{"A", "set target"}, {"X", "stick map"}, {"B", "pads"}, {"L1+Y", "browse"}};
-    else
+    else if (performance_.control) {
+      hints = {{"A", "set target"}, {"X", "stick map"}};
+      if (arp_matches_input(performance_.focus)) hints.push_back({"Y", arp_.latch ? "latch off" : "latch on"});
+      hints.push_back({"B", "pads"});
+      hints.push_back({"L1+Y", "browse"});
+    } else
       hints = {{"L1+A", "rec arm"}, {"L1+B", "control"}, {"L1+Y", "browse"}, {"R2", "launch"}};
   } else if (input_.held(kSelect)) {
     // Most important first: the bar drops what doesn't fit (a 640-pixel screen shows about four).

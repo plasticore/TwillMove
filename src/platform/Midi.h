@@ -37,6 +37,15 @@ class MidiPort {
  public:
   virtual ~MidiPort() = default;
   virtual void poll(std::vector<MidiMessage>& in) = 0;  // everything received since the last call
+  // Atomically drain the batch and report discontinuities preceding it. true + IDs: release
+  // those input sources only; true + no IDs: the whole input stream lost continuity. Events
+  // queued for an affected source before its loss must not be returned after the release.
+  // Backends without input-loss notifications retain the legacy poll behavior.
+  virtual bool poll_with_input_loss(std::vector<MidiMessage>& in, std::vector<int32_t>& lost_sources) {
+    lost_sources.clear();
+    poll(in);
+    return false;
+  }
   virtual void send(const MidiMessage& m) = 0;
   // To every device but the one `source` names, so a note played on a synth's own keys isn't
   // sent back to it (it plays those itself, and one that echoes its input would loop).

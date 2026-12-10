@@ -47,7 +47,12 @@ bool App::set_performance_focus(SessionSlotKey key) {
   if (!focus_session_slot(key)) return false;
   const int track = session_grid_.track_index(project_, session_column_);
   if (track < 0) return false;
-  if (performance_open() && performance_.focus.track != key.track) release_performance(true);
+  if (performance_open()) {
+    const auto old = performance_.focus;
+    if (old.track != key.track) release_performance(true);
+    if ((old.epoch != key.epoch || old.track != key.track || old.scene != key.scene) && arp_matches_input(old))
+      engine_->reset_arp_input();  // even an Arrangement-bound route cannot carry its old chord to another row
+  }
   if (arp_.key.epoch && (key.epoch != arp_.key.epoch || key.track != arp_.key.track ||
                          (arp_.key.scene && key.scene != arp_.key.scene)))
     clear_arp("ARP target changed; audition cleared");
@@ -156,6 +161,7 @@ void App::release_performance(bool finish_notes) {
 void App::leave_performance(bool finish_notes) {
   if (!performance_open()) return;
   release_performance(finish_notes);
+  if (arp_.listening) engine_->reset_arp_input();  // clears released-but-latched notes and leaves a Ready take committable
   if (inspector_open()) close_inspector();
   performance_.focus = {};
   performance_.armed = performance_.control = false;
@@ -262,6 +268,10 @@ void App::handle_performance(const InputState& state, uint64_t now) {
   if (performance_.control) {
     if (inspector_open()) { handle_inspector(); return; }
     if (pressed(kX)) { open_performance_axis_menu(); return; }
+    if (pressed(kY) && in.raw() == kY && arp_matches_input(performance_.focus)) {
+      toggle_arp_latch();  // never a pad, autorepeat or an L1+Y exit
+      return;
+    }
     move_session_cursor(int(repeat(kDown)) - int(repeat(kUp)), int(repeat(kRight)) - int(repeat(kLeft)));
     if (pressed(kB)) { set_performance_control(false); return; }
     if (pressed(kA) && !set_performance_focus(session_grid_.slot_key(session_row_, session_column_)))
@@ -342,7 +352,10 @@ void App::draw_performance(Canvas& c) {
       : std::string(key_name(project_.key)) + " " + scale_name(project_.scale) +
         " / OCT " + std::to_string(performance_.octave_reference / 12 - 1);
   const auto arp_hint = arp_matches_input(performance_.focus)
-      ? std::string("  / ARP ") + perf_arp_name(arp_.settings.mode) + " " + arp_take_text() : "";
+      ? std::string("  / ARP ") + perf_arp_name(arp_.settings.mode) +
+        (arp_.settings.chord == PerfArpChord::Off ? "" : std::string(" ") + perf_arp_name(arp_.settings.chord)) +
+        (arp_.latch ? (arp_.retained ? " / LATCH HELD" : " / LATCH ON") : "") +
+        (arp_.take ? " / " + arp_take_text() : "") : "";
   c.text(body, x, y + u(53), (layout + arp_hint).c_str(), th.text_secondary);
   const std::string axes = performance_axes_status();
   c.text(body, x, y + u(68), axes.c_str(), performance_.axes.touched ? th.note : th.text_secondary);

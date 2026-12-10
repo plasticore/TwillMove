@@ -136,6 +136,24 @@ bool EditHistory::apply(const Edit& e) {
       p_.tracks.insert(p_.tracks.begin() + to, std::move(t));
       return true;
     }
+    case Edit::Kind::SetTrackPerformanceArp: {
+      if (session_ && (session_->epoch != e.slot_key.epoch || !e.slot_key.track)) return false;
+      Track* target = nullptr;
+      if (e.slot_key.track) {
+        for (Track& track : p_.tracks) {
+          if (track.session_id != e.slot_key.track) continue;
+          if (target) return false;  // ambiguous identity is not an editable track
+          target = &track;
+        }
+      } else if (!session_ && e.track >= 0 && e.track < int(p_.tracks.size()) &&
+                 !p_.tracks[size_t(e.track)].session_id) {
+        target = &p_.tracks[size_t(e.track)];
+      }
+      if (!target || target->performance_arp != e.track_before.performance_arp ||
+          !perf_arp_valid(e.track_after.performance_arp)) return false;
+      target->performance_arp = e.track_after.performance_arp;
+      return true;
+    }
     case Edit::Kind::ChangeTrack: {
       if (e.track < 0 || e.track >= int(p_.tracks.size())) return false;
       Track t = e.track_after;
@@ -198,6 +216,7 @@ Edit EditHistory::inverse(const Edit& e) {
       inv.placements = e.placements_after;
       inv.placements_after = e.placements;
       break;
+    case Edit::Kind::SetTrackPerformanceArp:
     case Edit::Kind::ChangeTrack:
       inv.track_before = e.track_after;
       inv.track_after = e.track_before;
@@ -366,6 +385,24 @@ void EditHistory::set_track_flags(int track, bool mute, bool solo, int voices) {
   if (e.before == e.after) return;
   apply(e);
   record(e);
+}
+
+bool EditHistory::set_track_performance_arp(int track, const PerfArpSettings& settings) {
+  if (track < 0 || track >= int(p_.tracks.size()) || !perf_arp_valid(settings)) return false;
+  const Track& target = p_.tracks[size_t(track)];
+  if (session_ && (!session_->epoch || !target.session_id)) return false;
+  if (target.session_id && std::count_if(p_.tracks.begin(), p_.tracks.end(), [&](const Track& t) {
+        return t.session_id == target.session_id;
+      }) != 1) return false;
+  if (settings == target.performance_arp) return true;
+  Edit e = Edit::of(Edit::Kind::SetTrackPerformanceArp);
+  e.track = track;
+  e.slot_key = {session_ ? session_->epoch : 0, 0, target.session_id};
+  e.track_before.performance_arp = target.performance_arp;
+  e.track_after.performance_arp = settings;
+  if (!apply(e)) return false;
+  record(e);
+  return true;
 }
 
 void EditHistory::change_track(int track, const Track& updated) {

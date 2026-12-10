@@ -45,6 +45,7 @@ struct Edit {
     SetScaleLock,                     // before/after = input lock off/on; no clip notes changed
     SetPerformanceAxis,               // a whole reversible mapping, including the axis swapped out
     SetSong, AppendSong,              // one immutable record shared by both Undo directions
+    SetTrackPerformanceArp,           // slot_key epoch/track, track_before/after.performance_arp only
   };
   static Edit of(Kind k) {
     Edit e;
@@ -85,6 +86,9 @@ class EditHistory {
   void set_key_scale(int key, ScaleType scale);
   void set_scale_lock(bool locked);
   bool set_performance_axis(int axis, PerformanceTarget target);
+  // A narrow authored-settings transaction. Resolve the runtime track ID when bound;
+  // an Arrangement-only history without Session identities uses its ordered track edits.
+  bool set_track_performance_arp(int track, const PerfArpSettings& settings);
   // The song's swing (kSwingStraight to kSwingMax) and its grid; consecutive changes merge.
   void set_swing(int swing, SwingGrid grid);
   void set_time_signature(int num, int den);  // clamped as Project::set_time_signature

@@ -139,6 +139,9 @@ void Engine::collect_garbage() {
 bool Engine::queue_command(Command cmd) {
   cmd.sequence = ++command_sequence_;
   if (commands_.push(cmd)) return true;
+  // Lost or fallback commands are a discontinuity for a latched gesture. The audio
+  // consumer orders this barrier against real Ons/Offs; it leaves all other sources alone.
+  urgent_arp_pressure_.store(cmd.sequence, std::memory_order_release);
   if (cmd.kind == Command::Stop) {
     urgent_stop_.store(cmd.sequence, std::memory_order_release);
   } else if (cmd.kind == Command::StopSong) {
@@ -147,6 +150,10 @@ bool Engine::queue_command(Command cmd) {
     urgent_arp_clear_.store(cmd.sequence, std::memory_order_release);
   } else if (cmd.kind == Command::CancelArpTake) {
     urgent_arp_cancel_.store(cmd.sequence, std::memory_order_release);
+  } else if (cmd.kind == Command::DisableArpLatch) {
+    urgent_latch_off_.store(cmd.sequence, std::memory_order_release);
+  } else if (cmd.kind == Command::ResetArpInput) {
+    urgent_arp_reset_.store(cmd.sequence, std::memory_order_release);
   } else if (cmd.kind == Command::LiveOff) {
     urgent_off_[size_t(cmd.owner)].store(cmd.sequence, std::memory_order_release);
     have_urgent_off_.store(true, std::memory_order_release);
@@ -224,6 +231,12 @@ void Engine::drain_commands() {
     urgent_commands_[urgent_count++] = UrgentCommand{sequence, kLiveKeys + 2};
   if (const uint64_t sequence = urgent_arp_cancel_.exchange(0, std::memory_order_acq_rel))
     urgent_commands_[urgent_count++] = UrgentCommand{sequence, kLiveKeys + 3};
+  if (const uint64_t sequence = urgent_arp_reset_.exchange(0, std::memory_order_acq_rel))
+    urgent_commands_[urgent_count++] = UrgentCommand{sequence, kLiveKeys + 4};
+  if (const uint64_t sequence = urgent_arp_pressure_.exchange(0, std::memory_order_acq_rel))
+    urgent_commands_[urgent_count++] = UrgentCommand{sequence, kLiveKeys + 5};
+  if (const uint64_t sequence = urgent_latch_off_.exchange(0, std::memory_order_acq_rel))
+    urgent_commands_[urgent_count++] = UrgentCommand{sequence, kLiveKeys + 6};
   if (have_urgent_off_.exchange(false, std::memory_order_acq_rel)) {
     for (size_t key = 0; key < urgent_off_.size(); ++key)
       if (const uint64_t sequence = urgent_off_[key].exchange(0, std::memory_order_acq_rel))
@@ -240,6 +253,12 @@ void Engine::drain_commands() {
       apply_ordered_command(Command{Command::ClearArp, 0, 0, 0, nullptr, urgent.sequence});
     else if (urgent.key == kLiveKeys + 3)
       apply_ordered_command(Command{Command::CancelArpTake, 0, 0, 0, nullptr, urgent.sequence});
+    else if (urgent.key == kLiveKeys + 4)
+      apply_ordered_command(Command{Command::ResetArpInput, 0, 0, 0, nullptr, urgent.sequence});
+    else if (urgent.key == kLiveKeys + 5)
+      apply_ordered_command(Command{Command::ArpQueuePressure, 0, 0, 0, nullptr, urgent.sequence});
+    else if (urgent.key == kLiveKeys + 6)
+      apply_ordered_command(Command{Command::DisableArpLatch, 0, 0, 0, nullptr, urgent.sequence});
     else
       apply_ordered_command(Command{Command::LiveOff, 0, 0, 0, nullptr, urgent.sequence, int(urgent.key)});
   };
@@ -510,21 +529,27 @@ void Engine::apply_command(const Command& c) {
     case Command::LiveOn: {
       // Claims are explicit: do not turn an outside player's existing note into an ARP input
       // on a coincident pitch, and never play a stale claimed On as a raw note.
+      const bool physical = c.owner >= int(kTrackLiveKeys) && c.owner < int(kLiveKeys);
+      const unsigned slot = physical ? unsigned(c.owner - int(kTrackLiveKeys)) : 0;
+      if (physical && arp_wait_off_.test(slot)) break;  // no raw fallback of a held, cancelled key
       if (c.arp_clip) {
-        if (c.sequence > arp_clear_sequence_ && arp_track_ >= 0 && c.arp_clip == arp_clip_ &&
+        const auto cutoff = std::max({arp_clear_sequence_, arp_input_barrier_,
+                                      arp_latch_ ? arp_pressure_barrier_ : uint64_t(0)});
+        if (c.sequence > cutoff && arp_track_ >= 0 && c.arp_clip == arp_clip_ &&
             c.session.epoch == arp_key_.epoch && c.session.track == arp_key_.track &&
             (!arp_key_.scene || c.session.scene == arp_key_.scene) &&
-            c.owner >= int(kTrackLiveKeys) && c.owner < int(kLiveKeys)) {
+            physical) {
           release_live(c.owner);
-          if (!arp_held_.size()) {
-            arp_new_preview_ = !playing_.load() && arp_state_ != ArpTakeState::Recording;
-            arp_watchdog_ = clock_ + 120u * kSampleRate;
-          }
-          arp_held_.set(unsigned(c.owner - int(kTrackLiveKeys)), c.pitch, int(c.value));
+          arp_press_input(slot, c.pitch, uint8_t(c.value));
         }
         break;
       }
-      arp_release_input(c.owner);  // a recycled physical owner cannot remain in both routes
+      if (physical && arp_latch_ && arp_claimed_.test(slot)) {
+        // A route switch without a physical Off cannot turn this key into a fresh raw attack.
+        arp_transport_change(false);
+        break;
+      }
+      arp_release_input(c.owner, false);  // a recycled physical owner cannot remain in both routes
       int track = c.track;
       if (c.session.epoch) {
         // Snapshots are adopted before commands, even if the user moved a track AFTER pressing
@@ -561,13 +586,16 @@ void Engine::apply_command(const Command& c) {
       break;
     }
     case Command::LiveOff:
-      arp_release_input(c.owner);
+      arp_release_input(c.owner, true);
       release_live(c.owner);
       break;
     case Command::SetArp:
     case Command::ClearArp:
     case Command::BeginArpTake:
     case Command::CancelArpTake:
+    case Command::ResetArpInput:
+    case Command::ArpQueuePressure:
+    case Command::DisableArpLatch:
       apply_arp_command(c);
       break;
     case Command::Session:

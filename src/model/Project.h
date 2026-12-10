@@ -7,6 +7,7 @@
 #include <string>
 #include <vector>
 
+#include "model/PerformanceArpSettings.h"
 #include "model/Scale.h"
 
 namespace twill {
@@ -400,13 +401,14 @@ struct Track {
 #endif
   bool mute = false, solo = false;
   std::vector<Placement> arrangement;  // sorted by start
+  PerfArpSettings performance_arp{};   // track-owned authored defaults, never in a sound preset
 
   bool operator==(const Track& o) const;
 };
 
 // A track's sound, as a sound preset or kit keeps it: the instrument and everything on the sound
 // page (engine or sampler settings, kit slots, filter, drive, envelope, modulators, voices), not
-// the mixer's settings, the name, colour or MIDI. Copies those from `from` onto `to`.
+// the mixer's settings, name, colour, MIDI or per-track performance defaults.
 void copy_sound(const Track& from, Track& to);
 constexpr int kTimingMs = 250;  // Track::timing_ms's range, either way
 // "On the beat", "30 ms early", "12 ms late".

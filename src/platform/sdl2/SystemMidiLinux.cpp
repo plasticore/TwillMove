@@ -40,8 +40,12 @@ class RawMidi : public MidiPort {
 
   void poll(std::vector<MidiMessage>& in) override {
     std::lock_guard<std::mutex> lock(mutex_);
-    in.insert(in.end(), pending_.begin(), pending_.end());
-    pending_.clear();
+    inbox_.drain(in);
+  }
+
+  bool poll_with_input_loss(std::vector<MidiMessage>& in, std::vector<int32_t>& lost_sources) override {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return inbox_.drain(in, &lost_sources);
   }
 
   void send(const MidiMessage& m) override { send_except(m, -1); }
@@ -75,6 +79,7 @@ class RawMidi : public MidiPort {
     std::vector<pollfd> fds;
     std::vector<MidiMessage> got;
     uint8_t buf[256];
+    got.reserve(sizeof buf);  // at most one completed message per byte
     while (!quit_.load()) {
       {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -95,24 +100,33 @@ class RawMidi : public MidiPort {
           ++i;
           continue;
         }
-        ssize_t n;
-        got.clear();
-        while ((n = read(d.fd, buf, sizeof buf)) > 0) d.parser.feed(buf, size_t(n), got);
-        for (MidiMessage& m : got) {
-          m.source = d.id;
-          m.time_us = now;
+        // A continuously busy input must not monopolize the lock or grow an unbounded batch.
+        ssize_t n = 0;
+        int error = 0;
+        for (int burst = 0; burst < 16; ++burst) {
+          n = read(d.fd, buf, sizeof buf);
+          if (n <= 0) {
+            if (n < 0) error = errno;
+            break;
+          }
+          got.clear();
+          d.parser.feed(buf, size_t(n), got);
+          for (MidiMessage& m : got) {
+            m.source = d.id;
+            m.time_us = now;
+            inbox_.push(m);
+          }
         }
-        pending_.insert(pending_.end(), got.begin(), got.end());
-        const bool gone = n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK) ||
+        const bool gone = n == 0 || (n < 0 && error != EAGAIN && error != EWOULDBLOCK && error != EINTR) ||
                           (fds[k].revents & (POLLERR | POLLHUP | POLLNVAL));
         if (gone) {  // unplugged
+          inbox_.lose(d.id);
           close(d.fd);
           devices_.erase(devices_.begin() + long(i));
         } else {
           ++i;
         }
       }
-      if (pending_.size() > 4096) pending_.erase(pending_.begin(), pending_.end() - 4096);  // nobody polling
     }
   }
 
@@ -136,7 +150,7 @@ class RawMidi : public MidiPort {
 
   mutable std::mutex mutex_;
   std::vector<Device> devices_;
-  std::vector<MidiMessage> pending_;
+  SystemMidiInbox inbox_;
   int32_t next_id_ = 0;
   std::chrono::steady_clock::time_point next_scan_{};
   std::atomic<bool> quit_{false};

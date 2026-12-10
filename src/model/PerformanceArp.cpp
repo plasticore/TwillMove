@@ -6,13 +6,9 @@
 namespace twill {
 
 static_assert(std::is_trivially_copyable<PerfArpSettings>::value &&
+              std::is_trivially_copyable<PerfArpPool>::value &&
               std::is_trivially_copyable<PerfArpReceipt>::value,
               "audio-bound messages must remain values without lifetime or allocation costs");
-
-bool perf_arp_valid(const PerfArpSettings& s) noexcept {
-  return s.mode < PerfArpMode::kCount && s.rate < PerfArpRate::kCount &&
-         s.pattern < PerfArpPattern::kCount && s.gate_percent >= 1 && s.gate_percent <= 100;
-}
 
 const char* perf_arp_name(PerfArpMode mode) noexcept {
   switch (mode) {
@@ -39,6 +35,15 @@ const char* perf_arp_name(PerfArpPattern pattern) noexcept {
   switch (pattern) {
     case PerfArpPattern::Pulse: return "Pulse";
     case PerfArpPattern::Skip: return "Skip";
+    default: return "?";
+  }
+}
+
+const char* perf_arp_name(PerfArpChord chord) noexcept {
+  switch (chord) {
+    case PerfArpChord::Off: return "Off";
+    case PerfArpChord::Major: return "Major";
+    case PerfArpChord::Minor: return "Minor";
     default: return "?";
   }
 }
@@ -117,6 +122,29 @@ PerfArpNote PerfArpHeld::at(int ordinal) const noexcept {
   return {pitch, pitches_[pitch].peak};
 }
 
+PerfArpPool PerfArpHeld::chord_pool(PerfArpChord chord) const noexcept {
+  PerfArpPool pool;
+  if (chord >= PerfArpChord::kCount || !size_) return pool;
+  if (chord == PerfArpChord::Off) {
+    for (int i = 0; i < size_; ++i) pool.notes_[unsigned(i)] = at(i);
+    pool.size_ = size_;
+    return pool;
+  }
+  // One pass in ascending MIDI order. For output p, inspect only its possible roots:
+  // p, p - third, p - fifth. Negative roots are disallowed; generated notes above 127
+  // are never visited (not clamped). Root ownership/velocity remains in the P5A tracker.
+  const int third = chord == PerfArpChord::Major ? 4 : 3;
+  const int low = ascending_[0];
+  const int high = std::min(127, int(ascending_[unsigned(size_ - 1)]) + 7);
+  for (int p = low; p <= high; ++p) {
+    uint8_t velocity = pitches_[unsigned(p)].peak;
+    if (p >= third) velocity = std::max(velocity, pitches_[unsigned(p - third)].peak);
+    if (p >= 7) velocity = std::max(velocity, pitches_[unsigned(p - 7)].peak);
+    if (velocity) pool.notes_[unsigned(pool.size_++)] = {uint8_t(p), velocity};
+  }
+  return pool;
+}
+
 void PerfArpCursor::reset(uint32_t seed) noexcept {
   seed_ = seed ? seed : kDefaultSeed;  // xorshift's all-zero state never advances
   rewind();
@@ -128,6 +156,18 @@ void PerfArpCursor::rewind() noexcept {
 }
 
 PerfArpNote PerfArpCursor::next(const PerfArpSettings& s, const PerfArpHeld& held) noexcept {
+  // Keep the P5A Off path O(1) per grid step. A selected interval set is a pure
+  // projection; rebuilding it never modifies the acquired owner table or cursor phase.
+  if (s.chord == PerfArpChord::Off) return next_pitches(s, held);
+  return next(s, held.chord_pool(s.chord));
+}
+
+PerfArpNote PerfArpCursor::next(const PerfArpSettings& s, const PerfArpPool& pool) noexcept {
+  return next_pitches(s, pool);
+}
+
+template<typename Pitches>
+PerfArpNote PerfArpCursor::next_pitches(const PerfArpSettings& s, const Pitches& held) noexcept {
   const unsigned n = unsigned(held.size());
   if (!n) {
     rewind();

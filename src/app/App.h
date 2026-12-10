@@ -357,7 +357,7 @@ class App {
   // Asks for a second press within a few seconds before discarding unsaved work.
   bool confirm_discard(const char* what);
   void handle_name_edit();
-  void handle_midi();
+  void handle_midi(bool interrupt_arp_input);
   // Following an external clock: the engine's tempo, nudged to keep it in step with the master.
   void follow_clock();
   int64_t midi_now_us() const;  // the clock incoming MIDI is stamped with
@@ -394,6 +394,7 @@ class App {
     bool until_physical_off = false;
   };
   std::array<LiveInput, Engine::kLiveInputSlots> live_inputs_{};
+  bool had_midi_port_ = false;
   void release_midi_input(size_t slot);
   void release_midi_inputs(bool wait_for_physical_off = false);
   void draw_name_edit(Canvas& c);
@@ -503,19 +504,23 @@ class App {
     int track_at_bind = -1;
     uint64_t reset = 0;
     std::optional<Placement> placement;
-    PerfArpSettings settings;
+    PerfArpSettings settings, saved;  // audition draft / last observed defaults on the bound stable track
+    bool listening = false, latch = false, retained = false;  // explicit live route, never inferred from project defaults
     uint64_t take = 0, checked_revision = 0, checked_generation = 0;
     std::optional<Clip> original;  // exact, unmodified source at arm; UI thread only
     std::vector<PerfArpReceipt> receipts;
     Engine::ArpTakeState status = Engine::ArpTakeState::Empty;
     bool damaged = false, pad_take = false;
   } arp_;
+  void switch_view(View v, bool transfer_arp);
   const char* arp_binding_error() const;
   const char* arp_route_error(int track) const;
   bool arp_editor_matches() const;
   bool arp_matches_input(SessionSlotKey key) const;
   int arp_references() const;
-  void apply_arp_settings(PerfArpSettings settings);
+  bool apply_arp_settings(PerfArpSettings settings, bool activate = false);
+  void save_arp_defaults();
+  void toggle_arp_latch();
   void clear_arp(const char* reason = nullptr);
   void discard_arp_take();
   void update_arp();

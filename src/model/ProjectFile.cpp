@@ -10,7 +10,8 @@ namespace {
 
 constexpr uint32_t kFormatVersion = 1;
 constexpr uint16_t kProjVersion = 10, kProjVersionWithScaleLock = 11, kProjVersionWithPerformanceMapping = 12;
-constexpr uint16_t kTrakVersion = 14, kClipVersion = 2, kClipVersionWithMutedNotes = 3;
+constexpr uint16_t kTrakVersion = 14, kTrakVersionWithPerformanceArp = 15;
+constexpr uint16_t kClipVersion = 2, kClipVersionWithMutedNotes = 3;
 constexpr uint16_t kSongVersion = 1;
 
 class Writer {
@@ -145,8 +146,10 @@ std::vector<uint8_t> save_project(const Project& p, const SessionFileLayout* ses
   w.end_chunk(c);
 
   for (const Track& t : p.tracks) {
+    if (!perf_arp_valid(t.performance_arp)) return {};  // never publish a truncated/invalid enum as a default
+    const bool custom_arp = t.performance_arp != PerfArpSettings{};
     c = w.begin_chunk("TRAK");
-    w.u16(kTrakVersion);
+    w.u16(custom_arp ? kTrakVersionWithPerformanceArp : kTrakVersion);
     w.str(t.name);
     w.u32(t.colour);
     w.u8(uint8_t(t.instrument));
@@ -210,6 +213,15 @@ std::vector<uint8_t> save_project(const Project& p, const SessionFileLayout* ses
       for (float v : {k.send_chorus, k.send_delay, k.send_reverb}) w.f32(v);
     w.i32(t.timing_ms);                                      // version 13
     w.u8(t.swing == kSwingSong ? 255 : uint8_t(t.swing));  // version 14: 255 the song's
+    if (custom_arp) {
+      // Version 15: only the five authored defaults. No play state, latch, owners or receipts.
+      const auto& a = t.performance_arp;
+      w.u8(uint8_t(a.mode));
+      w.u8(uint8_t(a.rate));
+      w.u8(uint8_t(a.gate_percent));
+      w.u8(uint8_t(a.pattern));
+      w.u8(uint8_t(a.chord));
+    }
     w.end_chunk(c);
   }
 #if TWILL_PLUGINS
@@ -332,6 +344,9 @@ bool load_sound(const uint8_t* data, size_t size, Track& out, std::string& error
     return false;
   }
   Track t;
+  // A preset changes the instrument, never the target track's musical input defaults.
+  // Also applies when a project with a non-default TRAK v15 is passed as a sound.
+  t.performance_arp = out.performance_arp;
   copy_sound(p.tracks[0], t);
   t.name = p.tracks[0].name;
   out = t;
@@ -513,6 +528,18 @@ bool load_project(const uint8_t* data, size_t size, Project& out, std::string& e
       if (version >= 14) {
         const int s = r.u8();
         t.swing = s == 255 ? kSwingSong : std::max(kSwingStraight, std::min(kSwingMax, s));
+      }
+      if (version >= kTrakVersionWithPerformanceArp) {
+        auto& a = t.performance_arp;
+        a.mode = PerfArpMode(r.u8());
+        a.rate = PerfArpRate(r.u8());
+        a.gate_percent = r.u8();
+        a.pattern = PerfArpPattern(r.u8());
+        a.chord = PerfArpChord(r.u8());
+        if (!r.ok() || !perf_arp_valid(a)) {
+          error = "invalid or truncated track arpeggiator settings";
+          return false;  // leave caller's existing project untouched
+        }
       }
       if (r.ok() && p.tracks.size() < size_t(kMaxTracks)) p.tracks.push_back(std::move(t));
     } else if (std::memcmp(tag, "CLIP", 4) == 0 || (session && std::memcmp(tag, "SCLP", 4) == 0)) {
