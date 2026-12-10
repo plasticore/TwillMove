@@ -239,6 +239,14 @@ if(TWILL_SNDSTATION)
   set_target_properties(twill PROPERTIES CXX_STANDARD 20)
 endif()
 target_compile_options(twill PRIVATE -Wall -Wextra -fno-exceptions -fno-rtti)
+# TrimUI's BusyBox omits filesystem metadata/atomic-replace options. Keep this
+# small launcher tool independent of SDL, project/audio code, and device services.
+if(UNIX AND NOT EMSCRIPTEN)
+  add_executable(twill-move-filemeta src/tools/filemeta.cpp)
+  add_dependencies(twill twill-move-filemeta)
+  target_compile_options(twill-move-filemeta PRIVATE -Wall -Wextra -fno-exceptions -fno-rtti)
+endif()
+
 if(NOT EMSCRIPTEN)
   # Drawing benchmark, no display needed (runs over SSH on a device).
   add_executable(twill_bench src/tools/bench.cpp)

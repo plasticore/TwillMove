@@ -74,8 +74,15 @@ use this native Session opt-in.
 | muOS | `tools/make-muos-app.sh` | `build/muos/TwillMove-muOS.muxapp` |
 | PortMaster | `tools/make-portmaster-zip.sh` | `build/portmaster/twill-move.zip` |
 | NextUI | `tools/make-nextui-pak.sh` | `build/nextui/TwillMove.pak.zip`, containing `Twill Move.pak/` |
+| NextUI Live Test (isolated) | `tools/make-nextui-live-test-pak.sh` | `build/nextui-live-test/TwillMove-LiveTest.pak.zip` |
 | TrimUI Stock | `tools/make-trimui-app.sh` | `build/trimui/TwillMove-TrimUI.zip`, containing `Apps/TwillMove/` |
 | sndstation | `tools/make-sndstation-deb.py` | `build/sndstation-deb/twill-move_<version>_sndstation_<arch>.deb` |
+
+The NextUI and TrimUI archive makers bundle the `twill-move-filemeta` companion from the same
+build directory. It supplies the filesystem checks missing from older versions of TrimUI BusyBox.
+An override, `TWILL_FILEMETA_BIN`, must also point to an AArch64 build of that tool. For the isolated
+Live Test add `-DTWILL_SESSION_TEST_PAK=ON` to a separate AArch64 CMake configure, then set
+`TWILL_BIN` to its `twill-move` when making the Live Test archive.
 
 On KNULLI/PortMaster, the launchers use the fork’s `ports/twill-move/` directory. NextUI, TrimUI
 Stock and muOS explicitly use `TwillMove/` on the card; sndstation defaults to `$HOME/TwillMove/`.
