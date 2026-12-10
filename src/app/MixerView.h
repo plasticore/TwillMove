@@ -62,7 +62,7 @@ class MixerView {
   void change_bus(BusControl control, int step, bool coarse, bool toggle = false);
   enum class InsertBus { Track, Group, Master };
   enum class InsertBack { Mixer, Effects, Groups };
-  enum class InsertControl { Type, Bypass, Low, Mid, High, Threshold, Ratio };
+  enum class InsertControl { Type, Bypass, Low, Mid, High, Threshold, Ratio, BusComp, BusAttack };
   struct InsertTarget {
     InsertBus bus = InsertBus::Track;
     InsertBack back = InsertBack::Mixer;

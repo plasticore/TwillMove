@@ -56,7 +56,8 @@ unsigned insert_numeric_field(const InsertFxSettings& a, const InsertFxSettings&
   if (insert_topology_changed(a, b)) return 0;
   const unsigned bits = unsigned(a.low_db != b.low_db) |
       (unsigned(a.mid_db != b.mid_db) << 1) | (unsigned(a.high_db != b.high_db) << 2) |
-      (unsigned(a.threshold_db != b.threshold_db) << 3) | (unsigned(a.ratio != b.ratio) << 4);
+      (unsigned(a.threshold_db != b.threshold_db) << 3) | (unsigned(a.ratio != b.ratio) << 4) |
+      (unsigned(a.bus_comp != b.bus_comp) << 5) | (unsigned(a.bus_attack != b.bus_attack) << 6);
   return bits && !(bits & (bits - 1)) ? bits : 0;
 }
 }  // namespace
@@ -216,14 +217,15 @@ bool EditHistory::apply(const Edit& e) {
     case Edit::Kind::SetGroupInsertFx:
     case Edit::Kind::SetMasterInsertFx: {
       auto* target = resolve_insert_fx(e);
-      if (!target || *target != e.insert_before || !insert_fx_valid(e.insert_after)) return false;
+      if (!target || *target != e.insert_before || !insert_fx_valid(e.insert_after) ||
+          (e.kind == Edit::Kind::SetTrackInsertFx && uses_bus_comp(e.insert_after))) return false;
       *target = e.insert_after;
       return true;
     }
     case Edit::Kind::ChangeTrack: {
       if (e.track < 0 || e.track >= int(p_.tracks.size()) || e.track_after.mix_group > kMixGroupCount ||
           (e.track_after.mix_group && !track_supports_mix_group(e.track_after)) ||
-          !insert_fx_valid(e.track_after.insert_fx) ||
+          !insert_fx_valid(e.track_after.insert_fx) || uses_bus_comp(e.track_after.insert_fx) ||
           (has_insert_fx_settings(e.track_after.insert_fx) && !track_supports_insert_fx(e.track_after))) return false;
       Track t = e.track_after;
       const Track& current = p_.tracks[size_t(e.track)];
@@ -542,7 +544,7 @@ bool EditHistory::set_mix_group(int group_id, const MixGroupSettings& settings) 
 }
 
 bool EditHistory::set_insert_fx(Edit::Kind kind, int index, const InsertFxSettings& settings, uint64_t gesture) {
-  if (!insert_fx_valid(settings)) return false;
+  if (!insert_fx_valid(settings) || (kind == Edit::Kind::SetTrackInsertFx && uses_bus_comp(settings))) return false;
   Edit e = Edit::of(kind);
   e.track = index;
   e.slot_key.epoch = session_ ? session_->epoch : 0;

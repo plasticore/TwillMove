@@ -9,11 +9,13 @@
 //   SESS  optional slot layout (file track order + Clip IDs; no live runtime identifiers)
 //   SONG  optional v1 chain: nonempty list of (SESS row, repeats, UTF-8 caption)
 //   ROUT  required exactly once for format 2; absent for format 1:
-//         u16 version=1 or 2, u8 groups=2, u8 tracks; each group: f32 level, f32 pan,
+//         u16 version=1, 2 or 3, u8 groups=2, u8 tracks; each group: f32 level, f32 pan,
 //         u8 flags (bit 0 mute, bit 1 solo); one u8 group ID (0..2) per TRAK, in file order.
 //         v2 adds one fixed 22-byte insert per TRAK, then per group, then Master:
 //         u8 type (0 Empty, 1 EQ, 2 Compressor), u8 bypass (0 or 1),
 //         f32 low/mid/high EQ dB, f32 threshold dB, f32 ratio. Even inactive settings survive.
+//         v3 additionally allows type 3 (Bus Comp) on buses only; after all v2 inserts,
+//         append u8 COMP (0..100) + u8 ATTACK (index 0..5) for each group then Master.
 //
 // Every chunk payload starts with its own u16 version. Readers skip chunks they don't know, and
 // ignore bytes past the fields they know at the end of a chunk, so newer files still open in older
@@ -32,8 +34,9 @@ inline constexpr uint32_t kProjectFormatLegacy = 1;
 inline constexpr uint32_t kProjectFormatRouting = 2;
 inline constexpr uint16_t kMixRoutingChunkVersion = 1;
 inline constexpr uint16_t kMixRoutingChunkVersionWithInserts = 2;
+inline constexpr uint16_t kMixRoutingChunkWithBusComp = 3;
 constexpr bool supported_mix_routing_chunk(uint16_t version) {
-  return version == kMixRoutingChunkVersion || version == kMixRoutingChunkVersionWithInserts;
+  return version >= kMixRoutingChunkVersion && version <= kMixRoutingChunkWithBusComp;
 }
 struct SessionFileLayout;
 std::vector<uint8_t> save_project(const Project& p);

@@ -5804,6 +5804,92 @@ void test_ui_inspector_scrolls() {
   CHECK(ui.app.inspector_scroll() == 0);
 }
 
+void test_bus_comp_dsp() {
+  using namespace twill;
+  InsertFxSettings s;
+  s.type = InsertFxType::BusComp; s.bus_comp = 100; s.bus_attack = 0;
+  // At steady state the *input-referred* 3:1 characteristic, including the
+  // 6 dB knee. Both outputs must receive the same attenuation on the same frame.
+  const auto db = [](float x) { return 20.f * std::log10(x); };
+  for (float over : {-12.f, -3.f, -2.f, 0.f, 1.f, 2.f, 3.f, 12.f, 24.f, 36.f}) {
+    const float peak = std::pow(10.f, (over-36.f)/20.f);
+    std::vector<float> a(2*32000);
+    for (size_t i=0; i<a.size(); i+=2) { a[i] = -.25f*peak; a[i+1] = peak; }
+    InsertProcessor proc;
+    proc.adopt(prepare_insert(s), true); proc.process(a.data(), int(a.size()/2));
+    const float want = over <= -3 ? 0 : over >= 3 ? over*2.f/3 : (over+3)*(over+3)/18.f;
+    CHECK(std::abs(-db(a.back()/peak)-want) < .015f);
+    CHECK(a[0] != 0 && a[a.size()-2] == -.25f*a.back());
+  }
+  for (unsigned j=0; j<kBusAttackMs.size(); ++j) {
+    s.bus_attack = uint8_t(j);
+    InsertProcessor proc; proc.adopt(prepare_insert(s), true);
+    const int frames = int(std::round(48.f*kBusAttackMs[j]));
+    std::vector<float> a(size_t(2*frames), 1.f);
+    proc.process(a.data(), frames);
+    const float want = 24.f*(1.f-std::exp(-float(frames)/(48.f*kBusAttackMs[j])));
+    CHECK(std::abs(-db(a.back())-want) < .02f);
+    auto zero = s; zero.bus_comp = 0;
+    proc.adopt(prepare_insert(zero), false);
+    float wire[]{-0.f, 2.f, -.125f, 1.f}, unchanged[4];
+    std::memcpy(unchanged, wire, sizeof wire);
+    proc.process(wire, 2);
+    CHECK(std::memcmp(unchanged, wire, sizeof wire)==0 && !proc.active());
+  }
+  s.bus_attack = 0;
+  const auto release = [&](int loud) {
+    InsertProcessor proc; proc.adopt(prepare_insert(s), true);
+    std::vector<float> a(size_t(loud)*2, 1.f);
+    proc.process(a.data(), loud);
+    a.assign(2*9600, 0); proc.process(a.data(), 9600);
+    return proc.gain_reduction_db();
+  };
+  CHECK(release(240) < 1.f && release(96000) > 20.f);
+  // Callback partitioning cannot change the feedback history.
+  std::vector<float> a(10000);
+  for (size_t i=0; i<a.size(); ++i) a[i] = .8f*std::sin(float(i)*.13f);
+  auto b = a;
+  InsertProcessor x,y; x.adopt(prepare_insert(s),true); y.adopt(prepare_insert(s),true);
+  x.process(a.data(), 5000);
+  for (int i=0; i<5000; i+=17) y.process(b.data()+2*i, std::min(17,5000-i));
+  CHECK(a==b);
+}
+
+void test_bus_comp_model_ui() {
+  using namespace twill;
+  Project p=make_project(), loaded; EditHistory hist(p);
+  auto old=save_project(p);
+  InsertFxSettings fx; fx.type=InsertFxType::BusComp; fx.bus_comp=73; fx.bus_attack=5;
+  CHECK(!hist.set_track_insert_fx(0,fx));
+  CHECK(hist.set_group_insert_fx(1,fx) && hist.undo() && save_project(p)==old && hist.redo());
+  auto dormant=fx; dormant.type=InsertFxType::EQ; dormant.bypass=true;
+  CHECK(hist.set_master_insert_fx(dormant));
+  auto bytes=save_project(p); std::string error;
+  CHECK(load_project(bytes.data(),bytes.size(),loaded,error));
+  CHECK(loaded.group_inserts[0]==fx && loaded.master_insert==dormant && save_project(loaded)==bytes);
+  // A necessary v3 attachment cannot be truncated or silently read as an old v2 rack.
+  constexpr char route_tag[] = "ROUT";
+  const auto hdr=std::search(bytes.begin(),bytes.end(),route_tag,route_tag+4);
+  CHECK(hdr!=bytes.end()); if(hdr==bytes.end()) return;
+  const size_t pos=size_t(hdr-bytes.begin())+8;
+  CHECK(bytes[pos]==3);
+  auto broken=bytes; broken[pos]=2;
+  CHECK(!load_project(broken.data(),broken.size(),loaded,error));
+  broken=bytes; broken.back()=6;
+  CHECK(!load_project(broken.data(),broken.size(),loaded,error));
+  UiDriver ui; ui.audio=true;
+  ui.tap(kLeft,kSelect); ui.tap(kX,kL);
+  CHECK(ui.go_to_row("Bus insert")); ui.tap(kA);
+  CHECK(ui.go_to_row("Type")); ui.tap(kRight,0,3);
+  const auto& slot = ui.app.project().group_inserts[0];
+  CHECK(slot.type==InsertFxType::BusComp && slot.bus_comp==0 && slot.bus_attack==kDefaultBusAttack);
+  CHECK(ui.go_to_row("COMP")); ui.tap(kRight,kR); CHECK(slot.bus_comp==10);
+  CHECK(ui.go_to_row("ATTACK")); ui.tap(kRight); CHECK(slot.bus_attack==5);
+  CHECK(ui.app.history().undo() && slot.bus_attack==kDefaultBusAttack && slot.bus_comp==10);
+  for (const auto& field : ui.app.inspector_fields())
+    CHECK(field.label!="Threshold" && field.label!="Ratio" && field.label!="Release");
+}
+
 void test_ui_mixer() {
   UiDriver ui;
   ui.tap(twill::kLeft, twill::kSelect);  // arrangement -> mixer
@@ -6460,6 +6546,8 @@ int main(int argc, char** argv) {
       {"ui_midi_project_change_releases_old_route", test_ui_midi_project_change_releases_old_route},
       {"ui_inspector_scrolls", test_ui_inspector_scrolls},
       {"ui_mixer", test_ui_mixer},
+      {"bus_comp_dsp", test_bus_comp_dsp},
+      {"bus_comp_model_ui", test_bus_comp_model_ui},
       {"pointer_gestures", test_pointer_gestures},
       {"ui_pointer_panels", test_ui_pointer_panels},
       {"ui_pointer_double_click_opens_once", test_ui_pointer_double_click_opens_once},

@@ -22,6 +22,7 @@ const char* insert_name(InsertFxType type) {
     case InsertFxType::Empty: return "Empty";
     case InsertFxType::EQ: return "3-band EQ";
     case InsertFxType::Compressor: return "Compressor";
+    case InsertFxType::BusComp: return "Bus Comp";
   }
   return "Invalid";
 }
@@ -303,6 +304,13 @@ std::string MixerView::insert_value(InsertControl control) const {
     case InsertControl::Ratio:
       std::snprintf(b, sizeof b, "%.1f : 1", fx->ratio);
       return b;
+    case InsertControl::BusComp:
+      std::snprintf(b, sizeof b, "%u%%", unsigned(fx->bus_comp));
+      return b;
+    case InsertControl::BusAttack:
+      if (fx->bus_attack >= kBusAttackMs.size()) return "Invalid";
+      std::snprintf(b, sizeof b, "%g ms", double(kBusAttackMs[fx->bus_attack]));
+      return b;
   }
   std::snprintf(b, sizeof b, "%+.1f dB", db);
   return b;
@@ -310,7 +318,7 @@ std::string MixerView::insert_value(InsertControl control) const {
 
 float MixerView::insert_reduction() const {
   const auto* fx = insert_settings(insert_);
-  if (!fx || fx->type != InsertFxType::Compressor || fx->bypass) return 0.f;
+  if (!fx || (fx->type != InsertFxType::Compressor && fx->type != InsertFxType::BusComp) || fx->bypass) return 0.f;
   switch (insert_.bus) {
     case InsertBus::Track: return app_.engine().track_insert_reduction_db(track_for_mix_id(insert_.track));
     case InsertBus::Group: return app_.engine().group_insert_reduction_db(insert_.group - 1);
@@ -367,6 +375,11 @@ void MixerView::open_insert(InsertTarget target, int keep_row) {
     } else if (fx->type == InsertFxType::Compressor) {
       param("Threshold", InsertControl::Threshold);
       param("Ratio", InsertControl::Ratio);
+    } else if (fx->type == InsertFxType::BusComp) {
+      param("COMP", InsertControl::BusComp);
+      param("ATTACK", InsertControl::BusAttack);
+    }
+    if (fx->type == InsertFxType::Compressor || fx->type == InsertFxType::BusComp) {
       fields.push_back({"Gain reduction", [this] {
         if (const auto* current = insert_settings(insert_); current && current->bypass) return std::string("Bypassed");
         if (std::string_view(app_.mix_snapshot_status()) != "Applied") return std::string("Not ready");
@@ -402,7 +415,7 @@ std::vector<Hint> MixerView::insert_hints() const {
   std::vector<Hint> hints{{"Up/Down", "choose"}};
   if (field.adjust) hints.push_back({"L/R", "change"});
   if (field.press) hints.push_back({"A", "toggle bypass"});
-  else if (field.adjust && app_.inspector_selection() >= 4) hints.push_back({"R1+", "coarse"});
+  else if (field.adjust && app_.inspector_selection() >= 4 && field.label != "ATTACK") hints.push_back({"R1+", "coarse"});
   hints.push_back({"B", "back"});
   hints.push_back({"X", "close"});
   return hints;
@@ -422,7 +435,8 @@ void MixerView::change_insert(InsertControl control, int step, bool coarse, bool
   };
   switch (control) {
     case InsertControl::Type: {
-      const auto type = InsertFxType(std::clamp(int(next.type) + step, 0, int(InsertFxType::Compressor)));
+      const auto last = insert_.bus == InsertBus::Track ? InsertFxType::Compressor : InsertFxType::BusComp;
+      const auto type = InsertFxType(std::clamp(int(next.type) + step, 0, int(last)));
       if (type == next.type) return;
       if (type == InsertFxType::Empty) next = {};  // only explicit Empty removes the stored effect
       else next.type = type;  // preserve dormant settings, and do not turn off Bypass on type changes
@@ -445,6 +459,14 @@ void MixerView::change_insert(InsertControl control, int step, bool coarse, bool
     case InsertControl::Ratio:
       if (next.type != InsertFxType::Compressor) return;
       next.ratio = stepped(next.ratio, .1f, 10, kInsertCompMinRatio, kInsertCompMaxRatio);
+      break;
+    case InsertControl::BusComp:
+      if (next.type != InsertFxType::BusComp || insert_.bus == InsertBus::Track) return;
+      next.bus_comp = uint8_t(std::clamp(int(next.bus_comp) + step * (coarse ? 10 : 1), 0, 100));
+      break;
+    case InsertControl::BusAttack:
+      if (next.type != InsertFxType::BusComp || insert_.bus == InsertBus::Track) return;
+      next.bus_attack = uint8_t(std::clamp(int(next.bus_attack)+step, 0, int(kBusAttackMs.size())-1));
       break;
   }
   if (next == *slot) return;

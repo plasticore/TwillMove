@@ -137,7 +137,7 @@ bool Engine::submit(std::unique_ptr<Snapshot> snapshot) {
   for (const auto& t : snapshot->tracks) {
     const bool internal = t.instrument == InstrumentType::Macro || t.instrument == InstrumentType::Sampler;
     if ((t.mix_group && (!snapshot->mix_routing || t.mix_group > kMixGroupCount || !internal)) ||
-        (t.insert_fx.active() && !internal)) return false;
+        (t.insert_fx.active() && !internal) || t.insert_fx.bus_only()) return false;
     snapshot->has_track_insert |= t.insert_fx.active();
   }
   snapshot->has_insert_fx = snapshot->has_track_insert || snapshot->master_insert.active() ||

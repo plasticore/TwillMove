@@ -13,9 +13,14 @@ constexpr uint16_t kTrakVersion = 14, kTrakVersionWithPerformanceArp = 15;
 constexpr uint16_t kClipVersion = 2, kClipVersionWithMutedNotes = 3;
 constexpr uint16_t kSongVersion = 1;
 constexpr size_t kInsertFxFileBytes = 2 + 5 * 4;
-constexpr size_t route_payload_size(int tracks, bool inserts) {
+bool has_bus_comp(const Project& p) {
+  return uses_bus_comp(p.master_insert) ||
+         std::any_of(p.group_inserts.begin(), p.group_inserts.end(), uses_bus_comp);
+}
+constexpr size_t route_payload_size(int tracks, bool inserts, bool bus_comp) {
   return size_t(4 + kMixGroupCount * 9 + tracks) +
-         (inserts ? kInsertFxFileBytes * size_t(tracks + kMixGroupCount + 1) : 0);
+         (inserts ? kInsertFxFileBytes * size_t(tracks + kMixGroupCount + 1) : 0) +
+         (bus_comp ? 2 * (kMixGroupCount + 1) : 0);
 }
 
 class Writer {
@@ -345,7 +350,8 @@ std::vector<uint8_t> save_project(const Project& p, const SessionFileLayout* ses
   }
   if (mix_layout) {
     c = w.begin_chunk("ROUT");
-    w.u16(inserts ? kMixRoutingChunkVersionWithInserts : kMixRoutingChunkVersion);
+    const bool bus_comp = has_bus_comp(p);
+    w.u16(bus_comp ? kMixRoutingChunkWithBusComp : inserts ? kMixRoutingChunkVersionWithInserts : kMixRoutingChunkVersion);
     w.u8(kMixGroupCount);
     w.u8(uint8_t(p.tracks.size()));
     for (const auto& group : p.mix_groups) {
@@ -358,6 +364,11 @@ std::vector<uint8_t> save_project(const Project& p, const SessionFileLayout* ses
       for (const auto& t : p.tracks) write_insert_fx(w, t.insert_fx);
       for (const auto& fx : p.group_inserts) write_insert_fx(w, fx);
       write_insert_fx(w, p.master_insert);
+      if (bus_comp) {
+        const auto write_bus = [&w](const InsertFxSettings& s) { w.u8(s.bus_comp); w.u8(s.bus_attack); };
+        for (const auto& fx : p.group_inserts) write_bus(fx);
+        write_bus(p.master_insert);
+      }
     }
     w.end_chunk(c);
   }
@@ -424,7 +435,7 @@ bool load_project(const uint8_t* data, size_t size, Project& out, std::string& e
   int route_tracks = -1;  // ROUT need not follow TRAK; bind its file-order IDs only after all tracks exist.
   std::array<uint8_t, kMaxTracks> routes{};
   std::array<InsertFxSettings, kMaxTracks> track_inserts{};
-  bool routing_with_inserts = false;
+  bool routing_with_inserts = false, routing_with_bus_comp = false;
   uint16_t proj_version = 0;
 #if TWILL_PLUGINS
   std::vector<std::pair<size_t, PluginSettings>> plugs;  // PLUG chunks, put on their tracks at the end
@@ -493,10 +504,11 @@ bool load_project(const uint8_t* data, size_t size, Project& out, std::string& e
     } else if (std::memcmp(tag, "ROUT", 4) == 0) {
       const auto version = r.u16();
       const int groups = r.u8(), tracks = r.u8();
-      const bool inserts = version == kMixRoutingChunkVersionWithInserts;
+      const bool inserts = version >= kMixRoutingChunkVersionWithInserts;
+      routing_with_bus_comp = version == kMixRoutingChunkWithBusComp;
       if (!r.ok() || format != kProjectFormatRouting || route_tracks >= 0 ||
           !supported_mix_routing_chunk(version) || groups != kMixGroupCount || tracks > kMaxTracks ||
-          len != route_payload_size(tracks, inserts)) {
+          len != route_payload_size(tracks, inserts, routing_with_bus_comp)) {
         error = "invalid or unsupported mix routing layout";
         return false;
       }
@@ -528,6 +540,11 @@ bool load_project(const uint8_t* data, size_t size, Project& out, std::string& e
         if (!read_insert_fx(r, p.master_insert)) {
           error = "invalid master insert settings";
           return false;
+        }
+        if (routing_with_bus_comp) {
+          const auto read_bus = [&r](InsertFxSettings& s) { s.bus_comp = r.u8(); s.bus_attack = r.u8(); };
+          for (auto& fx : p.group_inserts) read_bus(fx);
+          read_bus(p.master_insert);
         }
       }
     } else if (std::memcmp(tag, "TRAK", 4) == 0) {
@@ -785,7 +802,8 @@ bool load_project(const uint8_t* data, size_t size, Project& out, std::string& e
       error = "invalid track mixer routing or insert destination";
       return false;
     }
-    if (routing_with_inserts != has_insert_fx_settings(p) || (!routing_with_inserts && !has_mix_routing(p))) {
+    if (routing_with_bus_comp != has_bus_comp(p) || routing_with_inserts != has_insert_fx_settings(p) ||
+        (!routing_with_inserts && !has_mix_routing(p))) {
       error = "empty routing or insert feature";
       return false;
     }

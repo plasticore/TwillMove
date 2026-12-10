@@ -9,6 +9,7 @@
 #include <limits>
 
 #include "model/InsertFx.h"
+#include "engine/BusComp.h"
 
 namespace twill {
 
@@ -17,12 +18,15 @@ namespace twill {
 class InsertPlan {
  public:
   InsertPlan() = default;
-  bool active() const noexcept { return type != InsertFxType::Empty; }
+  bool bus_only() const noexcept { return type == InsertFxType::BusComp; }
+  bool bus_wire() const noexcept { return bus_only() && bus_threshold_db == 0; }
+  bool active() const noexcept { return type != InsertFxType::Empty && !bus_wire(); }
   bool operator==(const InsertPlan& o) const noexcept {
     // The tables are a pure function of slope. Re-submitting the same settings must
     // not restart either the signal history or the transition.
     return type == o.type && low == o.low && mid == o.mid && high == o.high &&
-           threshold == o.threshold && slope == o.slope;
+           threshold == o.threshold && slope == o.slope &&
+           bus_threshold_db == o.bus_threshold_db && bus_attack == o.bus_attack;
   }
 
  private:
@@ -33,6 +37,8 @@ class InsertPlan {
   float low = 1, mid = 1, high = 1;  // linear band gains
   float threshold = 1, slope = 0;    // linear peak threshold and 1 - 1/ratio
   double inv_threshold = 1;
+  const BusCompCurves* bus_curves = nullptr;
+  float bus_threshold_db = 0, bus_attack = 0;
   static constexpr int kSegments = 16;
   std::array<float, kSegments + 1> fraction_gain{};
   std::array<float, 8> octave_gain{};
@@ -40,13 +46,25 @@ class InsertPlan {
 
 inline InsertPlan prepare_insert(const InsertFxSettings& s) noexcept {
   InsertPlan p;
-  if (!insert_fx_valid(s) || !s.active()) return p;
+  if (!insert_fx_valid(s)) return p;
+  if (s.type == InsertFxType::BusComp && s.bus_comp == 0) {
+    p.type = s.type;  // hard wire, including the very first sample after COMP reaches zero
+    return p;
+  }
+  if (!s.active()) return p;
   if (s.type == InsertFxType::EQ) {
     if (s.low_db == 0 && s.mid_db == 0 && s.high_db == 0) return p;
     p.type = s.type;
     p.low = std::pow(10.f, s.low_db / 20.f);
     p.mid = std::pow(10.f, s.mid_db / 20.f);
     p.high = std::pow(10.f, s.high_db / 20.f);
+  } else if (s.type == InsertFxType::BusComp) {
+    static const BusCompCurves curve;  // initialized only on the control thread
+    p.type = s.type;
+    p.bus_curves = &curve;
+    p.bus_threshold_db = -36.f * (float(s.bus_comp) / 100.f);
+    p.threshold = std::pow(10.f, (p.bus_threshold_db - 3.f) / 20.f);  // lower knee
+    p.bus_attack = -std::expm1(-1.f / (48.f * kBusAttackMs[s.bus_attack]));
   } else if (s.type == InsertFxType::Compressor && s.ratio > 1) {
     p.type = s.type;
     p.threshold = std::pow(10.f, s.threshold_db / 20.f);
@@ -71,7 +89,7 @@ class InsertProcessor {
   // *first* sample. Within a source, crossfade changes. During a fade, keep only the
   // latest requested setting and start it at the next fade boundary (two cores max).
   void adopt(const InsertPlan& plan, bool hard_reset) noexcept {
-    if (hard_reset) {
+    if (hard_reset || plan.bus_wire()) {
       target_ = plan;
       clear();
     } else if (!(target_ == plan)) {
@@ -142,12 +160,13 @@ class InsertProcessor {
     InsertPlan plan{};
     double low[2]{}, wide[2]{};
     float peak_env = 0, gain = 1;
+    BusCompState bus;
 
     void reset(const InsertPlan& p) noexcept { *this = {}; plan = p; }
 
     bool history() const noexcept {
       return low[0] != 0. || low[1] != 0. || wide[0] != 0. || wide[1] != 0. ||
-          peak_env != 0.f || gain != 1.f;
+          peak_env != 0.f || gain != 1.f || bus.fast_db != 0 || bus.slow_db != 0;
     }
 
     float eq(float in, int c) noexcept {
@@ -185,10 +204,15 @@ class InsertProcessor {
 
     void frame(float& l, float& r) noexcept {
       if (plan.type == InsertFxType::EQ) { l = eq(l, 0); r = eq(r, 1); return; }
-      if (plan.type != InsertFxType::Compressor) return;
+      if (plan.type != InsertFxType::Compressor && !(plan.bus_only() && plan.active())) return;
       if (!std::isfinite(l)) l = 0;
       if (!std::isfinite(r)) r = 0;
       const float peak = std::max(std::fabs(l), std::fabs(r));
+      if (plan.bus_only()) {
+        gain = bus.next(peak, plan.threshold, plan.bus_threshold_db, plan.bus_attack, *plan.bus_curves);
+        l *= gain; r *= gain;
+        return;
+      }
       // Linked stereo peak detector. Fixed 5 ms attack, 100 ms release (one-pole
       // time constants); no programme-dependent gain, makeup, ceiling or look-ahead.
       constexpr float attack = 0.004157998154890041f, release = 0.0002083116334513635f;

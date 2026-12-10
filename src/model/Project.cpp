@@ -803,7 +803,7 @@ bool valid_insert_fx(const Project& p) {
   return p.tracks.size() <= kMaxTracks && insert_fx_valid(p.master_insert) &&
          std::all_of(p.group_inserts.begin(), p.group_inserts.end(), insert_fx_valid) &&
          std::all_of(p.tracks.begin(), p.tracks.end(), [](const Track& t) {
-           return insert_fx_valid(t.insert_fx) && (t.insert_fx == InsertFxSettings{} || track_supports_insert_fx(t));
+           return !uses_bus_comp(t.insert_fx) && insert_fx_valid(t.insert_fx) && (t.insert_fx == InsertFxSettings{} || track_supports_insert_fx(t));
          });
 }
 
