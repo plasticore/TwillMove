@@ -46,6 +46,10 @@ class Engine {
   struct Observer {
     virtual ~Observer() = default;
     virtual void note_on(int track, uint8_t pitch, uint64_t sample, const MacroParams& params) = 0;
+    // Lifecycle observation for offline tests. Callback notifications must be
+    // recorded without waiting, allocating or doing I/O.
+    enum class SnapshotEvent { BeforeEnqueue, LastRead, Published, Collected };
+    virtual void snapshot_event(SnapshotEvent, uint64_t) {}
   };
 
   // max_synth_voices: how many of them may play the macro oscillator at once (it costs far more

@@ -120,6 +120,7 @@ void Engine::sounding_zones(int track, std::vector<int>& out) const {
 
 bool Engine::submit(std::unique_ptr<Snapshot> snapshot) {
   collect_garbage();
+  if (observer_) observer_->snapshot_event(Observer::SnapshotEvent::BeforeEnqueue, snapshot->revision);
   Snapshot* submitted = snapshot.release();
   if (incoming_.push(submitted)) return true;
   delete submitted;
@@ -128,7 +129,10 @@ bool Engine::submit(std::unique_ptr<Snapshot> snapshot) {
 
 void Engine::collect_garbage() {
   Snapshot* s;
-  while (outgoing_.pop(s)) delete s;
+  while (outgoing_.pop(s)) {
+    if (observer_) observer_->snapshot_event(Observer::SnapshotEvent::Collected, s->revision);
+    delete s;
+  }
 }
 
 void Engine::queue_command(Command cmd) {
@@ -1411,7 +1415,12 @@ void Engine::render_block(float* out, int frames) {
 #endif
     // All reads of old are complete, including the tempo comparison. Voice
     // jobs from the previous render block have joined before adoption starts.
-    if (old) outgoing_.push(old);
+    if (old) {
+      const uint64_t generation = observer_ ? old->revision : 0;
+      if (observer_) observer_->snapshot_event(Observer::SnapshotEvent::LastRead, generation);
+      outgoing_.push(old);
+      if (observer_) observer_->snapshot_event(Observer::SnapshotEvent::Published, generation);
+    }
     revision_.store(snap_->revision);
   }
   // Commands after the snapshot, so an audition plays the newest settings.

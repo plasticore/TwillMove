@@ -6,6 +6,7 @@
 #include <atomic>
 #include <algorithm>
 #include <chrono>
+#include <condition_variable>
 #include <cmath>
 #include <memory>
 #include <cstdio>
@@ -651,6 +652,92 @@ void test_snapshot_handoff_under_load() {
   run.store(false);
   audio.join();
   e.collect_garbage();
+}
+
+void test_snapshot_retirement_backpressure() {
+#ifdef __EMSCRIPTEN__
+  return;
+#endif
+  for (int helpers : {0, 1, 3}) {
+    struct Trace : twill::Engine::Observer {
+      std::mutex lock;
+      std::condition_variable ready;
+      bool waiting = false, proceed = false;
+      std::array<std::atomic<unsigned>, 19> events{};
+      std::atomic<bool> ordered{true};
+
+      Trace() {
+        for (auto& state : events) state.store(0, std::memory_order_relaxed);
+      }
+      void note_on(int, uint8_t, uint64_t, const twill::MacroParams&) override {}
+      void snapshot_event(SnapshotEvent event, uint64_t generation) override {
+        if (event == SnapshotEvent::BeforeEnqueue) {
+          if (generation != 18) return;
+          std::unique_lock<std::mutex> hold(lock);
+          waiting = true;
+          ready.notify_one();
+          ready.wait(hold, [&] { return proceed; });
+        } else {
+          auto& state = events[size_t(generation)];
+          const unsigned bit = event == SnapshotEvent::LastRead ? 1u :
+              event == SnapshotEvent::Published ? 2u : 4u;
+          const unsigned was = state.fetch_or(bit, std::memory_order_relaxed);
+          if ((was & bit) || (bit != 1u && !(was & 1u)))
+            ordered.store(false, std::memory_order_relaxed);
+        }
+      }
+    } trace;
+
+    twill::Engine engine(8);
+    engine.start_workers(helpers);
+    engine.set_observer(&trace);
+    auto project = make_project(2);
+    project.clips[0].notes.push_back(note_at(0, 48, 4 * Q));
+    project.clips[1].notes.push_back(note_at(0, 60, 4 * Q));
+    std::array<float, 2 * 256> out{};
+    const auto submit = [&](unsigned generation) {
+      project.tempo = float(120 + generation);
+      return engine.submit(twill::build_snapshot(project, 8, generation));
+    };
+    CHECK(submit(1));
+    engine.play();
+    engine.render(out.data(), 256);
+    CHECK(engine.active_voices() == 2);
+    for (unsigned generation = 2; generation <= 17; ++generation) CHECK(submit(generation));
+
+    bool accepted = false;
+    std::thread ui([&] { accepted = submit(18); });
+    {
+      std::unique_lock<std::mutex> hold(trace.lock);
+      const bool ready = trace.ready.wait_for(hold, std::chrono::seconds(2), [&] { return trace.waiting; });
+      CHECK(ready);
+    }
+    // The next submit has collected, and is between collection and enqueue.
+    // Fill outgoing on the callback before allowing the pending UI enqueue.
+    engine.render(out.data(), 256);
+    CHECK(engine.playing_revision() == 17);
+    {
+      std::lock_guard<std::mutex> hold(trace.lock);
+      trace.proceed = true;
+    }
+    trace.ready.notify_one();
+    ui.join();
+    CHECK(accepted);
+    engine.render(out.data(), 256);
+    CHECK(engine.playing_revision() == 17);
+    CHECK(trace.events[17].load() == 0);
+    engine.collect_garbage();
+    for (unsigned revision = 1; revision < 17; ++revision) CHECK(trace.events[revision].load() == 7);
+    engine.render(out.data(), 256);
+    engine.collect_garbage();
+    CHECK(engine.playing_revision() == 18);
+    CHECK(trace.events[17].load() == 7);
+    CHECK(trace.ordered.load());
+    CHECK(engine.workers() == helpers);
+    std::printf("    helpers=%d full_outgoing_kept=17 recovered=18 last_read/published/collected=%u\n",
+                engine.workers(), trace.events[17].load());
+    engine.set_observer(nullptr);
+  }
 }
 
 twill::Project golden_project();
@@ -1954,6 +2041,73 @@ void test_midi_out_track() {
   int ons = 0, offs = 0;
   for (auto& x : drain_midi(e)) (x.second.is_note_on() ? ons : offs) += 1;
   CHECK(ons == 1 && offs == 1);
+}
+
+void test_realtime_command_and_wire_ownership() {
+  twill::Project p = make_project();
+  p.tracks[0].instrument = twill::InstrumentType::MidiOut;
+  p.tracks[0].midi_channel = 3;
+  p.clips[0].notes = {note_at(0, 60, 4 * Q)};
+  for (int helpers : {0, 1, 3}) {
+    twill::Engine engine(8);
+    engine.start_workers(helpers);
+    CHECK(engine.submit(twill::build_snapshot(p, 8, 1)));
+    std::array<float, 2 * 256> out{};
+    const auto render = [&] { engine.render(out.data(), 256); };
+    engine.live_input(0, 0, 60, 100);
+    engine.play();
+    render();
+    auto got = drain_midi(engine);
+    CHECK(got.size() == 1 && got[0].second.is_note_on());
+
+    // A Play already queued before an overflow Stop must not restart playback.
+    engine.play();
+    for (int i = 0; i < 63; ++i) engine.set_tempo_override(0);
+    engine.stop();
+    engine.stop();
+    // The external owner keeps the physical key held when the arrangement stops.
+    render();
+    CHECK(!engine.playing());
+    CHECK(drain_midi(engine).empty());
+    p.tracks[0].midi_channel = 5;
+    CHECK(engine.submit(twill::build_snapshot(p, 8, 2)));
+    for (int i = 0; i < 64; ++i) engine.set_tempo_override(0);
+    engine.live_input(0, 0, 60, 0);
+    engine.live_input(0, 0, 60, 0);
+    render();
+    got = drain_midi(engine);
+    CHECK(got.size() == 1 && got[0].second.is_note_off() && got[0].second.channel() == 3);
+    engine.play();
+    render();
+    CHECK(engine.playing());
+    std::printf("    helpers=%d overflow stop and repeated off conserved the original wire channel\n",
+                engine.workers());
+    p.tracks[0].midi_channel = 3;
+  }
+}
+
+void test_midi_sender_shares_wire_with_keyboard() {
+  twill::Project p = make_project();
+  p.tracks[0].instrument = twill::InstrumentType::MidiOut;
+  p.tracks[0].midi_channel = 3;
+  p.clips[0].notes = {note_at(0, 60, Q)};
+  twill::Engine engine(8);
+  CHECK(engine.submit(twill::build_snapshot(p, 8, 1)));
+  twill::NullPlatform::FakeMidi port;
+  twill::MidiSender sender(engine, &port);
+  sender.send_live(twill::MidiMessage{0x93, 60, 100}, 7);
+  engine.play();
+  std::array<float, 2 * 256> out{};
+  engine.render(out.data(), 256);
+  sender.pump(INT64_MAX);
+  CHECK(port.sent.size() == 1);
+  sender.send_live(twill::MidiMessage{0x83, 60, 0}, 7);
+  CHECK(port.sent.size() == 1);
+  engine.stop();
+  engine.render(out.data(), 256);
+  sender.pump(INT64_MAX);
+  CHECK(port.sent.size() == 2 && port.sent.back().is_note_off());
+  CHECK(port.sent_except.size() == 2 && port.sent_except.back() == 7);
 }
 
 // Controller lanes on a MIDI Out track send a CC when the lane's value changes; a note's lock sends
@@ -4044,6 +4198,40 @@ void test_ui_keyboard_into_midi_out_track() {
   CHECK(midi.sent_except[1] == 7);
 }
 
+void test_ui_midi_project_change_releases_old_route() {
+  UiDriver ui;
+  twill::Track track = ui.app.project().tracks[0];
+  track.instrument = twill::InstrumentType::MidiOut;
+  track.midi_channel = 2;
+  ui.app.history().change_track(0, track);
+  ui.step(0);
+  auto& port = ui.platform.fake_midi;
+  auto deliver = [&](uint8_t status, uint8_t velocity, int32_t source) {
+    port.in.push_back(twill::MidiMessage{status, 64, velocity, source});
+    ui.step(0);
+  };
+  deliver(0x90, 100, 10);
+  CHECK(port.sent.size() == 1 && port.sent.back().channel() == 2);
+
+  auto replacement = make_project();
+  replacement.tracks[0].instrument = twill::InstrumentType::MidiOut;
+  replacement.tracks[0].midi_channel = 5;
+  ui.platform.write_file("projects/m0-replacement.twill", twill::save_project(replacement));
+  CHECK(ui.app.load_project_file("m0-replacement"));
+  CHECK(port.sent.size() == 2 && port.sent.back().is_note_off() && port.sent.back().channel() == 2);
+
+  deliver(0x90, 100, 20);
+  deliver(0x90, 100, 10);  // source 10 has not yet released its old physical key
+  deliver(0x90, 0, 10);
+  CHECK(port.sent.size() == 3 && port.sent.back().is_note_on() && port.sent.back().channel() == 5);
+  deliver(0x80, 0, 20);
+  CHECK(port.sent.size() == 4 && port.sent.back().is_note_off() && port.sent.back().channel() == 5);
+  CHECK(port.sent_except.size() == 4 && port.sent_except.back() == 20);
+  deliver(0x90, 100, 10);
+  deliver(0x80, 0, 10);
+  CHECK(port.sent.size() == 6 && port.sent.back().channel() == 5);
+}
+
 // Made-up song names: two words, varied, fit for the name editor; X there makes up another; the
 // setting can turn them off.
 void test_ui_song_names() {
@@ -6025,6 +6213,7 @@ int main(int argc, char** argv) {
       {"file_rejects_damage", test_file_rejects_damage},
       {"undo_redo", test_undo_redo},
       {"snapshot_handoff_under_load", test_snapshot_handoff_under_load},
+      {"snapshot_retirement_backpressure", test_snapshot_retirement_backpressure},
       {"same_output_at_any_block_size", test_same_output_at_any_block_size},
       {"touching_notes_retrigger_unless_legato", test_touching_notes_retrigger_unless_legato},
       {"voices_stolen_counted", test_voices_stolen_counted},
@@ -6055,6 +6244,8 @@ int main(int argc, char** argv) {
       {"effect_automation", test_effect_automation},
       {"midi_parser", test_midi_parser},
       {"midi_out_track", test_midi_out_track},
+      {"realtime_command_and_wire_ownership", test_realtime_command_and_wire_ownership},
+      {"midi_sender_shares_wire_with_keyboard", test_midi_sender_shares_wire_with_keyboard},
       {"midi_clock_out", test_midi_clock_out},
       {"midi_out_cc", test_midi_out_cc},
       {"clock_follower", test_clock_follower},
@@ -6091,6 +6282,7 @@ int main(int argc, char** argv) {
       {"ui_track_names", test_ui_track_names},
       {"ui_add_note_on_midi_out_track", test_ui_add_note_on_midi_out_track},
       {"ui_keyboard_into_midi_out_track", test_ui_keyboard_into_midi_out_track},
+      {"ui_midi_project_change_releases_old_route", test_ui_midi_project_change_releases_old_route},
       {"ui_inspector_scrolls", test_ui_inspector_scrolls},
       {"ui_mixer", test_ui_mixer},
       {"pointer_gestures", test_pointer_gestures},
