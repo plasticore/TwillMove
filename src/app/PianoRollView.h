@@ -28,6 +28,7 @@ class PianoRollView {
 
   void handle_input();
   void tick();  // per frame: playhead
+  void cancel_drum_quick();  // another input owner/disconnect: do not commit a held button
   void draw(Canvas& c);
   std::vector<Hint> hints() const;
   Tick cursor_song_position() const;
@@ -114,6 +115,10 @@ class PianoRollView {
   void cycle_step_hit(int delta);
   void toggle_step();
   void step_input(const Layout& l, const Clip& clip);
+  bool drum_quick_input(const Layout& l, const Clip& clip, int dx, int dy);
+  void drum_bar(const Layout& l, const Clip& clip, int dir);
+  void step_pin_field(std::vector<InspectorField>& fields);
+  int drum_velocity(const Clip& clip, const Note& note) const;
   void open_step_settings();
   void draw_step_pads(Canvas& c, const Layout& l, const Clip& clip);
   void draw_step_status(Canvas& c, const Layout& l, const Clip& clip);
@@ -131,6 +136,16 @@ class PianoRollView {
   int step_grid_ = 4;  // 1/16; independent from Piano Roll's zoom
   uint32_t step_focus_ = 0;  // disambiguates close notes at the same pitch
   ParamId step_param_ = kParamNone;  // last lock target in the step inspector
+  // Quick drum edits are UI-only drafts until Y is released. Repeats produce one history edit.
+  enum class DrumAction { Idle, Tap, Bar, Velocity, Pin, Cancel };
+  struct DrumPress {
+    DrumAction action = DrumAction::Idle;
+    ClipId clip = 0;
+    MixInputTarget target{};
+    uint32_t note = 0;
+    int from = 0, to = 0;
+  } drum_;
+  uint32_t drum_drain_ = 0;  // a held direction cannot leak into navigation on releasing Y
   bool fold_ = false;
   Tick last_length_ = kTicksPerQuarter / 4;
   std::vector<uint32_t> selection_;

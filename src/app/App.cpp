@@ -802,6 +802,13 @@ void App::open_controls() {
       {"X", "note / clip panel"},
       {"L1 or R1 + D-pad", "grid / page"},
       {"Sel + Up / Down", "notes / lane"},
+      {"DRUM STEPS", ""},
+      {"L1 + X", "piano roll / steps"},
+      {"R1 + Y", "next pinned pad"},
+      {"Y + Left / Right", "previous / next bar"},
+      {"Y + Up / Down", "velocity; release Y to apply"},
+      {"Y (tap)", "next hit in cell"},
+      {"X", "step settings / pin this pad"},
       {"SOUND", ""},
       {"Up / Down", "choose"},
       {"Left / Right", "change"},
@@ -1672,7 +1679,7 @@ void App::load_settings() {
     if (line.rfind("boost=", 0) == 0) boost_db_ = std::max(0, std::min(12, std::atoi(line.c_str() + 6) / 3 * 3));
     const size_t eq = line.find('=');
     if (eq != std::string::npos && (line.rfind("rec.", 0) == 0 || line.rfind("session.launch_bars=", 0) == 0 ||
-                                   line.rfind("session.new_clip_bars=", 0) == 0))
+                                   line.rfind("session.new_clip_bars=", 0) == 0 || line.rfind("steps.pins.", 0) == 0))
       settings_more_[line.substr(0, eq)] = line.substr(eq + 1);
     at = end + 1;
   }
@@ -2176,6 +2183,10 @@ bool App::frame(const InputState& state, Canvas& canvas) {
   const bool exit_owns_input = save_exit_wait_neutral_ || saving_for_exit;
   const char* const exit_blocker = exit_pressed ? save_exit_blocker() : nullptr;
   input_.update(exit_owns_input ? 0 : state.held, now);
+  // Quick velocity commits only on a real Y release inside the same unobstructed Steps view.
+  if (view_ == View::PianoRoll && (state.input_discontinuity || state.quit_requested || exit_owns_input ||
+      (state.held & (kSelect | kMenu | kStart)) || inspector_open() || notice_open() || quit_menu_))
+    roll_->cancel_drum_quick();
   if (state.input_discontinuity) {
     if (arp_.listening) engine_->reset_arp_input();
     if (view_ == View::Session) session_launch_press_ = {};

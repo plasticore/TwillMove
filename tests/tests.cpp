@@ -2523,6 +2523,121 @@ struct UiDriverFor {
 };
 using UiDriver = UiDriverFor<>;
 
+void test_ui_quick_drum_steps() {
+  using namespace twill;
+  UiDriver ui;
+  auto& app = ui.app;
+  Track kit = app.project().tracks[0];
+  kit.instrument = InstrumentType::Sampler;
+  load_factory_kit(kit.sampler);
+  app.history().change_track(0, kit);
+  app.show(App::View::PianoRoll);
+  ui.step(0);
+  auto& roll = app.roll();
+  const ClipId cid = ui.clip().id;
+  const uint32_t first = ui.clip().notes.front().id;
+  Note flam = ui.clip().notes.front();
+  flam.start += 23;
+  flam.length = 93;
+  flam.velocity = 64;
+  flam.probability = 73;
+  flam.enabled = false;
+  flam.set_lock(kParamCutoff, 0.45f);
+  const uint32_t second = app.history().add_note(cid, flam);
+  CHECK(second != 0);
+  app.history().set_time_signature(7, 8);
+  const Tick bar = app.project().bar_ticks();
+  CHECK(app.history().set_clip_loop_length(cid, bar * 2 + 67));
+  ui.tap(kX, kL); ui.step(0);
+  CHECK(roll.grid_ticks() == Q / 4 && roll.cursor_pitch() == 36);
+  const Clip unchanged = ui.clip();
+  const auto revision = app.history().revision();
+  const auto pin = [&] { ui.tap(kY, kR); ui.step(0); };
+  pin(); CHECK(roll.cursor_pitch() == 38);
+  // Modifier order reversed. R1 released before Y must not also advance the flam.
+  ui.step(kY); ui.step(kY | kR); ui.step(kY); ui.step(0);
+  CHECK(roll.cursor_pitch() == 42);
+  pin(); CHECK(roll.cursor_pitch() == 36);
+  ui.tap(kRight);  // within-bar location survives a page
+  const Tick s = roll.grid_ticks();
+  ui.tap(kRight, kY); ui.step(0);
+  CHECK(roll.cursor() == bar + s);
+  ui.tap(kRight, kY); ui.step(0);
+  CHECK(roll.cursor() == 2 * bar);  // the last, partial bar contains only one legal step
+  ui.tap(kRight, kY); ui.step(0); CHECK(roll.cursor() == 2 * bar);
+  ui.tap(kUp, kY); ui.step(0);  // empty pad: no insertion, toggling or transposition
+  CHECK(roll.cursor_pitch() == 36 && ui.clip() == unchanged);
+  ui.tap(kLeft, kY); ui.step(0); ui.tap(kLeft, kY); ui.step(0);
+  CHECK(roll.cursor() == 0 && app.history().revision() == revision);
+  ui.tap(kY);  // select the quiet disabled flam, not the louder hit on the beat
+  ui.step(kY); ui.step(kY | kUp);
+  for (int i = 0; i < 23; ++i) ui.step(kY | kUp);  // key repeat
+  CHECK(app.history().revision() == revision && ui.clip() == unchanged);
+  ui.step(kUp);  // Y released first: commit once and drain the still-held arrow
+  for (int i = 0; i < 22; ++i) ui.step(kUp);
+  ui.step(0);
+  CHECK(roll.cursor_pitch() == 36 && app.history().revision() == revision + 1);
+  CHECK(ui.clip().find(first) && ui.clip().find(second));
+  if (!ui.clip().find(first) || !ui.clip().find(second)) return;
+  CHECK(ui.clip().find(first)->velocity == unchanged.find(first)->velocity);
+  Note expected = *unchanged.find(second);
+  expected.velocity = ui.clip().find(second)->velocity;
+  CHECK(expected.velocity > 72 && expected == *ui.clip().find(second));
+  ui.tap(kB, kSelect); ui.step(0);
+  CHECK(ui.clip() == unchanged);  // exactly one undo for repeated changes
+  // Arrow-first starts from the row already selected by the arrow, not the row just left.
+  ui.step(kUp); ui.step(kUp | kY); ui.step(kY); ui.step(0);
+  CHECK(roll.cursor_pitch() == 37 && ui.clip() == unchanged);  // empty pad; no stray flam or toggle
+  ui.tap(kDown); CHECK(roll.cursor_pitch() == 36);
+  // A queued gesture interrupted by another face button cannot toggle or delete a drum hit.
+  ui.step(kY); ui.step(kY | kUp); ui.step(kY | kB); ui.step(0); CHECK(ui.clip() == unchanged);
+  // Leaving a gesture via tab, Select shortcut or disconnect must not leak its pending edit.
+  ui.step(kY); ui.step(kY | kUp); ui.step(kY | kR2); ui.step(0);
+  app.show(App::View::PianoRoll); ui.step(0); CHECK(ui.clip() == unchanged);
+  ui.step(kY); ui.step(kY | kUp); ui.step(kSelect); ui.step(0); CHECK(ui.clip() == unchanged);
+  ui.step(kY); ui.step(kY | kUp);
+  InputState lost; lost.input_discontinuity = true;
+  CHECK(app.frame(lost, ui.canvas)); ui.step(0); CHECK(ui.clip() == unchanged);
+  // Bare directions still reach every pad (including unpinned); both shoulders still set grid.
+  for (int i = 0; i < 15; ++i) ui.tap(kUp);
+  CHECK(roll.cursor_pitch() == kKitFirstNote + kKitSlots - 1);
+  for (int i = 0; i < 13; ++i) ui.tap(kDown);
+  CHECK(roll.cursor_pitch() == 38);
+  const auto initial_grid = roll.grid_ticks();
+  ui.tap(kLeft, kR); ui.step(0); CHECK(roll.grid_ticks() != initial_grid);
+  ui.tap(kRight, kL); ui.step(0); CHECK(roll.grid_ticks() == initial_grid);
+  auto toggle_pin = [&] {
+    ui.tap(kX);
+    CHECK(app.inspector_open() && app.inspector_title() == "Step settings");
+    CHECK(ui.go_to_row("Pin this pad"));
+    ui.tap(kA); ui.tap(kX); ui.step(0);
+  };
+  toggle_pin();  // drop 38
+  ui.tap(kUp); CHECK(roll.cursor_pitch() == 39); toggle_pin();  // add custom slot 4
+  pin(); CHECK(roll.cursor_pitch() == 42);
+  pin(); CHECK(roll.cursor_pitch() == 36);
+  pin(); CHECK(roll.cursor_pitch() == 39);
+  CHECK(ui.clip() == unchanged);
+  ui.tap(kX, kR); ui.step(0); CHECK(app.clip_clipboard_full());  // global R1+X still wins
+  ui.tap(kY, kL); ui.step(0); CHECK(app.inspector_title() == "Project scale");
+  ui.tap(kB); ui.step(0);
+  // Preference persists across restart without editing the user's project or leaking to another kit.
+  std::vector<uint8_t> bytes;
+  CHECK(ui.platform.read_file("settings.txt", bytes));
+  std::string data(bytes.begin(), bytes.end());
+  const auto begin = data.find("steps.pins."), end = data.find('=', begin);
+  CHECK(begin != std::string::npos && end != std::string::npos);
+  if (begin == std::string::npos || end == std::string::npos) return;
+  const std::string key = data.substr(begin, end - begin);
+  NullPlatform fresh; fresh.write_file("settings.txt", bytes);
+  App reopened(fresh);
+  CHECK(reopened.start() && reopened.setting(key) == "1001001000000000");
+  reopened.stop();
+  kit.sampler.kit[0].sample = kit.sampler.kit[1].sample;
+  app.history().change_track(0, kit); ui.step(0);
+  pin(); pin(); pin(); CHECK(roll.cursor_pitch() == 38);  // 39 -> 42 -> 36 -> default 38
+}
+
 void test_ui_note_panel_start_length_snap() {
   UiDriver ui;
   ui.tap(twill::kRight, twill::kSelect);  // to the piano roll
@@ -6545,6 +6660,7 @@ int main(int argc, char** argv) {
       {"ui_browser_up_a_folder", test_ui_browser_up_a_folder},
       {"ui_track_settings_engine_to_sampler", test_ui_track_settings_engine_to_sampler},
       {"ui_lane_velocity_and_automation", test_ui_lane_velocity_and_automation},
+      {"ui_quick_drum_steps", test_ui_quick_drum_steps},
       {"ui_project_tempo", test_ui_project_tempo},
       {"ui_shoulder_buttons", test_ui_shoulder_buttons},
       {"ui_play_from_cursor", test_ui_play_from_cursor},

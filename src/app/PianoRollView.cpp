@@ -1018,6 +1018,7 @@ void PianoRollView::step_input(const Layout& l, const Clip& clip) {
   const InputTracker& in = app_.input();
   const int dx = in.pressed_or_repeat(kRight) ? 1 : in.pressed_or_repeat(kLeft) ? -1 : 0;
   const int dy = in.pressed_or_repeat(kUp) ? 1 : in.pressed_or_repeat(kDown) ? -1 : 0;
+  if (drum_quick_input(l, clip, dx, dy)) return;
   const bool shoulder = in.held(kL) || in.held(kR);
   if (dx && shoulder) step_division(dx);
   else if (dx) {
@@ -1035,7 +1036,7 @@ void PianoRollView::step_input(const Layout& l, const Clip& clip) {
     if (const Note* n = step_note(clip))
       if (remove_editor_note(clip.id, n->id)) step_focus_ = 0;
   }
-  if (!shoulder && in.pressed(kY)) cycle_step_hit(1);  // flam/ratchet, same pitch and displayed cell
+  if (!shoulder && !kit_track(app_.project().tracks[size_t(app_.track())]) && in.pressed(kY)) cycle_step_hit(1);  // flam/ratchet, same pitch and displayed cell
   if (!shoulder && in.pressed(kX)) open_step_settings();
   if (dx || dy || in.pressed(~0u)) app_.invalidate(app_.content_rect());
 }
@@ -1144,6 +1145,7 @@ void PianoRollView::open_step_settings() {
     const int i = int(std::find(hits.begin(), hits.end(), n->id) - hits.begin());
     return std::to_string(i + 1) + " / " + std::to_string(hits.size());
   }, [this](int dir, bool) { cycle_step_hit(dir); }});
+  step_pin_field(fields);
   app_.open_inspector("Step settings", std::move(fields),  // the Pitch row stays live when transposing
                       live ? "Existing locks are read-only while playing."
                            : options.empty() ? "Instrument P-Locks are available on built-in synth and sampler tracks."
@@ -1188,6 +1190,14 @@ std::vector<Hint> PianoRollView::hints() const {
     return {{"L2", "Session"}, {"A", "add"}, {"B", "delete"}, {"X", "notes"}, {"L+X", "steps"}};
   }
   if (step_mode_ && app_.open_clip()) {
+    if (kit_track(app_.project().tracks[size_t(app_.track())])) {
+      if (in.held(kY))
+        return {{"Up/Down", "velocity"}, {"Left/Right", "bar"}, {"R1+Y", "next pin"}, {"tap Y", "next hit"}};
+      if (in.held(kR) && !in.held(kL))
+        return {{"Y", "next pin"}, {"Left/Right", "division"}, {"Up/Down", "page"}, {"X", "clipboard"}};
+      if (!in.held(kL))
+        return {{"A", "on/off"}, {"hold Y", "bar / vel"}, {"R1+Y", "next pin"}, {"X", "step / pins"}, {"L1+X", "roll"}};
+    }
     if (in.held(kL) || in.held(kR)) return {{"Left/Right", "division"}, {"Up/Down", "page"}, {"L+X", "piano roll"}, {"L+Y", "scale"}};
     return {{"A", "on/off"}, {"X", "step / locks"}, {"Y", "next hit"}, {"L+X", "piano roll"}};
   }
@@ -1493,7 +1503,7 @@ void PianoRollView::draw_step_pads(Canvas& c, const Layout& l, const Clip& clip)
     if (n.enabled) {
       c.fill(r, fill);
       // The velocity bar remains legible in dark and light themes.
-      const int w = std::max(line, (r.w - 2 * line) * n.velocity / 127);
+      const int w = std::max(line, (r.w - 2 * line) * drum_velocity(clip, n) / 127);
       c.fill(Rect{r.x + line, r.bottom() - 3 * line, w, 2 * line}, ink);
     } else c.hline(r.x + r.w / 3, r.right() - r.w / 3, r.y + r.h / 2, edge);
     c.stroke_rect(r, line, edge);
@@ -1513,11 +1523,15 @@ void PianoRollView::draw_step_status(Canvas& c, const Layout& l, const Clip& cli
   const Font& title = Font::get(FontFace::CondensedBold, app_.u(15));
   const Font& detail = Font::get(FontFace::CondensedSemiBold, app_.u(13));
   const Note* n = step_note(clip);
+  const Track& tr = app_.project().tracks[size_t(app_.track())];
+  const bool kit = kit_track(tr);
+  const std::string location = kit ? "BAR " + std::to_string(cursor_ / app_.project().bar_ticks() + 1) +
+      "   PAD " + std::to_string(cursor_pitch_ - kKitFirstNote + 1) : note_name(cursor_pitch_);
   const std::string heading = std::string("STEP  ") + std::to_string(cursor_ / snap() + 1) + "     " +
-      kStepGrids[step_grid_].name + "     " + note_name(cursor_pitch_) + "     " +
-      (!n ? "Empty" : n->enabled ? "On" : "Off");
+      kStepGrids[step_grid_].name + "     " + location + "     " +
+      (!n ? "Empty" : n->enabled ? "On" : "Off") + (kit ? "    " + slot_label(tr, cursor_pitch_) : "");
   const std::string detail_text = !n ? "A: add a trigger     X: step settings" :
-      "Vel " + std::to_string(n->velocity) + "    Micro " + signed_ticks(n->start - cursor_) +
+      "Vel " + std::to_string(drum_velocity(clip, *n)) + "    Micro " + signed_ticks(n->start - cursor_) +
       "    Gate " + std::to_string(n->length) + " t    Chance " + std::to_string(n->probability) + "%" +
       "    Locks " + std::to_string(n->num_locks) + "/" + std::to_string(kMaxLocksPerNote);
   c.fill(Rect{x, y, w, h}, th.panel);
@@ -1780,6 +1794,7 @@ void PianoRollView::pointer_tap(const Layout& l, const Gesture& g) {
 }
 
 void PianoRollView::finish_edit() {
+  cancel_drum_quick();
   let_go();
   auto& history = app_.history();
   if (pointer_group_) history.end_group();

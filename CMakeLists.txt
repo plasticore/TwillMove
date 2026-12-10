@@ -112,6 +112,7 @@ add_library(twill_core STATIC
   src/app/FactorySounds.cpp
   src/app/InstrumentView.cpp
   src/app/MixerView.cpp
+  src/app/DrumQuick.cpp
   src/app/PianoRollView.cpp
   src/app/InputTracker.cpp
   src/app/Pointer.cpp
