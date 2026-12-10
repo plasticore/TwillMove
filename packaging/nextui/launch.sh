@@ -1,11 +1,16 @@
 #!/bin/sh
 # Same Linux firmware underneath NextUI and the TrimUI stock menu.
 set -eu
+PAK_LOGICAL="$(CDPATH= cd -L "$(dirname "$0")" && pwd -L)"
 PAK_DIR="$(CDPATH= cd -P "$(dirname "$0")" && pwd -P)"
-case "$PAK_DIR" in /mnt/SDCARD/Tools/*/"Twill Move.pak"|/mnt/SDCARD/Apps/TwillMove) :;;
-  *) echo "Twill Move: run from its own NextUI Pak or stock Apps/TwillMove." >&2; exit 1;; esac
+[ "$PAK_LOGICAL" = "$PAK_DIR" ] || { echo "Twill Move: refusing an aliased Pak directory." >&2; exit 1; }
+case "$PAK_DIR" in
+  /mnt/SDCARD/Tools/*/"Twill Move.pak"|/mnt/SDCARD/Apps/TwillMove|/mnt/SDCARD/Tools/tg5040/Music/TwillMove0.1b.pak) :;;
+  *) echo "Twill Move: run from its own NextUI Pak or stock Apps/TwillMove." >&2; exit 1;;
+esac
 . "$PAK_DIR/twill-move-data-root.sh"
 tm_mounted_dir /mnt/SDCARD
+tm_use_filemeta "$PAK_DIR/twill-move-filemeta.aarch64"
 tm_binary "$PAK_DIR/twill-move.aarch64"
 tm_data_root /mnt/SDCARD TwillMove
 tm_log_open log.txt 3

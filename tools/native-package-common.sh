@@ -27,6 +27,23 @@ tm_bundle_files() {
   "$ROOT/tools/copy-licenses.sh" "$1/licenses"
   "$ROOT/tools/copy-cheatsheet.sh" "$1"
 }
+# Only the TrimUI/NextUI packages require this sibling. They may be launched on
+# firmware with neither stat nor a safe no-directory-target mv option.
+tm_bundle_filemeta() {
+  FILEMETA="${TWILL_FILEMETA_BIN-"${BIN%/*}/twill-move-filemeta"}"
+  case "$FILEMETA" in /*/twill-move-filemeta) :;; *)
+    echo "Set TWILL_FILEMETA_BIN to an absolute path ending in /twill-move-filemeta." >&2; return 1;;
+  esac
+  [ -f "$FILEMETA" ] && [ ! -L "$FILEMETA" ] || {
+    echo "Missing launcher helper; build the twill or twill-move-filemeta target first." >&2; return 1;
+  }
+  [ "$(od -An -tx1 -N6 "$FILEMETA" | tr -d ' \n')" = 7f454c460201 ] &&
+    [ "$(od -An -tx1 -j18 -N2 "$FILEMETA" | tr -d ' \n')" = b700 ] || {
+      echo "Not a little-endian AArch64 ELF: $FILEMETA" >&2; return 1;
+    }
+  cp "$FILEMETA" "$1/twill-move-filemeta.aarch64"
+  chmod 755 "$1/twill-move-filemeta.aarch64"
+}
 tm_end_archive() {
   [ -z "$(find "$STAGE" -type l -print)" ] || { echo "Symlinks in package" >&2; return 1; }
   (cd "$STAGE" && zip -qrX "$TM_TMP/package.zip" "$@")

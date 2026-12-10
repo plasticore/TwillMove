@@ -14,15 +14,30 @@ case "$(printf '%s/' "$pak" | LC_ALL=C tr '[:upper:]' '[:lower:]')" in
     echo "Upstream directory is not a Live Test Pak" >&2; exit 1;;
 esac
 data="$pak/data"; log="$data/live-test.log"; bin="$pak/twill-move-live.aarch64"
-single_link() { n=$(stat -c %h "$1" 2>/dev/null || stat -f %l "$1" 2>/dev/null); [ "$n" = 1 ]; }
+filemeta="$pak/twill-move-filemeta.aarch64"
+if [ -e "$filemeta" ] || [ -L "$filemeta" ]; then
+  [ -f "$filemeta" ] && [ ! -L "$filemeta" ] && [ -x "$filemeta" ] &&
+    [ "$("$filemeta" metadata links "$filemeta")" = 1 ] ||
+    { echo "Twill Move: invalid Live Test metadata helper" >&2; exit 1; }
+else filemeta=; fi
+single_link() {
+  if [ -n "$filemeta" ]; then n=$("$filemeta" metadata links "$1") || return 1
+  else n=$(stat -c %h "$1" 2>/dev/null || stat -f %l "$1" 2>/dev/null) || return 1; fi
+  [ "$n" = 1 ]
+}
 writable() {
   [ -w "$1" ] || return 1
-  m=$(stat -c %a "$1" 2>/dev/null || stat -f %Lp "$1" 2>/dev/null) || return 1
+  if [ -n "$filemeta" ]; then m=$("$filemeta" metadata mode "$1") || return 1
+  else m=$(stat -c %a "$1" 2>/dev/null || stat -f %Lp "$1" 2>/dev/null) || return 1; fi
   case "$m" in ''|*[!0-7]*) return 1;; esac
   [ $((0$m & 0222)) -ne 0 ]
 }
-inode() { stat -L -c '%d:%i' "$1" 2>/dev/null || stat -L -f '%d:%i' "$1" 2>/dev/null; }
-[ ! -L "$data" ] && [ ! -L "$log" ] && [ ! -L "$bin" ] && [ -f "$bin" ] && single_link "$bin" || exit 1
+inode() {
+  if [ -n "$filemeta" ]; then "$filemeta" metadata inode "$1"
+  else stat -L -c '%d:%i' "$1" 2>/dev/null || stat -L -f '%d:%i' "$1" 2>/dev/null; fi
+}
+[ ! -L "$data" ] && [ ! -L "$log" ] && [ ! -L "$bin" ] && [ -f "$bin" ] && single_link "$bin" ||
+  { echo "Twill Move: missing or unsafe Live Test binary (verify the Pak's metadata helper)" >&2; exit 1; }
 # Both named Pak slots must stay independent, including a reverse alias from the
 # old/production root back into this one. Never redirect an existing log target.
 for old in "${pak%/*}/$other/data" /mnt/SDCARD/TwillStudio /mnt/SDCARD/TwillMove; do
@@ -44,8 +59,9 @@ cd "$data"
 # later pathname lookup. No app/log output before the descriptor check.
 expected=$(inode "$log") || exit 1
 exec 3>>"$log"
-if [ -e /proc/self/fd/3 ]; then actual=$(inode /proc/self/fd/3)
-else actual=$(stat -f '%d:%i' <&3); fi  # BSD stat with no filename uses fstat(stdin).
+if [ -n "$filemeta" ]; then actual=$("$filemeta" match "$log" <&3) || exit 1
+elif [ -e /proc/self/fd/3 ]; then actual=$(inode /proc/self/fd/3) || exit 1
+else actual=$(stat -f '%d:%i' <&3) || exit 1; fi  # BSD stat with no filename uses fstat(stdin).
 [ ! -L "$log" ] && single_link "$log" && [ "$actual" = "$expected" ] || exit 1
 exec >&3 2>&1 3>&-
 printf 'Twill Move Live Test · %s\n' "$(date)"

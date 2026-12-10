@@ -1,6 +1,17 @@
 # Twill Move launcher helpers. Source from the app package. No writes when sourced.
 tm_error() { printf 'Twill Move: %s\n' "$*" >&2; return 1; }
 
+# Selected explicitly by the TrimUI/NextUI launcher, never by inherited input.
+# Other native packages keep their normal GNU/BSD tool path.
+TM_FILEMETA=
+tm_use_filemeta() {
+  if [ -e "$1" ] || [ -L "$1" ]; then
+    [ -f "$1" ] && [ ! -L "$1" ] && [ -x "$1" ] &&
+      [ "$("$1" metadata links "$1")" = 1 ] || { tm_error "invalid metadata helper: $1"; return 1; }
+    TM_FILEMETA="$1"
+  fi
+}
+
 # All packaging paths are fixed, absolute Linux paths (no symlink components or ..).
 # Compare the physical and lexical directory names; refuse to turn a missing mount
 # into a new directory on the firmware's root filesystem.
@@ -9,12 +20,14 @@ tm_existing_dir() {
   [ -d "$1" ] && [ ! -L "$1" ] && [ "$(CDPATH= cd -P "$1" && pwd -P)" = "$1" ]
 }
 tm_single_link() {
-  tm_n=$(stat -c %h "$1" 2>/dev/null || stat -f %l "$1" 2>/dev/null) || return 1
+  if [ -n "$TM_FILEMETA" ]; then tm_n=$("$TM_FILEMETA" metadata links "$1") || return 1
+  else tm_n=$(stat -c %h "$1" 2>/dev/null || stat -f %l "$1" 2>/dev/null) || return 1; fi
   [ "$tm_n" = 1 ]
 }
 tm_writable() {
   [ -w "$1" ] || return 1
-  tm_mode=$(stat -c %a "$1" 2>/dev/null || stat -f %Lp "$1" 2>/dev/null) || return 1
+  if [ -n "$TM_FILEMETA" ]; then tm_mode=$("$TM_FILEMETA" metadata mode "$1") || return 1
+  else tm_mode=$(stat -c %a "$1" 2>/dev/null || stat -f %Lp "$1" 2>/dev/null) || return 1; fi
   case "$tm_mode" in ''|*[!0-7]*) return 1;; esac
   [ $((0$tm_mode & 0222)) -ne 0 ]
 }
@@ -72,13 +85,25 @@ tm_log_open() {
   tm_log_check "$1" || return 1
   case "$2" in 3|4) :;; *) return 1;; esac
   tm_tmp=$(mktemp "$TWILL_DATA_DIR/.twill-move-log.XXXXXX") || return 1
-  case "$2" in 3) exec 3>"$tm_tmp";; 4) exec 4>"$tm_tmp";; esac
-  # Linux/BusyBox -T and BSD -h refuse to follow a symlink to another directory.
-  if mv -fT "$tm_tmp" "$tm_dest" 2>/dev/null; then return 0; fi
-  case "$(uname -s)" in Darwin|*BSD)
-    if mv -fh "$tm_tmp" "$tm_dest"; then return 0; fi;;
-  esac
-  rm -f "$tm_tmp"; return 1
+  # No truncation at this lookup. The native helper compares the actual opened
+  # file with the current temp and final inode before we write a byte to the FD.
+  case "$2" in 3) exec 3<>"$tm_tmp";; 4) exec 4<>"$tm_tmp";; esac
+  if [ -n "$TM_FILEMETA" ]; then
+    case "$2" in
+      3) if "$TM_FILEMETA" publish "$tm_tmp" "$tm_dest" <&3; then return 0; fi;;
+      4) if "$TM_FILEMETA" publish "$tm_tmp" "$tm_dest" <&4; then return 0; fi;;
+    esac
+  else
+    # This full-tool fallback is used by older packages and other platforms.
+    # Never substitute plain mv, which can move inside a destination directory.
+    if mv -fT "$tm_tmp" "$tm_dest" 2>/dev/null; then return 0; fi
+    case "$(uname -s)" in Darwin|*BSD)
+      if mv -fh "$tm_tmp" "$tm_dest"; then return 0; fi;;
+    esac
+  fi
+  case "$2" in 3) exec 3>&-;; 4) exec 4>&-;; esac
+  rm -f "$tm_tmp"
+  tm_error "cannot atomically publish private log: $tm_dest"
 }
 tm_binary() {
   [ -f "$1" ] && [ ! -L "$1" ] && tm_single_link "$1" || { tm_error "missing or linked program: $1"; return 1; }

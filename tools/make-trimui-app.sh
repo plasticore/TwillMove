@@ -10,4 +10,5 @@ cp "$ROOT/packaging/trimui/config.json" "$ROOT/packaging/trimui/icon.png" "$APP/
 cp "$ROOT/packaging/nextui/launch.sh" "$ROOT/packaging/nextui/README.md" "$APP/"
 chmod 755 "$APP/launch.sh"
 tm_bundle_files "$APP"
+tm_bundle_filemeta "$APP"
 tm_end_archive Apps
