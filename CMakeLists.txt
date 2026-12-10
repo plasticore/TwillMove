@@ -63,12 +63,14 @@ target_compile_options(pugixml PRIVATE -w)
 add_library(twill_core STATIC
   src/engine/Effects.cpp
   src/engine/Engine.cpp
+  src/engine/EngineSession.cpp
   src/engine/Sample.cpp
   src/engine/PlaitsVoice.cpp
   src/engine/Resampler.cpp
   src/engine/Snapshot.cpp
   src/model/Edit.cpp
   src/model/Project.cpp
+  src/model/Session.cpp
   src/model/ProjectFile.cpp
   src/model/Scale.cpp
   src/model/DsPreset.cpp
@@ -76,6 +78,7 @@ add_library(twill_core STATIC
   src/model/SfzPreset.cpp
   src/platform/Midi.cpp
   src/app/App.cpp
+  src/app/AppSession.cpp
   src/app/PresetLoader.cpp
   src/app/MidiSender.cpp
   src/app/ClockFollower.cpp
@@ -238,4 +241,18 @@ if(TWILL_M0_TESTS)
   add_executable(twill_m0_evidence tests/m0/evidence.cpp)
   target_link_libraries(twill_m0_evidence PRIVATE twill_core)
   target_compile_options(twill_m0_evidence PRIVATE -Wall -Wextra)
+endif()
+
+option(TWILL_M1_DEMO "Build the macOS offline Session demo" OFF)
+if(TWILL_M1_DEMO)
+  if(NOT APPLE OR CMAKE_CROSSCOMPILING OR TWILL_SNDSTATION OR TWILL_HANDHELD)
+    message(FATAL_ERROR "TWILL_M1_DEMO is limited to the native macOS offline prototype")
+  endif()
+  add_executable(twill_session_demo src/tools/session_demo.cpp)
+  target_link_libraries(twill_session_demo PRIVATE twill_core ${TWILL_SDL2_TARGET})
+  target_compile_options(twill_session_demo PRIVATE -Wall -Wextra)
+  add_executable(twill_session_tests tests/session.cpp)
+  target_link_libraries(twill_session_tests PRIVATE twill_core)
+  target_compile_options(twill_session_tests PRIVATE -Wall -Wextra)
+  add_test(NAME twill_session_tests COMMAND twill_session_tests)
 endif()

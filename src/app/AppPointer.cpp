@@ -43,18 +43,21 @@ void App::handle_pointer() {
 }
 
 void App::pointer_view(const Gesture& g) {
+  if (session_locked() && view_ != View::Session) return;
   switch (view_) {
     case View::Arrangement: arrangement_->pointer(g); break;
     case View::PianoRoll: roll_->pointer(g); break;
     case View::Mixer: mixer_->pointer(g); break;
     case View::Instrument: instrument_->pointer(g); break;
+    case View::Session: pointer_session(g); break;
   }
 }
 
 bool App::pointer_top_bar(const Gesture& g) {
   if (!top_bar_.contains(g.start_x, g.start_y)) return false;
   if (g.kind != Gesture::Press || g.button != 1) return true;
-  for (View v : {View::Arrangement, View::PianoRoll, View::Instrument, View::Mixer}) {
+  for (View v : {View::Arrangement, View::PianoRoll, View::Instrument, View::Mixer, View::Session}) {
+    if (v == View::Session && !session_prototype_) continue;
     if (tab_rects_[int(v)].contains(g.x, g.y)) {
       if (v != view_) show(v);
       return true;

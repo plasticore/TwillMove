@@ -151,4 +151,45 @@ std::unique_ptr<Snapshot> build_snapshot(const Project& p, int max_tracks, uint6
   return s;
 }
 
+void project_session(Snapshot& snapshot, const Project& project, const SessionGrid& grid) {
+  auto& session = snapshot.session;
+  session = {};
+  session.epoch = grid.epoch;
+  session.generation = grid.generation;
+  session.scenes = grid.scenes;
+  for (int column = 0; column < SessionGrid::kColumns; ++column) {
+    auto& projected = session.columns[column];
+    projected.track = grid.columns[column].track;
+    const int index = grid.track_index(project, column);
+    if (index >= 0 && index < int(snapshot.tracks.size())) {
+#if TWILL_PLUGINS
+      if (snapshot.tracks[index].instrument != InstrumentType::Plugin)
+#endif
+        projected.render_index = index;
+    }
+    for (int scene = 0; scene < SessionGrid::kScenes; ++scene) {
+      auto& slot = projected.slots[scene];
+      slot.id = grid.columns[column].clips[scene];
+      if (!slot.id || projected.render_index < 0) continue;
+      size_t found = project.clips.size();
+      for (size_t i = 0; i < project.clips.size(); ++i) {
+        if (project.clips[i].id != slot.id) continue;
+        if (found != project.clips.size()) {
+          found = project.clips.size();
+          break;
+        }
+        found = i;
+      }
+      if (found == project.clips.size() || project.clips[found].length <= 0) continue;
+      slot.clip = &snapshot.clips[found];
+      const auto cc = [&](ParamId id) {
+        if (id == kParamMidiCcA || id == kParamMidiCcB) slot.cc |= 1u << (id - kParamMidiCcA);
+      };
+      for (const Lane& lane : slot.clip->lanes) cc(lane.param);
+      for (const Note& note : slot.clip->notes)
+        for (int i = 0; i < note.num_locks; ++i) cc(note.locks[i].id);
+    }
+  }
+}
+
 }  // namespace twill

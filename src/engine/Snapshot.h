@@ -10,6 +10,7 @@
 
 #include "model/Multisample.h"
 #include "model/Project.h"
+#include "model/Session.h"
 #if TWILL_PLUGINS
 #include "platform/Plugins.h"
 #endif
@@ -107,7 +108,25 @@ struct SnapTrack {
   std::vector<SnapPlacement> placements;  // sorted by start
 };
 
+struct SnapSession {
+  struct Slot {
+    uint32_t id = 0;             // nonzero with null clip is an invalid binding
+    const SnapClip* clip = nullptr;
+    uint8_t cc = 0;              // CC A/B used by lanes or note locks
+  };
+  struct Column {
+    uint64_t track = 0;
+    int render_index = -1;
+    std::array<Slot, SessionGrid::kScenes> slots{};
+  };
+  uint64_t epoch = 0;
+  uint64_t generation = 0;
+  std::array<Column, SessionGrid::kColumns> columns{};
+  std::array<uint64_t, SessionGrid::kScenes> scenes{};
+};
+
 struct Snapshot {
+  SnapSession session;
   uint64_t revision = 0;  // the EditHistory revision it was built from
   float tempo = 120;
   float bar_beats = 4;  // a bar's length in beats (the delay's longest time)
@@ -130,5 +149,8 @@ std::unique_ptr<Snapshot> build_snapshot(const Project& p, int max_tracks, uint6
                                          , const PluginResolver& plugins = nullptr
 #endif
 );
+
+// Resolve the grid against freshly built immutable clips. Call on the UI thread.
+void project_session(Snapshot& snapshot, const Project& project, const SessionGrid& grid);
 
 }  // namespace twill

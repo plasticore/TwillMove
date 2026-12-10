@@ -42,6 +42,29 @@ class Engine {
   static constexpr int kPluginBlock = 8 * kSubBlock;
 #endif
 
+  enum class SessionAction : uint8_t { Enter, Exit, LaunchSlot, LaunchScene, StopTrack };
+  enum class SessionResult : uint8_t { Idle, Queued, Applied, Empty, Stale, Busy, Invalid, Conflict, Unavailable };
+  struct SessionRequest {
+    SessionAction action = SessionAction::Enter;
+    uint64_t epoch = 0;
+    uint64_t version = 0;
+    uint64_t generation = 0;
+    uint64_t track = 0;
+    uint64_t scene = 0;
+  };
+  struct SessionState {
+    int active = -1;
+    int queued = -1;  // kScenes means pending Stop
+  };
+  struct SessionEvent {
+    enum Kind { Switch, On, Off, Lane, Parameter, Control } kind;
+    uint64_t epoch, version, sequence, track, run, sample, occurrence;
+    uint32_t clip;
+    double tick, local;
+    int id, channel;
+    float value;
+  };
+
   // For tests: told about every note the scheduler starts. Called on the audio thread.
   struct Observer {
     virtual ~Observer() = default;
@@ -50,6 +73,7 @@ class Engine {
     // recorded without waiting, allocating or doing I/O.
     enum class SnapshotEvent { BeforeEnqueue, LastRead, Published, Collected };
     virtual void snapshot_event(SnapshotEvent, uint64_t) {}
+    virtual void session_event(const SessionEvent&) {}
   };
 
   // max_synth_voices: how many of them may play the macro oscillator at once (it costs far more
@@ -71,6 +95,12 @@ class Engine {
   bool submit(std::unique_ptr<Snapshot> snapshot);
   void collect_garbage();                            // frees snapshots the audio thread let go of
   void play();
+  uint64_t request_session(SessionRequest request);  // 0 means queue refused
+  bool session_mode() const { return session_mode_.load(); }
+  uint64_t session_reply() const { return session_reply_.load(); }
+  static SessionResult reply_result(uint64_t reply) { return SessionResult(reply & 255); }
+  static uint64_t reply_sequence(uint64_t reply) { return reply >> 8; }
+  SessionState session_state(int column) const;
   void stop();                                       // stops and silences
   void locate(Tick position);
   // Plays at this tempo instead of the project's (following an external MIDI clock); 0 goes back.
@@ -138,13 +168,14 @@ class Engine {
 
  private:
   struct Command {
-    enum Kind : uint8_t { Play, Stop, Locate, Audition, Preview, LiveOn, LiveOff, Tempo } kind;
+    enum Kind : uint8_t { Play, Stop, Locate, Audition, Preview, LiveOn, LiveOff, Tempo, Session } kind;
     int track;
     uint8_t pitch;
     double value;
     const SampleData* sample;
     uint64_t sequence = 0;
     int owner = -1;
+    SessionRequest session{};
   };
   struct Voice {
     int track = -1;            // -1: free
@@ -181,6 +212,7 @@ class Engine {
     float pan = 0;             // kit slot pan
     float send_add[3] = {};    // kit slot sends (chorus, delay, reverb), added to the track's
     int choke = 0;
+    uint64_t session_run = 0, session_occurrence = 0;
     int live_owner = -1;       // held by a live note, rather than a timer
     bool one_shot = false;     // a kit drum: plays to the end of its sample, whatever the note length
     float fade = 1;            // a kit slot's decay: the level now, and its fall per grid block
@@ -194,12 +226,12 @@ class Engine {
   // timing (SnapTrack::timing_ms) looks that much later or earlier in the song, wrapping at the loop.
   void schedule(double t0, double t1);
   void schedule_track(int track, double t0, double t1, double tps);
-  void start_note(int track, const Note& n, double tps);
+  void start_note(int track, const Note& n, double tps, uint64_t run = 0);
   void start_voice(Voice& v, int track, const Note& n, int64_t gate, bool legato, int zone = -1);
   bool start_sampler(Voice& v, const SnapTrack& t, const Note& n, int zone);
   // A multisample's note: a voice for each zone it plays (layers, a round robin's turn), the track's
   // polyphony counted in notes. True if it's a multisample track (whether or not anything played).
-  bool start_multi(int track, const SnapTrack& t, const Note& n, int64_t gate, int live_owner);
+  bool start_multi(int track, const SnapTrack& t, const Note& n, int64_t gate, int live_owner, uint64_t run = 0);
   void render_sampler(Voice& v, float* l, float* r, int n);
   void render_sampler_run(Voice& v, float* l, float* r, int n);  // no edges in reach
   void update_modulators(Voice& v, const SnapTrack& t);
@@ -264,7 +296,7 @@ class Engine {
   static constexpr int kSeqGroups = 32;
   int seq_turn_[kMaxTracks][kSeqGroups] = {};
   int seq_last_[kMaxTracks][kSeqGroups] = {};
-  void release(Voice& v);
+  void release(Voice& v, uint64_t trace_sample = 0);
   void release_all();
   void drain_commands();
   void queue_command(Command cmd);
@@ -283,7 +315,7 @@ class Engine {
   }
   bool emit_midi(MidiEvent event);
   void retry_midi_offs();
-  void midi_note(const SnapTrack& t, uint8_t pitch, uint8_t velocity, int64_t gate);
+  void midi_note(const SnapTrack& t, uint8_t pitch, uint8_t velocity, int64_t gate, uint64_t run = 0);
   bool midi_out(const MidiMessage& m, uint64_t sample) {
     return emit_midi(MidiEvent{MidiEvent::Message, sample, 0, m});
   }
@@ -321,6 +353,38 @@ class Engine {
   std::atomic<uint32_t> late_{0};
   void render_block(float* out, int frames);
   Observer* observer_ = nullptr;
+
+  std::atomic<bool> session_mode_{false};
+  std::atomic<uint64_t> session_reply_{0};
+  std::atomic<unsigned> session_columns_{0};
+  struct SessionRun {
+    int scene = -1;
+    uint64_t run = 0;
+    uint64_t sequence = 0;
+    double origin = 0;
+    double last = -1;  // previous local tick visited, including earlier clip loops
+  };
+  struct SessionPending {
+    int scene = -1;
+    uint64_t sequence = 0;
+    double tick = 0;
+  };
+  std::array<SessionRun, SessionGrid::kColumns> session_runs_{};
+  std::array<SessionPending, SessionGrid::kColumns> session_pending_{};
+  uint64_t session_run_counter_ = 0, session_note_counter_ = 0;
+  double arrangement_resume_tick_ = 0;
+  double arrangement_tempo_override_ = 0;
+  bool session_grid_started_ = false;
+  void apply_session(const SessionRequest& request, uint64_t sequence);
+  void reply_session(uint64_t sequence, SessionResult result);
+  void publish_session();
+  void session_grid(double tps);
+  void release_session(int column);
+  void clear_session();
+  void leave_session();
+  uint64_t session_run_for_track(int track) const;
+  void session_trace(SessionEvent::Kind kind, uint64_t run, int id, float value, uint64_t sample,
+                     uint64_t occurrence = 0);
 
   // Only the audio callback manipulates the retry state. One debt per wire key
   // is enough because its next Note On is suppressed until the Off is queued.
@@ -381,6 +445,7 @@ class Engine {
   struct PendingOff {
     uint8_t status = 0, pitch = 0;
     int64_t samples = 0;
+    uint64_t run = 0, occurrence = 0;
   };
   PendingOff pending_offs_[64] = {};
 #if TWILL_PLUGINS

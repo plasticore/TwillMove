@@ -64,9 +64,10 @@ bool write_png(const std::string& path, const uint32_t* argb, int w, int h) {
 
 struct Driver {
   NullPlatform platform{kW, kH, 2.0f};
-  App app{platform};
+  App app;
+  const bool session;
   Canvas canvas;
-  Driver() {
+  explicit Driver(bool preview = false) : app(platform, preview), session(preview) {
     canvas.resize(kW, kH);
     app.start();
     step(0);
@@ -77,6 +78,10 @@ struct Driver {
     InputState in;
     platform.poll_input(in);
     app.frame(in, canvas);
+    if (session) {
+      float scratch[512]{};
+      platform.audio_cb(platform.audio_user, scratch, 256);
+    }
     canvas.take_dirty();
   }
   void tap(uint32_t button, uint32_t hold = 0) {
@@ -100,6 +105,24 @@ int main(int argc, char** argv) {
     return 2;
   }
   const std::string out = argv[1];
+  if (argc == 3 && std::string(argv[2]) == "--session") {
+    Driver session(true);
+    session.app.show(App::View::Session);
+    session.tap(kY);
+    session.tap(kRight);
+    session.tap(kY);
+    session.tap(kDown);
+    session.tap(kLeft);
+    session.tap(kY);
+    session.tap(kUp);
+    session.tap(kL);
+    session.tap(kX);
+    session.tap(kDown);
+    session.tap(kX);
+    const bool ok = session.shot(out + "/session.png") && session.app.engine().playing();
+    session.app.stop();
+    return ok ? 0 : 1;
+  }
   Driver d;  // the demo song: drums (a kit) on track 1, bass on track 2
   // TWILL_TIME_SIG=7/8 (say): the same screens in that time signature, for checking bars.
   if (const char* ts = std::getenv("TWILL_TIME_SIG")) {

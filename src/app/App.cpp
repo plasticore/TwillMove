@@ -38,7 +38,15 @@ constexpr bool kLoadInBackground = true;
 #endif
 }  // namespace
 
-App::App(Platform& platform) : p_(platform), loader_(std::make_unique<PresetLoader>(platform, kLoadInBackground)) {}
+App::App(Platform& platform, bool session_prototype)
+    : p_(platform), loader_(std::make_unique<PresetLoader>(platform, kLoadInBackground)),
+#if TWILL_PLUGINS
+      session_prototype_(false) {
+  (void)session_prototype;
+}
+#else
+      session_prototype_(session_prototype && !platform.real_time()) {}
+#endif
 App::~App() = default;
 
 bool App::start() {
@@ -53,11 +61,12 @@ bool App::start() {
     if (!error.empty()) p_.log("autosave not loaded: %s", error.c_str());
     project_ = make_demo_song();
   }
+  if (session_prototype_) session_grid_.install(project_);
   open_.assign(project_.tracks.size(), Placement{});
   validate_open_clips();
 
   engine_ = std::make_unique<Engine>(p_.max_voices(), p_.max_synth_voices());
-  if (const int helpers = p_.audio_helper_threads(); helpers > 0) {
+  if (const int helpers = p_.audio_helper_threads(); helpers > 0 && !session_prototype_) {
     engine_->start_workers(helpers, p_.audio_helper_priority(), p_.audio_real_time());
     p_.log("voices render on %d threads", engine_->workers() + 1);
   }
@@ -206,15 +215,15 @@ void App::toggle_screen_menu() {
 }
 
 void App::step_view(int by) {
-  const View order[] = {View::Arrangement, View::PianoRoll, View::Instrument, View::Mixer};
-  const int n = 4;
+  const View order[] = {View::Arrangement, View::PianoRoll, View::Instrument, View::Mixer, View::Session};
+  const int n = session_prototype_ ? 5 : 4;
   int i = 0;
   while (order[i] != view_) ++i;
   show(order[(i + by % n + n) % n]);
 }
 
 void App::show(View v) {
-  if (v == view_) return;
+  if (v == view_ || (v == View::Session && !session_prototype_)) return;
   if (view_ == View::PianoRoll) roll_->let_go();  // a key held down with the pointer
   if (view_ == View::Instrument) instrument_->leave();  // the sample recorder closes
   view_ = v;
@@ -837,6 +846,7 @@ void App::replace_project(Project p) {
   retire_plugins();  // its slots name other plugins in the new song
 #endif
   project_ = std::move(p);
+  if (session_prototype_) session_grid_.install(project_);
   history_.clear();
   open_.assign(project_.tracks.size(), Placement{});
   track_ = 0;
@@ -1017,6 +1027,7 @@ void App::handle_midi() {
   for (MidiMessage m : in) {
     // Clock, start, continue, stop and song position: followed if the project says so.
     if (m.status >= 0xF8 || m.status == 0xF2) {
+      if (session_locked()) continue;
       if (project_.midi_clock != MidiClock::Follow) continue;
       if (m.time_us == 0) m.time_us = midi_now_us();
       const ClockFollower::Action a = clock_in_.feed(m);
@@ -1050,7 +1061,7 @@ void App::handle_midi() {
 
       const Clip* clip = pl ? project_.find_clip(pl->clip_id) : nullptr;
       const Tick ct = clip ? clip_time(*pl, *clip) : -1;
-      if (recording_ && engine_->playing() && ct >= 0) {
+      if (!session_locked() && recording_ && engine_->playing() && ct >= 0) {
         Note n;
         n.start = std::min(clip->length - q, (ct + q / 2) / q * q);
         n.length = q;
@@ -1074,7 +1085,7 @@ void App::handle_midi() {
       history_.change_note(clip->id, updated);
     }
   }
-  follow_clock();
+  if (!session_locked()) follow_clock();
   // MIDI out (notes on MIDI Out tracks, and clock) comes from the engine, stamped to the sample.
   // With simulated time (tests) it goes straight out here; otherwise MidiSender's thread sends it.
   if (!p_.real_time() && midi_sender_) midi_sender_->pump(INT64_MAX);
@@ -1535,7 +1546,7 @@ void App::handle_global() {
   if (p_.menu_quits()) menu_used_ = true;
   else if (in.pressed(kMenu)) menu_used_ = false;
   if (in.held(kMenu) && in.pressed(~uint32_t(kMenu))) menu_used_ = true;
-  if (in.released(kMenu) && !menu_used_ && !name_edit_) {
+  if (in.released(kMenu) && !menu_used_ && !name_edit_ && !session_locked() && view_ != View::Session) {
     toggle_screen_menu();  // a second tap puts it away
     return;
   }
@@ -1544,11 +1555,21 @@ void App::handle_global() {
     step_view(in.pressed(kR2) ? 1 : -1);
     return;
   }
+  if (session_locked()) {
+    if (in.held(kSelect) && (in.pressed(kLeft) || in.pressed(kRight)))
+      step_view(in.pressed(kRight) ? 1 : -1);
+    if (!in.held(kSelect) && in.pressed(kStart)) engine_->stop();
+    return;
+  }
   if (in.held(kSelect)) {
     // Select's shortcuts (undo, copy, paste, another view) end a held-button edit: what they do
     // is never part of it, and the view won't see that button's release while Select is down.
     if (in.pressed(~uint32_t(kSelect))) history_.end_gesture();
-    if (in.pressed(kB)) message(history_.undo() ? "Undone" : "Nothing to undo");
+    if (in.pressed(kB)) {
+      if (session_prototype_ && history_.undo_removes_session_clip(session_grid_))
+        message("Unbind the Session clip before undoing its creation", 3);
+      else message(history_.undo() ? "Undone" : "Nothing to undo");
+    }
     if (in.pressed(kA)) message(history_.redo() ? "Redone" : "Nothing to redo");
     if (in.pressed(kLeft) || in.pressed(kRight)) step_view(in.pressed(kRight) ? 1 : -1);
     if (view_ == View::PianoRoll && (in.pressed(kUp) || in.pressed(kDown))) roll_->set_lane_focus(in.pressed(kDown));
@@ -1566,7 +1587,7 @@ void App::handle_global() {
   }
   // L or R + Start: play from the cursor. (Select + Start is the handhelds' usual "close the app"
   // shortcut, so it's left alone.)
-  if (in.pressed(kStart) && (in.held(kL) || in.held(kR))) {
+  if (view_ != View::Session && in.pressed(kStart) && (in.held(kL) || in.held(kR))) {
     play_from(view_ == View::PianoRoll ? roll_->cursor_song_position() : arrangement_->cursor_song_position());
     invalidate(top_bar_);
     return;
@@ -1576,6 +1597,8 @@ void App::handle_global() {
 
 void App::start_or_stop() {
   if (engine_->playing()) {
+    engine_->stop();
+  } else if (view_ == View::Session || session_locked()) {
     engine_->stop();
   } else if (!audio_ok_) {
     message(kNoSoundMessage, 4);
@@ -1588,6 +1611,10 @@ void App::start_or_stop() {
 }
 
 void App::play_from(Tick position) {
+  if (session_locked()) {
+    message("Stop and return to Arrangement to locate", 3);
+    return;
+  }
   // The loop follows the view: the edited clip's placement in the roll, the song in the
   // arrangement. Transport settings aren't edits, so they bypass the undo history.
   const Placement* pl = open_placement();
@@ -1608,8 +1635,9 @@ void App::play_from(Tick position) {
 }
 
 void App::sync_engine() {
-  if (history_.revision() == synced_revision_ && transport_changes_ == synced_transport_ && loads_done_ == synced_loads_)
-    return;
+  if (session_prototype_) session_grid_.refresh(project_, p_.max_tracks());
+  if (history_.revision() == synced_revision_ && transport_changes_ == synced_transport_ &&
+      loads_done_ == synced_loads_ && session_grid_.generation == synced_session_) return;
   const uint64_t next = snapshot_counter_ + 1;
   auto snapshot = build_snapshot(project_, p_.max_tracks(), next,
                                  [this](const std::string& path) {
@@ -1621,7 +1649,9 @@ void App::sync_engine() {
                                  , [this](const Track& t) { return plugin_instance(t); }
 #endif
                                  );
+  if (session_prototype_) project_session(*snapshot, project_, session_grid_);
   if (!engine_->submit(std::move(snapshot))) return;
+  synced_session_ = session_grid_.generation;
   snapshot_counter_ = next;
   synced_revision_ = history_.revision();
   synced_transport_ = transport_changes_;
@@ -1695,12 +1725,15 @@ bool App::frame(const InputState& state, Canvas& canvas) {
         invalidate_all();
       }
     } else if (!input_.held(kSelect) && !input_.held(kMenu)) {
-      if (name_edit_) handle_name_edit();
-      else if (inspector_open()) handle_inspector();
-      else if (view_ == View::Arrangement) arrangement_->handle_input();
-      else if (view_ == View::PianoRoll) roll_->handle_input();
-      else if (view_ == View::Instrument) instrument_->handle_input();
-      else mixer_->handle_input();
+      if (view_ == View::Session) handle_session();
+      else if (!session_locked()) {
+        if (name_edit_) handle_name_edit();
+        else if (inspector_open()) handle_inspector();
+        else if (view_ == View::Arrangement) arrangement_->handle_input();
+        else if (view_ == View::PianoRoll) roll_->handle_input();
+        else if (view_ == View::Instrument) instrument_->handle_input();
+        else mixer_->handle_input();
+      }
     }
   }
 
@@ -1740,6 +1773,7 @@ bool App::frame(const InputState& state, Canvas& canvas) {
   }
 #endif
 
+  if (session_prototype_) update_session_notice();
   if (view_ == View::Arrangement) arrangement_->tick();
   else if (view_ == View::PianoRoll) roll_->tick();
   else if (view_ == View::Instrument) instrument_->tick();
@@ -1962,6 +1996,7 @@ void App::draw(Canvas& c) {
         if (view_ == View::Arrangement) arrangement_->draw(c);
         else if (view_ == View::PianoRoll) roll_->draw(c);
         else if (view_ == View::Instrument) instrument_->draw(c);
+        else if (view_ == View::Session) draw_session(c);
         else mixer_->draw(c);
         if (inspector_open()) draw_inspector(c);
         if (name_edit_) draw_name_edit(c);
@@ -1975,9 +2010,9 @@ void App::draw(Canvas& c) {
 
 namespace {
 using View = App::View;
-constexpr View kTabViews[] = {View::Arrangement, View::PianoRoll, View::Instrument, View::Mixer};
+constexpr View kTabViews[] = {View::Arrangement, View::PianoRoll, View::Instrument, View::Mixer, View::Session};
 const char* tab_name(View v) {
-  return v == View::Arrangement ? "ARRANGE" : v == View::PianoRoll ? "ROLL" : v == View::Instrument ? "SOUND" : "MIX";
+  return v == View::Arrangement ? "ARRANGE" : v == View::PianoRoll ? "ROLL" : v == View::Instrument ? "SOUND" : v == View::Session ? "SESSION" : "MIX";
 }
 
 // A lightning bolt filling `w` x `h` pixels from (x, y), antialiased: the fonts are ASCII only.
@@ -2050,7 +2085,8 @@ void App::draw_top_bar(Canvas& c) {
   const std::string battery = recording_ || sampling_ ? std::string() : battery_text();
   if (!battery.empty()) {
     float tabs_end = r.x + u(6);
-    for (View v : kTabViews) tabs_end += fb.measure(tab_name(v)) + u(16);
+    for (View v : kTabViews)
+      if (v != View::Session || session_prototype_) tabs_end += fb.measure(tab_name(v)) + u(16);
     // While charging, a bolt just before the figure.
     const int bolt_h = fb.cap_height(), bolt_w = int(bolt_h * 0.65f + 0.5f);
     const float bolt = battery_.charging ? bolt_w + u(2) : 0;
@@ -2078,6 +2114,7 @@ void App::draw_top_bar(Canvas& c) {
   // View tabs: the current one an ink block.
   float x = r.x + u(6);
   for (View v : kTabViews) {
+    if (v == View::Session && !session_prototype_) continue;
     const char* name = tab_name(v);
     const float w = fb.measure(name) + u(14);
     tab_rects_[int(v)] = Rect{int(x), r.y, int(w + u(2)), r.h};
@@ -2141,6 +2178,11 @@ void App::draw_hint_bar(Canvas& c) {
     if (presses) hints.push_back({"A", "do"});
     if (adjusts) hints.push_back({"R+", "bigger steps"});
     hints.push_back({"X/B", "close"});
+  } else if (view_ == View::Session) {
+    hints = {{"A", "launch clip"}, {"X", "launch scene"}, {"B", "stop track"},
+             {"Y", "bind / clear"}, {"L", "mode"}, {"Start", "stop all"}};
+  } else if (session_locked()) {
+    hints = {{"Start", "stop all"}, {"Sel+Left/Right", "view"}};
   } else {
     hints = view_ == View::Arrangement ? arrangement_->hints()
             : view_ == View::PianoRoll ? roll_->hints()

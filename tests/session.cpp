@@ -1,0 +1,554 @@
+#include "app/App.h"
+#include "model/ProjectFile.h"
+#include "platform/null/NullPlatform.h"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <new>
+#include <vector>
+
+namespace {
+struct HeapCalls { unsigned allocated = 0, freed = 0; };
+thread_local HeapCalls* callback_heap = nullptr;
+}
+
+void* operator new(size_t bytes) {
+  if (void* ptr = std::malloc(bytes ? bytes : 1)) {
+    if (callback_heap) ++callback_heap->allocated;
+    return ptr;
+  }
+  throw std::bad_alloc();
+}
+void operator delete(void* ptr) noexcept {
+  if (ptr && callback_heap) ++callback_heap->freed;
+  std::free(ptr);
+}
+void* operator new[](size_t bytes) { return ::operator new(bytes); }
+void operator delete[](void* ptr) noexcept { ::operator delete(ptr); }
+void operator delete(void* ptr, size_t) noexcept { ::operator delete(ptr); }
+void operator delete[](void* ptr, size_t) noexcept { ::operator delete(ptr); }
+
+namespace {
+using namespace twill;
+using Action = Engine::SessionAction;
+using Result = Engine::SessionResult;
+using Event = Engine::SessionEvent;
+constexpr Tick Q = kTicksPerQuarter;
+int failures = 0;
+#define CHECK(condition) do { if (!(condition)) { \
+  std::printf("FAIL line %d: %s\n", __LINE__, #condition); ++failures; \
+} } while (false)
+
+Note note(Tick start, uint8_t pitch, Tick gate) {
+  Note n;
+  n.start = start;
+  n.pitch = pitch;
+  n.length = gate;
+  return n;
+}
+
+Project project(bool midi = false) {
+  Project p;
+  p.tempo = 120;
+  p.loop = true;
+  p.loop_end = 8 * Q;
+  for (int i = 0; i < 2; ++i) {
+    auto& t = p.tracks.emplace_back();
+    t.name = "Same name";
+    t.voices = 4;
+    t.macro.timbre = 0.1f;
+    if (midi) t.instrument = InstrumentType::MidiOut;
+    t.midi_channel = 2 + i;
+    t.midi_cc[0] = 74;
+    t.midi_cc[1] = 1;
+    auto& clip = p.add_clip(i, 2 * Q);
+    t.arrangement.push_back({0, clip.id, 0, 2 * Q});
+    clip.notes = {note(0, uint8_t(60 + i * 7), Q / 2), note(Q, uint8_t(62 + i * 7), Q / 2)};
+    if (i == 0 && !midi) {
+      clip.lanes = {{kParamTimbre, {{0, 0.4f}}}, {kParamLevel, {{Q / 2, 0.2f}, {3 * Q / 2, 0.8f}}},
+                    {kParamMasterLevel, {{0, 0.6f}}}};
+      clip.notes[0].set_lock(kParamTimbre, 0.9f);
+    }
+    if (i == 0 && midi) {
+      clip.lanes = {{kParamMidiCcA, {{0, 20}, {Q, 100}}}, {kParamMidiCcB, {{0, 42}}}};
+      clip.notes[0].set_lock(kParamMidiCcA, 10);
+    }
+  }
+  auto& other = p.add_clip(0, 2 * Q);
+  other.notes = {note(0, 75, 3 * Q), note(Q, 77, Q)};
+  p.tracks[0].arrangement.push_back({4 * Q, other.id, 0, 2 * Q});
+  return p;
+}
+
+struct Trace : Engine::Observer {
+  struct On { int track; int pitch; uint64_t sample; };
+  std::array<On, 256> on{};
+  std::vector<Event> storage = std::vector<Event>(150000);
+  size_t count = 0, count_on = 0;
+  bool overflow = false;
+  void note_on(int track, uint8_t pitch, uint64_t sample, const MacroParams&) override {
+    if (count_on < on.size()) on[count_on++] = {track, pitch, sample};
+    else overflow = true;
+  }
+  void session_event(const Event& event) override {
+    if (count < storage.size()) storage[count++] = event;
+    else overflow = true;
+  }
+  auto begin() const { return storage.begin(); }
+  auto end() const { return storage.begin() + count; }
+};
+
+struct Rig {
+  Project p;
+  SessionGrid model;
+  Trace trace;
+  Engine engine{16};
+  uint64_t version = 0, samples = 0;
+  int frames = 256;
+  Rig(bool midi = false, int block = 256, int helpers = 0, float tempo = 120, int beats = 4, int unit = 4)
+      : p(project(midi)), frames(block) {
+    p.tempo = tempo;
+    p.set_time_signature(beats, unit);
+    model.install(p);
+    model.refresh(p, 8);
+    CHECK(model.bind(p, 0, 0, p.clips[0].id));
+    CHECK(model.bind(p, 0, 1, p.clips[1].id));
+    CHECK(model.bind(p, 1, 0, p.clips[2].id));
+    engine.start_workers(helpers);
+    engine.set_observer(&trace);
+    publish();
+  }
+  void publish() {
+    auto snap = build_snapshot(p, 8, ++version);
+    project_session(*snap, p, model);
+    CHECK(engine.submit(std::move(snap)));
+    render(12);
+  }
+  void render(int n) {
+    std::array<float, 2 * 700> output{};
+    while (n > 0) {
+      const int chunk = std::min(n, frames);
+      HeapCalls heap;
+      callback_heap = &heap;
+      engine.render(output.data(), chunk);
+      callback_heap = nullptr;
+      CHECK(heap.allocated == 0 && heap.freed == 0);
+      samples += chunk;
+      n -= chunk;
+    }
+  }
+  uint64_t send(Action action, int scene = 1, int col = 0) {
+    const auto seq = engine.request_session({action, model.epoch, version, model.generation,
+                                             model.columns[col].track, model.scenes[scene - 1]});
+    CHECK(seq != 0);
+    return seq;
+  }
+  Result result() const { return Engine::reply_result(engine.session_reply()); }
+  void enter() {
+    send(Action::Enter);
+    render(12);
+    CHECK(engine.session_mode() && result() == Result::Applied);
+  }
+  void stop() {
+    engine.stop();
+    render(12);
+    CHECK(!engine.playing() && engine.session_state(0).active == -1);
+  }
+};
+
+bool projection(const Trace& trace, Event::Kind kind, int id, uint32_t clip, double local, float value) {
+  return std::any_of(trace.begin(), trace.end(), [&](const auto& e) {
+    return e.kind == kind && e.id == id && e.clip == clip && std::abs(e.local - local) < 1e-5 &&
+        std::abs(e.value - value) < 1e-5f;
+  });
+}
+
+void quantization(int block, float tempo, int beats, int unit) {
+  Rig r(false, block, 0, tempo, beats, unit);
+  r.enter();
+  r.send(Action::LaunchSlot, 2, 1);
+  r.render(12);
+  CHECK(r.result() == Result::Empty && !r.engine.playing());
+  const uint64_t start = r.samples;
+  r.send(Action::LaunchScene);
+  r.render(12);
+  CHECK(r.engine.playing() && r.engine.session_state(0).active == 0 && r.engine.session_state(1).active == 0);
+  const int ticks = r.p.bar_ticks();
+  CHECK(ticks == (beats == 7 ? 3360 : 3840));
+  const double ideal = start + double(ticks) * 60 * Engine::kSampleRate / (tempo * Q);
+  const uint64_t due = uint64_t(std::ceil(ideal / Engine::kSubBlock - 1e-10)) * Engine::kSubBlock;
+  const auto queued = r.send(Action::LaunchScene, 2);
+  r.render(int(due - r.samples));
+  CHECK(r.engine.session_state(0).active == 0 && r.engine.session_state(0).queued == 1);
+  r.engine.locate(0);
+  r.render(12);
+  const auto match = std::find_if(r.trace.begin(), r.trace.end(), [&](const auto& e) {
+    return e.kind == Event::Switch && e.sequence == queued;
+  });
+  CHECK(match != r.trace.end());
+  if (match != r.trace.end()) {
+    CHECK(match->clip == r.p.clips[2].id && match->sample == due);
+    CHECK(match->sample >= ideal - 1e-8 && match->sample - ideal < 12);
+    std::printf("S2 meter=%d/%d frames=%d ideal=%.6f actual=%llu local=%.5f\n",
+                beats, unit, block, ideal, static_cast<unsigned long long>(match->sample), match->local);
+  }
+  CHECK(r.engine.session_state(0).active == 1 && r.engine.session_state(1).active == -1);
+  CHECK(std::none_of(r.trace.begin(), r.trace.end(), [&](const auto& e) {
+    return e.kind == Event::On && e.clip == r.p.clips[2].id && e.sample < due;
+  }));
+  r.send(Action::Exit);
+  r.render(12);
+  CHECK(r.result() == Result::Busy && r.engine.session_mode());
+  r.stop();
+  r.send(Action::Exit);
+  r.render(12);
+  CHECK(!r.engine.session_mode());
+  CHECK(!r.trace.overflow);
+}
+
+void repeated_boundary_after_deadline() {
+  Rig r(true, 700, 0, 123, 7, 8);
+  r.enter();
+  const uint64_t start = r.samples;
+  r.send(Action::LaunchSlot);
+  r.render(12);
+  const double bar_samples = double(r.p.bar_ticks()) * 60 * Engine::kSampleRate / (r.p.tempo * Q);
+  // First let bar one run. Every following request arrives just after its
+  // preceding boundary has executed and must use the next ideal bar.
+  const auto aligned = [](double sample) { return uint64_t(std::ceil(sample / 12 - 1e-10)) * 12; };
+  r.render(int(aligned(start + bar_samples) + 12 - r.samples));
+  for (unsigned bar = 2; bar <= 6; ++bar) {
+    const auto seq = r.send(Action::LaunchSlot);
+    const double ideal = start + bar * bar_samples;
+    r.render(int(aligned(ideal) + 12 - r.samples));
+    const auto event = std::find_if(r.trace.begin(), r.trace.end(), [&](const Event& e) {
+      return e.kind == Event::Switch && e.sequence == seq;
+    });
+    CHECK(event != r.trace.end());
+    if (event != r.trace.end()) {
+      CHECK(event->sample == aligned(ideal));
+      std::printf("S2 late request bar=%u ideal=%.6f actual=%llu\n", bar, ideal,
+                  static_cast<unsigned long long>(event->sample));
+    }
+  }
+  CHECK(!r.trace.overflow);
+}
+
+void atomic_scenes() {
+  for (bool scene_last : {false, true}) {
+    Rig r;
+    r.enter();
+    if (scene_last) {
+      r.send(Action::LaunchSlot, 1, 1);
+      r.send(Action::LaunchScene, 2);
+    } else {
+      r.send(Action::LaunchScene, 2);
+      r.send(Action::LaunchSlot, 1, 1);
+    }
+    r.render(12);
+    CHECK(r.engine.session_state(0).active == 1);
+    CHECK(r.engine.session_state(1).active == (scene_last ? -1 : 0));
+  }
+  Rig r;
+  r.model.columns[0].clips[1] = 999999;  // deliberate hanging binding
+  ++r.model.generation;
+  r.publish();
+  r.enter();
+  r.send(Action::LaunchScene, 2);
+  r.render(12);
+  CHECK(!r.engine.playing() && r.result() == Result::Invalid);
+  CHECK(r.model.bind(r.p, 1, 0, 0));
+  r.publish();
+  r.send(Action::LaunchScene, 2);
+  r.render(12);
+  CHECK(!r.engine.playing() && r.result() == Result::Empty);
+  r.send(Action::LaunchScene, 1);
+  r.render(12);
+  r.send(Action::LaunchScene, 2);
+  r.render(96000);
+  CHECK(r.engine.playing() && r.engine.session_state(0).active == -1 && r.engine.session_state(1).active == -1);
+  r.stop();
+}
+
+void identity() {
+  Rig r;
+  const uint64_t left = r.model.columns[0].track, right = r.model.columns[1].track;
+  const auto source = r.p.clips[0].id;
+  auto saved = save_project(r.p);
+  EditHistory history(r.p);
+  auto placements = r.p.tracks[0].arrangement;
+  placements.push_back({10 * Q, source, 0, 2 * Q});
+  history.set_arrangement(0, placements);
+  CHECK(r.model.bind(r.p, 1, 0, source));
+  placements.erase(placements.begin());
+  history.set_arrangement(0, placements);
+  CHECK(r.model.columns[0].clips[0] == source && r.model.columns[0].clips[1] == source);
+  const Engine::SessionRequest stale{Action::LaunchSlot, r.model.epoch, r.version, r.model.generation, left, 1};
+  history.move_track(0, 1);
+  r.model.refresh(r.p, 8);
+  CHECK(r.model.columns[0].track == right && r.model.columns[1].track == left);
+  CHECK(r.model.columns[1].clips[0] == source);
+  CHECK(history.undo());
+  r.model.refresh(r.p, 8);
+  CHECK(r.model.columns[0].track == left);
+  CHECK(history.redo());
+  r.model.refresh(r.p, 8);
+  CHECK(r.model.columns[1].track == left);
+  r.publish();
+  r.enter();
+  CHECK(r.engine.request_session(stale));
+  r.render(12);
+  CHECK(r.result() == Result::Stale);
+  r.send(Action::LaunchSlot, 1, 1);
+  r.render(12);
+  CHECK(r.trace.count_on == 1 && r.trace.on[0].track == 1 && r.trace.on[0].pitch == 60);
+  r.stop();
+
+  const uint64_t old_scene = r.model.scenes[1];
+  r.model.replace_scene(1);
+  CHECK(r.model.scenes[1] != old_scene && r.model.columns[1].clips[1] == 0);
+  const uint32_t created = history.add_clip(1, Q, 24 * Q);
+  CHECK(created != 0 && r.model.bind(r.p, 1, 1, created));
+  CHECK(history.undo_removes_session_clip(r.model));
+  CHECK(r.model.bind(r.p, 1, 1, 0));
+  CHECK(!history.undo_removes_session_clip(r.model) && history.undo());
+  CHECK(!r.p.find_clip(created));
+  const Track restore = r.p.tracks[1];
+  r.p.tracks.erase(r.p.tracks.begin() + 1);
+  r.p.tracks.emplace_back();
+  r.model.refresh(r.p, 8);
+  CHECK(r.model.columns[1].track != left && r.model.columns[1].clips[0] == 0);
+  r.p.tracks[1] = restore;
+  r.model.refresh(r.p, 8);
+  CHECK(r.model.columns[1].track == left && r.model.columns[1].clips[0] == source);
+
+  history.clear_track(1);
+  r.model.refresh(r.p, 8);
+  CHECK(r.model.columns[1].track == left && r.model.columns[1].clips[0] == 0);
+  CHECK(history.undo());
+  r.model.refresh(r.p, 8);
+  CHECK(r.model.columns[1].track == left && r.model.columns[1].clips[0] == 0);
+  r.p.tracks.erase(r.p.tracks.begin() + 1);
+  r.p.tracks.emplace_back();
+  r.model.refresh(r.p, 8);
+  CHECK(r.model.columns[1].track != left && r.model.columns[1].clips[0] == 0);
+  std::string error;
+  CHECK(load_project(saved.data(), saved.size(), r.p, error));
+  r.model.install(r.p);
+  r.model.refresh(r.p, 8);
+  CHECK(r.model.epoch != stale.epoch && r.model.columns[0].clips[0] == 0);
+  r.publish();
+  r.enter();
+  CHECK(r.engine.request_session(stale));
+  r.render(12);
+  CHECK(r.result() == Result::Stale);
+}
+
+void layer_equivalence() {
+  Rig r;
+  r.enter();
+  const uint64_t start = r.samples;
+  r.send(Action::LaunchScene);
+  r.render(97000);
+  CHECK(r.trace.count_on >= 8);
+  const uint32_t a = r.p.clips[0].id;
+  CHECK(projection(r.trace, Event::Lane, kParamLevel, a, 0, 0.2f));
+  CHECK(projection(r.trace, Event::Lane, kParamLevel, a, Q, 0.5f));
+  CHECK(projection(r.trace, Event::Lane, kParamLevel, a, 3 * Q / 2, 0.8f));
+  CHECK(projection(r.trace, Event::Parameter, kParamTimbre, a, 0, 0.9f));
+  CHECK(projection(r.trace, Event::Parameter, kParamTimbre, a, Q, 0.4f));
+  CHECK(projection(r.trace, Event::Parameter, kParamLevel, a, Q, 0.5f));
+  CHECK(projection(r.trace, Event::Parameter, kParamMasterLevel, a, 0, 0.6f));
+  CHECK(std::none_of(r.trace.begin(), r.trace.end(), [](const auto& e) { return e.kind == Event::On && e.id == 75; }));
+  for (size_t i = 0; i < 4; ++i) {
+    constexpr std::array<int, 4> pitches{60, 67, 62, 69};
+    CHECK(r.trace.on[i].pitch == pitches[i] && r.trace.on[i].sample == start + (i < 2 ? 0 : 24000));
+  }
+  Trace arrangement;
+  Engine original(16);
+  original.set_observer(&arrangement);
+  CHECK(original.submit(build_snapshot(r.p, 8, 1)));
+  original.play();
+  std::array<float, 2 * 256> scratch{};
+  for (int done = 0; done < 48000; done += 256) original.render(scratch.data(), std::min(256, 48000 - done));
+  CHECK(arrangement.count_on == 4);
+  for (size_t i = 0; i < 4; ++i)
+    CHECK(r.trace.on[i].pitch == arrangement.on[i].pitch &&
+          r.trace.on[i].sample - start == arrangement.on[i].sample);
+  CHECK(!r.trace.overflow);
+  r.stop();
+  r.send(Action::LaunchSlot, 2);
+  r.render(12);
+  CHECK(projection(r.trace, Event::Parameter, kParamTimbre, r.p.clips[2].id, 0, 0.1f));
+  CHECK(projection(r.trace, Event::Parameter, kParamMasterLevel, r.p.clips[2].id, 0, 1.0f));
+  r.stop();
+  for (const auto& e : r.trace)
+    if (e.kind == Event::On) {
+      const auto count = std::count_if(r.trace.begin(), r.trace.end(), [&](const auto& match) {
+        return match.kind == Event::Off && match.run == e.run && match.occurrence == e.occurrence &&
+            match.track == e.track && match.id == e.id;
+      });
+      CHECK(e.occurrence && count == 1);
+    }
+  for (const auto& e : r.trace)
+    if ((e.kind == Event::On || e.kind == Event::Off) && e.track == r.model.columns[0].track)
+      std::printf("S8 note %s epoch=%llu version=%llu track=%llu clip=%u run=%llu occurrence=%llu sample=%llu pitch=%d\n",
+          e.kind == Event::On ? "on" : "off", static_cast<unsigned long long>(e.epoch),
+          static_cast<unsigned long long>(e.version), static_cast<unsigned long long>(e.track), e.clip,
+          static_cast<unsigned long long>(e.run), static_cast<unsigned long long>(e.occurrence),
+          static_cast<unsigned long long>(e.sample), e.id);
+}
+
+void midi_layers() {
+  Rig r(true);
+  r.enter();
+  r.send(Action::LaunchSlot);
+  r.render(256);
+  std::vector<Engine::MidiEvent> events;
+  const auto drain = [&] {
+    Engine::MidiEvent event;
+    while (r.engine.pop_midi_out(event))
+      if (event.kind != Engine::MidiEvent::Anchor) events.push_back(event);
+  };
+  drain();
+  CHECK(events.size() >= 3);
+  if (events.size() >= 3) {
+    CHECK(events[0].m.status == 0xB2 && events[0].m.data1 == 74 && events[0].m.data2 == 10);
+    CHECK(events[1].m.is_note_on() && events[1].m.data1 == 60);
+    CHECK(events[2].m.status == 0xB2 && events[2].m.data1 == 1 && events[2].m.data2 == 42);
+  }
+  r.render(13000);
+  drain();
+  const auto off = std::find_if(events.begin(), events.end(), [](const auto& e) { return e.m.is_note_off(); });
+  CHECK(off != events.end());
+  CHECK(off != events.end() && std::any_of(off, events.end(), [](const auto& e) {
+    return e.m.type() == 0xB0 && e.m.data1 == 74 && e.m.data2 >= 60;
+  }));
+  CHECK(std::count_if(events.begin(), events.end(), [](const auto& e) {
+    return e.m.type() == 0xB0 && e.m.data1 == 1;
+  }) == 1);
+  r.send(Action::StopTrack);
+  r.render(85000);
+  CHECK(r.engine.playing() && r.engine.session_state(0).active == -1);
+  r.stop();
+
+  Rig conflict(true);
+  conflict.p.tracks[1].midi_channel = 2;
+  conflict.p.clips[1].lanes = {{kParamMidiCcA, {{0, 4}}}};
+  conflict.publish();
+  conflict.enter();
+  conflict.send(Action::LaunchScene);
+  conflict.render(12);
+  CHECK(conflict.result() == Result::Conflict && !conflict.engine.playing());
+}
+
+void independent_live_owner() {
+  Rig r(true);
+  r.enter();
+  const auto notes = [&] {
+    std::vector<MidiMessage> result;
+    Engine::MidiEvent event;
+    while (r.engine.pop_midi_out(event))
+      if (event.kind != Engine::MidiEvent::Anchor && (event.m.is_note_on() || event.m.is_note_off()))
+        result.push_back(event.m);
+    return result;
+  };
+  r.engine.live_note(0, 60, 100);
+  r.send(Action::LaunchSlot);
+  r.render(12);
+  auto audible = notes();
+  CHECK(audible.size() == 1 && audible[0].is_note_on() && audible[0].channel() == 2);
+  r.send(Action::StopTrack);
+  r.render(96000);
+  audible = notes();
+  CHECK(std::none_of(audible.begin(), audible.end(), [](const auto& m) {
+    return m.data1 == 60 && m.is_note_off();
+  }));
+  CHECK(r.engine.playing());
+  r.engine.live_note(0, 60, 0);
+  r.render(12);
+  audible = notes();
+  CHECK(audible.size() == 1 && audible[0].is_note_off() && audible[0].data1 == 60);
+  r.stop();
+}
+
+void ui_and_pressure() {
+  struct Host : NullPlatform {
+    int audio_helper_threads() const override { return 3; }  // prototype overrides to zero
+  } platform;
+  const auto bytes = save_project(project());
+  platform.write_file(App::kAutosaveName, bytes);
+  App app(platform, true);
+  Canvas canvas;
+  canvas.resize(1024, 768);
+  CHECK(app.start());
+  app.show(App::View::Session);
+  CHECK(app.engine().workers() == 0);
+  const auto frame = [&](uint32_t buttons) {
+    platform.set_held(buttons);
+    platform.advance_ms(16);
+    InputState input;
+    platform.poll_input(input);
+    CHECK(app.frame(input, canvas));
+    std::array<float, 512> scratch{};
+    platform.audio_cb(platform.audio_user, scratch.data(), 256);
+  };
+  const auto tap = [&](uint32_t button) { frame(button); frame(0); };
+  frame(0);
+  tap(kDown); tap(kUp);
+  CHECK(!app.engine().playing());
+  tap(kY);
+  CHECK(!app.engine().playing());
+  tap(kL);
+  CHECK(app.engine().session_mode());
+  tap(kA);
+  CHECK(app.engine().playing() && app.engine().session_state(0).active == 0);
+  app.show(App::View::Arrangement);
+  frame(0);
+  CHECK(app.engine().session_mode() && app.engine().playing());
+  app.show(App::View::Session);
+  tap(kStart);
+  CHECK(!app.engine().playing());
+  tap(kL);
+  CHECK(!app.engine().session_mode());
+  app.stop();
+  CHECK(platform.files[App::kAutosaveName] == bytes);
+  App reopened(platform, true);
+  CHECK(reopened.start());
+  CHECK(!reopened.engine().playing() && !reopened.engine().session_mode());
+  reopened.stop();
+
+  Rig blocked(false, 256, 1);
+  blocked.send(Action::Enter);
+  blocked.render(12);
+  CHECK(blocked.result() == Result::Unavailable && !blocked.engine.session_mode());
+
+  Rig pressure;
+  pressure.enter();
+  pressure.send(Action::LaunchScene);
+  pressure.render(12);
+  for (int i = 0; i < 64; ++i) pressure.engine.set_tempo_override(0);
+  CHECK(!pressure.engine.request_session({Action::LaunchScene, pressure.model.epoch,
+                                         pressure.version, pressure.model.generation, 0, 2}));
+  pressure.stop();
+}
+}
+
+int main() {
+  quantization(256, 120, 4, 4);
+  quantization(700, 120, 4, 4);
+  quantization(256, 123, 7, 8);
+  quantization(700, 123, 7, 8);
+  repeated_boundary_after_deadline();
+  atomic_scenes();
+  identity();
+  layer_equivalence();
+  midi_layers();
+  independent_live_owner();
+  ui_and_pressure();
+  std::printf("Session gates: %d failed checks\n", failures);
+  return failures ? 1 : 0;
+}

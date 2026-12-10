@@ -329,6 +329,10 @@ struct PluginSettings {
 #endif
 
 struct Track {
+  // Runtime identity moves with this track. The existing file codec and content
+  // equality do not persist or compare either value.
+  uint64_t session_id = 0;
+  uint64_t session_reset = 0;
   std::string name;
   uint32_t colour = 0;  // index into the theme's track colours, kept when the track moves
   InstrumentType instrument = InstrumentType::Macro;

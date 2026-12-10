@@ -53,10 +53,10 @@ struct Hint {
 
 class App {
  public:
-  enum class View { Arrangement, PianoRoll, Instrument, Mixer };
+  enum class View { Arrangement, PianoRoll, Instrument, Mixer, Session };
   static constexpr const char* kAutosaveName = "autosave.twill";
 
-  explicit App(Platform& platform);
+  explicit App(Platform& platform, bool session_prototype = false);
   ~App();
 
   bool start();  // loads the autosave (or the demo song) and opens audio
@@ -319,7 +319,7 @@ class App {
   Rect quit_menu_rect() const;
   void do_quit_item();  // the quit menu's selected item
   PointerTracker pointer_;
-  Rect tab_rects_[4], transport_rect_;
+  Rect tab_rects_[5], transport_rect_;
   Rect inspector_list_;  // where the panel's rows were drawn
   int inspector_row_h_ = 1;
   enum class PanelDrag { None, Adjust, Scroll, Off } panel_drag_ = PanelDrag::Off;
@@ -446,6 +446,18 @@ class App {
   uint64_t unused_checked_us_ = 0;
   InputTracker input_;
   float scale_ = 1;
+  const bool session_prototype_;
+  SessionGrid session_grid_;
+  int session_row_ = 0, session_column_ = 0;
+  uint64_t synced_session_ = 0;
+  uint64_t session_request_ = 0, session_seen_reply_ = 0;
+  bool session_locked() const;
+  void handle_session();
+  void send_session(Engine::SessionAction action);
+  void draw_session(Canvas& canvas);
+  void pointer_session(const Gesture& gesture);
+  void update_session_notice();
+  Rect session_cell(int row, int column) const;
   View view_ = View::Arrangement;
   int track_ = 0;
   std::vector<Placement> open_;  // per track: the placement the roll shows (clip_id 0: none)

@@ -9,6 +9,8 @@
 
 namespace twill {
 
+struct SessionGrid;
+
 struct Edit {
   enum class Kind : uint8_t {
     AddNote, RemoveNote, ChangeNote, SetTrackParam, SetTempo,
@@ -94,6 +96,7 @@ class EditHistory {
   bool can_undo() const { return !undo_.empty(); }
   bool can_redo() const { return !redo_.empty(); }
   bool undo();
+  bool undo_removes_session_clip(const SessionGrid& grid) const;
   // Forgets all undo and redo steps (after loading or starting a project).
   void clear() {
     undo_.clear();

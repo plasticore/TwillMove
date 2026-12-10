@@ -80,6 +80,7 @@ Engine::Engine(int max_voices, int max_synth_voices) : effects_(std::make_unique
   max_synth_voices_ = max_synth_voices > 0 && max_synth_voices < max_voices ? max_synth_voices : 0;
   reset_midi_cc();
   for (auto& off : urgent_off_) off.store(0, std::memory_order_relaxed);
+  publish_session();
   max_voices_ = std::max(1, max_voices);
   voices_.reserve(size_t(max_voices_ + kCutReserve));
   for (int i = 0; i < max_voices_ + kCutReserve; ++i) {
@@ -167,6 +168,8 @@ void Engine::live_input(size_t slot, int track, uint8_t pitch, uint8_t velocity)
 }
 
 void Engine::apply_ordered_command(const Command& cmd) {
+  if (session_mode_.load() && (cmd.kind == Command::Play || cmd.kind == Command::Locate || cmd.kind == Command::Tempo))
+    return;
   switch (cmd.kind) {
     case Command::Stop:
       if (cmd.sequence <= applied_stop_) return;
@@ -267,15 +270,18 @@ void Engine::release_midi(MidiEvent event) {
   emit_midi(event);
 }
 
-void Engine::midi_note(const SnapTrack& t, uint8_t pitch, uint8_t velocity, int64_t gate) {
+void Engine::midi_note(const SnapTrack& t, uint8_t pitch, uint8_t velocity, int64_t gate, uint64_t run) {
   const uint8_t ch = uint8_t(t.midi_channel & 15);
   if (!hold_midi(MidiEvent{MidiEvent::Message, clock_, 0, MidiMessage{uint8_t(0x90 | ch), pitch, velocity}}))
     return;
+  const uint64_t occurrence = run ? ++session_note_counter_ : 0;
+  session_trace(SessionEvent::On, run, pitch, velocity, clock_, occurrence);
   for (PendingOff& p : pending_offs_)
     if (p.samples <= 0) {
-      p = PendingOff{uint8_t(0x80 | ch), pitch, gate};
+      p = PendingOff{uint8_t(0x80 | ch), pitch, gate, run, occurrence};
       return;
     }
+  session_trace(SessionEvent::Off, run, pitch, 0, clock_, occurrence);
   release_midi(MidiEvent{MidiEvent::Message, clock_, 0, MidiMessage{uint8_t(0x80 | ch), pitch, 0}});
 }
 
@@ -308,11 +314,13 @@ void Engine::release_live(int owner) {
 void Engine::send_cc(int track, int which, int value) {
   const SnapTrack& t = snap_->tracks[size_t(track)];
   value = std::max(0, std::min(127, value));
-  if (track < kMaxTracks) {
-    if (cc_sent_[track][which] == value) return;
-    cc_sent_[track][which] = int16_t(value);
+  if (track < kMaxTracks && cc_sent_[track][which] == value) return;
+  const uint8_t controller = uint8_t(t.midi_cc[which] & 127);
+  if (midi_out(MidiMessage{uint8_t(0xB0 | (t.midi_channel & 15)), controller, uint8_t(value)}, clock_)) {
+    if (track < kMaxTracks) cc_sent_[track][which] = int16_t(value);
+    if (observer_ && session_mode_.load())
+      session_trace(SessionEvent::Control, session_run_for_track(track), controller, float(value), clock_);
   }
-  midi_out(MidiMessage{uint8_t(0xB0 | (t.midi_channel & 15)), uint8_t(t.midi_cc[which] & 127), uint8_t(value)}, clock_);
 }
 
 void Engine::update_midi_cc() {
@@ -375,8 +383,11 @@ void Engine::apply_command(const Command& c) {
     case Command::Stop:
       if (playing_.load() && snap_ && snap_->midi_clock_out) midi_out(MidiMessage{0xFC, 0, 0}, clock_);
       playing_.store(false);
-      release_all();
-      flush_midi_notes();
+      if (session_mode_.load()) clear_session();
+      else {
+        release_all();
+        flush_midi_notes();
+      }
 #if TWILL_PLUGINS
       plugins_all_off();
       live_plugin_.fill({});
@@ -452,6 +463,9 @@ void Engine::apply_command(const Command& c) {
     case Command::LiveOff:
       release_live(c.owner);
       break;
+    case Command::Session:
+      apply_session(c.session, c.sequence);
+      break;
   }
 }
 
@@ -482,6 +496,7 @@ Engine::Voice* Engine::allocate(int track, const SnapTrack& t, uint8_t pitch) {
 
 void Engine::cut(Voice& v) {
   if (v.track < 0 || v.cut_left > 0) return;
+  if (v.gate > 0) session_trace(SessionEvent::Off, v.session_run, v.note.pitch, 0, clock_, v.session_occurrence);
   v.cut_left = kCutSamples;
   v.gate = 0;  // no longer a held note: not counted, not released again
   v.live_owner = -1;
@@ -636,6 +651,8 @@ bool Engine::start_sampler(Voice& v, const SnapTrack& t, const Note& n, int zone
 
 void Engine::start_voice(Voice& v, int track, const Note& n, int64_t gate, bool legato, int zone) {
   const SnapTrack& t = snap_->tracks[size_t(track)];
+  if (v.track >= 0 && v.gate > 0 && v.session_run)
+    session_trace(SessionEvent::Off, v.session_run, v.note.pitch, 0, clock_, v.session_occurrence);
   v.track = track;
   v.cut_left = 0;
   v.instrument = t.instrument;
@@ -647,6 +664,7 @@ void Engine::start_voice(Voice& v, int track, const Note& n, int64_t gate, bool 
   v.last_peak = 0;
   v.started = clock_;  // clock_ is the start of the current sub-block
   v.live_owner = -1;
+  v.session_run = v.session_occurrence = 0;
   v.one_shot = false;
   v.zone = zone;
   if (!legato) {  // a legato note carries its modulators on, as it does the amp envelope
@@ -692,7 +710,7 @@ void Engine::start_voice(Voice& v, int track, const Note& n, int64_t gate, bool 
   }
 }
 
-bool Engine::start_multi(int track, const SnapTrack& t, const Note& n, int64_t gate, int live_owner) {
+bool Engine::start_multi(int track, const SnapTrack& t, const Note& n, int64_t gate, int live_owner, uint64_t run) {
   if (t.instrument != InstrumentType::Sampler || t.sampler.mode != SamplerMode::Multi) return false;
   // The zones this note plays: those holding its key and velocity, of each round robin only its
   // turn, and of each random group one.
@@ -777,11 +795,16 @@ bool Engine::start_multi(int track, const SnapTrack& t, const Note& n, int64_t g
     Voice* v = any_voice(false);
     start_voice(*v, track, n, gate, false, play[k]);
     v->live_owner = v->track == track ? live_owner : -1;
+    if (v->track == track && run) {
+      v->session_run = run;
+      v->session_occurrence = ++session_note_counter_;
+      session_trace(SessionEvent::On, run, n.pitch, n.velocity, clock_, v->session_occurrence);
+    }
   }
   return true;
 }
 
-void Engine::start_note(int track, const Note& n, double tps) {
+void Engine::start_note(int track, const Note& n, double tps, uint64_t run) {
   if (n.probability < 100) {
     rng_ ^= rng_ << 13;
     rng_ ^= rng_ >> 17;
@@ -806,11 +829,11 @@ void Engine::start_note(int track, const Note& n, double tps) {
       send_cc(track, which, int(std::lround(n.locks[i].value)));
       if (track < kMaxTracks) cc_held_until_[track][which] = clock_ + uint64_t(gate);
     }
-    midi_note(t, n.pitch, n.velocity, gate);
+    midi_note(t, n.pitch, n.velocity, gate, run);
     if (observer_) observer_->note_on(track, n.pitch, clock_, MacroParams());
     return;
   }
-  if (start_multi(track, t, n, std::max<int64_t>(kSubBlock, int64_t(n.length / tps)), -1)) {
+  if (start_multi(track, t, n, std::max<int64_t>(kSubBlock, int64_t(n.length / tps)), -1, run)) {
     if (observer_) observer_->note_on(track, n.pitch, clock_, MacroParams());
     return;
   }
@@ -823,6 +846,11 @@ void Engine::start_note(int track, const Note& n, double tps) {
   const bool legato =
       t.instrument == InstrumentType::Macro && t.voices == 1 && touching && (n.glide || t.legato);
   start_voice(*v, track, n, std::max<int64_t>(kSubBlock, int64_t(n.length / tps)), legato);
+  if (v->track == track) {
+    v->session_run = run;
+    v->session_occurrence = run ? ++session_note_counter_ : 0;
+    session_trace(SessionEvent::On, run, n.pitch, n.velocity, clock_, v->session_occurrence);
+  }
   if (observer_ && v->track == track) observer_->note_on(track, n.pitch, clock_, v->params);
 }
 
@@ -901,7 +929,9 @@ void Engine::schedule_track(int ti, double t0, double t1, double tps) {
   }
 }
 
-void Engine::release(Voice& v) {
+void Engine::release(Voice& v, uint64_t trace_sample) {
+  session_trace(SessionEvent::Off, v.session_run, v.note.pitch, 0,
+                trace_sample ? trace_sample : clock_, v.session_occurrence);
   v.gate = 0;
   v.released = clock_;
   if (v.instrument == InstrumentType::Macro) v.synth.note_off();
@@ -1109,11 +1139,13 @@ void Engine::render_voice(Voice& v, int n, bool grid_start, bool grid_end, float
   float main[kSubBlock], aux[kSubBlock], vl[kSubBlock], vr[kSubBlock];
   const SnapTrack& t = snap_->tracks[size_t(v.track)];
   const int tl = v.track < kMaxTracks ? v.track : 0;
-  Settings set = locked(t, v.note, lane_values_[tl], v.track < kMaxTracks ? lane_counts_[tl] : 0);
+  const bool current = !v.session_run || session_run_for_track(tl) == v.session_run;
+  const int lanes = current && v.track < kMaxTracks ? lane_counts_[tl] : 0;
+  Settings set = locked(t, v.note, lane_values_[tl], lanes);
   // Mixer automation: level and pan.
   float track_level = t.level, track_pan = t.pan;
   float send_c = t.send_chorus, send_d = t.send_delay, send_r = t.send_reverb;
-  for (int li = 0; v.track < kMaxTracks && li < lane_counts_[tl]; ++li) {
+  for (int li = 0; li < lanes; ++li) {
     const LaneValue& lv = lane_values_[tl][li];
     if (lv.id == kParamLevel) track_level = lv.value;
     if (lv.id == kParamPan) track_pan = lv.value;
@@ -1136,7 +1168,13 @@ void Engine::render_voice(Voice& v, int n, bool grid_start, bool grid_end, float
       set_param(set, mod.dest, get_param(set, mod.dest) + amount * (info->max - info->min));
     }
   }
-  if (grid_start) v.tone.set(set.tone, float(kSampleRate));
+  if (grid_start) {
+    v.tone.set(set.tone, float(kSampleRate));
+    if (v.session_run && observer_) {
+      session_trace(SessionEvent::Parameter, v.session_run, kParamTimbre, set.macro.timbre, clock_, v.session_occurrence);
+      session_trace(SessionEvent::Parameter, v.session_run, kParamLevel, track_level, clock_, v.session_occurrence);
+    }
+  }
   float env_from = 1, env_to = 1;
   const bool use_adsr = v.instrument == InstrumentType::Sampler || set.tone.amp_mode == 1;
   if (use_adsr && grid_start) {
@@ -1226,7 +1264,7 @@ void Engine::render_voice(Voice& v, int n, bool grid_start, bool grid_end, float
 
   if (v.gate > 0) {
     v.gate -= n;
-    if (v.gate <= 0) release(v);
+    if (v.gate <= 0) release(v, clock_ + uint64_t(n));
     else if (v.one_shot && grid_end && v.env.idle()) v.track = -1;  // choked or hit again: free
   } else if (grid_end) {
     v.quiet = peak < kQuietLevel ? v.quiet + 1 : 0;
@@ -1392,6 +1430,12 @@ void Engine::render_block(float* out, int frames) {
     Snapshot* s;
     if ((snap_ && !outgoing_.has_space()) || !incoming_.pop(s)) break;
     Snapshot* old = snap_;
+    if (session_mode_.load() && old) {
+      apply_command(Command{Command::Stop, 0, 0, 0, nullptr});
+      for (auto& voice : voices_)
+        if (voice->session_run) voice->track = -1;
+      if (old->session.epoch != s->session.epoch) leave_session();
+    }
     // A tempo change takes effect from here: re-anchor the tick position.
     if (!snap_ || (tempo_override_ <= 0 && snap_->tempo != s->tempo)) {
       anchor_tick_ = tick_;
@@ -1438,6 +1482,7 @@ void Engine::render_block(float* out, int frames) {
   if (!snap_) return;
 
   const bool playing = playing_.load();
+  const bool session = session_mode_.load();
   const double tps = tempo() * kTicksPerQuarter / (60.0 * kSampleRate);
   const float glide_step = 1.0f - std::exp(-float(kSubBlock) / (kGlideSeconds * kSampleRate));
   float bus_chorus[2 * kSubBlock], bus_delay[2 * kSubBlock], bus_reverb[2 * kSubBlock];
@@ -1456,7 +1501,9 @@ void Engine::render_block(float* out, int frames) {
     // A plugin block ends here: each plugin plays it, and it sounds over the one starting.
     if (clock_ % kPluginBlock == 0) run_plugins();
 #endif
-    if (playing && grid_start) {
+    if (playing && grid_start && session) {
+      session_grid(tps);
+    } else if (playing && grid_start) {
       // Notes for the whole grid block start at its first sample. Ticks come from the anchor
       // rather than being summed per block, so long playback doesn't drift.
       const uint64_t block_end = clock_ + kSubBlock;
@@ -1479,6 +1526,7 @@ void Engine::render_block(float* out, int frames) {
     // MIDI Out notes due to end.
     for (PendingOff& p : pending_offs_)
       if (p.samples > 0 && p.samples <= n) {
+        session_trace(SessionEvent::Off, p.run, p.pitch, 0, clock_ + uint64_t(p.samples), p.occurrence);
         release_midi(MidiEvent{MidiEvent::Message, clock_ + uint64_t(p.samples), 0, MidiMessage{p.status, p.pitch, 0}});
         p.samples = 0;
       } else if (p.samples > 0) {
@@ -1504,18 +1552,30 @@ void Engine::render_block(float* out, int frames) {
       }
     }
     if (grid_start) {
-      if (playing) {
+      if (playing && !session) {
         update_lanes(tick_);
         update_midi_cc();
-      } else {
+      } else if (!playing) {
         std::fill(std::begin(lane_counts_), std::end(lane_counts_), 0);
       }
       // The effects and master: the project's settings, then any lane for them on any track.
       update_track_lfos(playing);
       mix_ = snap_->mix;
+      uint64_t master_run = 0;
       for (int ti = 0; ti < int(snap_->tracks.size()) && ti < kMaxTracks; ++ti)
         for (int li = 0; li < lane_counts_[ti]; ++li)
-          if (lane_values_[ti][li].id >= 300) mix_.set(lane_values_[ti][li].id, lane_values_[ti][li].value);
+          if (lane_values_[ti][li].id >= 300) {
+            const auto& lane = lane_values_[ti][li];
+            mix_.set(lane.id, lane.value);
+            if (observer_ && session && lane.id == kParamMasterLevel)
+              master_run = session_run_for_track(ti);
+          }
+      if (observer_ && session) {
+        if (!master_run)
+          for (const auto& active_run : session_runs_)
+            if (active_run.run) { master_run = active_run.run; break; }
+        session_trace(SessionEvent::Parameter, master_run, kParamMasterLevel, mix_.master, clock_);
+      }
     }
 
     std::fill(bus_chorus, bus_chorus + 2 * n, 0.0f);

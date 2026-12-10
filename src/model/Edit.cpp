@@ -1,4 +1,5 @@
 #include "model/Edit.h"
+#include "model/Session.h"
 
 #include <algorithm>
 
@@ -91,7 +92,10 @@ bool EditHistory::apply(const Edit& e) {
     case Edit::Kind::ChangeTrack: {
       if (e.track < 0 || e.track >= int(p_.tracks.size())) return false;
       Track t = e.track_after;
-      t.arrangement = p_.tracks[size_t(e.track)].arrangement;
+      const Track& current = p_.tracks[size_t(e.track)];
+      t.arrangement = current.arrangement;
+      t.session_id = current.session_id;
+      t.session_reset = current.session_reset + (e.track_before.session_reset != e.track_after.session_reset);
       p_.tracks[size_t(e.track)] = std::move(t);
       return true;
     }
@@ -293,8 +297,9 @@ void EditHistory::change_track(int track, const Track& updated) {
   if (track < 0 || track >= int(p_.tracks.size())) return;
   Track before = p_.tracks[size_t(track)];
   Track after = updated;
+  if (after.session_id != before.session_id) after.session_reset = before.session_reset;
   after.arrangement = before.arrangement;
-  if (after == before) return;
+  if (after == before && after.session_reset == before.session_reset) return;
   before.arrangement.clear();  // not needed in the undo record
   after.arrangement.clear();
   Edit e = Edit::of(Edit::Kind::ChangeTrack);
@@ -363,6 +368,8 @@ void EditHistory::clear_track(int track) {
   Track fresh;
   fresh.name = "Synth";  // a fresh track is a synth, wherever it sits
   fresh.colour = p_.tracks[size_t(track)].colour;
+  fresh.session_id = p_.tracks[size_t(track)].session_id;
+  fresh.session_reset = p_.tracks[size_t(track)].session_reset + 1;
   begin_group();
   set_arrangement(track, {});
   change_track(track, fresh);
@@ -375,6 +382,13 @@ void EditHistory::begin_group() {
 
 void EditHistory::end_group() {
   if (group_depth_ > 0) --group_depth_;
+}
+
+bool EditHistory::undo_removes_session_clip(const SessionGrid& grid) const {
+  if (undo_.empty()) return false;
+  return std::any_of(undo_.back().begin(), undo_.back().end(), [&](const Edit& edit) {
+    return edit.kind == Edit::Kind::AddClip && grid.uses_clip(edit.clip.id);
+  });
 }
 
 bool EditHistory::undo() {
