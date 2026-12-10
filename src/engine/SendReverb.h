@@ -143,6 +143,10 @@ class ReverbT {
     lp_decay_2_ = lp_2;
   }
   
+  // Called only after a dormant engine's fixed delay memory was scrubbed by Effects.
+  // Keep modulation/clock phase untouched; never truncate a sounding feedback line.
+  void clear_decay_history() noexcept { lp_decay_1_ = lp_decay_2_ = 0.f; }
+
   inline void set_amount(float amount) {
     amount_ = amount;
   }

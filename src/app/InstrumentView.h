@@ -67,6 +67,7 @@ class InstrumentView {
   bool recorder_open() const { return recorder_open_; }
   Recorder* recorder() { return recorder_.get(); }
   bool recorder_warning() const { return rec_warning_; }
+  void finish_device_capture() { close_recorder(); }
   void leave();  // the view is left: the recorder closes
 
  private:
@@ -118,24 +119,23 @@ class InstrumentView {
   // The recorder: opened for the track's sample or a kit slot (-1: the sample).
   void open_recorder(int slot);
   void close_recorder();
-  bool reopen_input();  // the chosen input, again (after a change of input)
+  bool reopen_input();  // open exactly the pending input, never a fallback
   std::vector<Row> recorder_rows();
   void recorder_input();
   void recorder_go();     // A in Ready, Listening and Recording
-  void recorder_keep();   // A in Keep?: saved, and into the track
+  void recorder_keep(bool assign);  // two explicit actions: WAV only, or WAV + captured slot
   void recorder_play();   // Y in Keep?
   void draw_recorder(Canvas& c, const Rect& pic);
-  std::string take_name() const;  // "<track> rec <n>", the first n not used
-  std::string chosen_input() const;  // the input to open: the one set, if it's there; else the default
   bool input_is_mic() const;
   bool recorder_open_ = false;
   std::unique_ptr<Recorder> recorder_;
-  int rec_track_ = -1, rec_slot_ = -1;
+  int rec_track_ = -1;
+  App::CaptureTarget rec_target_;
+  std::string rec_choice_;  // select an input with Left/Right; A confirms its exact open
   int saved_sel_ = 0, saved_top_ = 0;
   bool rec_warning_ = false, rec_warned_ = false;  // the speakers card: up now; shown already
   Recorder::State rec_drawn_ = Recorder::State::Closed;
-  std::string rec_error_;
-  std::shared_ptr<const SampleData> rec_preview_;
+
   std::vector<float> rec_bins_;  // the take's peaks, 10 ms each, for drawing as it grows
 
   // The pointer: what the press found, and what a drag does.

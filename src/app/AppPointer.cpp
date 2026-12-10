@@ -35,7 +35,7 @@ void App::handle_pointer() {
     if (inspector_open() &&
         ((view_ == View::Session && !session_route_panel_ && (engine_->playing() || session_locked())) ||
          (session_locked() && (session_roll() ||
-          (view_ == View::Mixer && !mixer_->routing_open() && !mixer_->insert_open())))))
+          (view_ == View::Mixer && !mixer_->routing_open() && !mixer_->insert_open() && !music_capture_panel())))))
       close_inspector();
     if (inspector_open()) {
       pointer_inspector(g);

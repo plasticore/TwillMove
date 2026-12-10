@@ -43,6 +43,22 @@ PlaitsVoice::PlaitsVoice() {
   voice_->Init(&allocator);
 }
 
+void PlaitsVoice::reset_dormant() noexcept {
+  // The audio thread retired this entire wrapper. Reinitialize its existing storage here,
+  // rather than dispatching an audio-thread destructor or allocating a second spare.
+  void* mem = voice_;
+  voice_->~Voice();
+  std::memset(mem, 0, sizeof(plaits::Voice));
+  voice_ = new (mem) plaits::Voice;
+  std::memset(buffer_, 0, sizeof buffer_);
+  stmlib::BufferAllocator allocator(buffer_, sizeof buffer_);
+  voice_->Init(&allocator);
+  block_pos_ = kBlockSize;
+  gate_ = retrigger_ = rendered_high_ = restart_arp_ = chip_attack_ = false;
+  arp_pos_ = chip_env_ = 0.f;
+  rng_ = 0x21u;  // the owning engine reseeds it for its next voice slot
+}
+
 PlaitsVoice::~PlaitsVoice() {
   voice_->~Voice();
   ::operator delete(voice_);

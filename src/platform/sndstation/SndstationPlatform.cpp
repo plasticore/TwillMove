@@ -288,34 +288,60 @@ bool SndstationPlatform::capture_open(const std::string& device, CaptureInfo& in
   const std::vector<sndstation::audiocard::Card> cards = capture_cards();
   // The one named, or for the default the first (a USB input, if there is one).
   const sndstation::audiocard::Card* card = nullptr;
-  for (const auto& c : cards)
-    if (!card && (device.empty() || input_name(c) == device)) card = &c;
+  for (const auto& c : cards) {
+    if (!device.empty() && input_name(c) != device) continue;
+    if (card) {
+      error = "Several inputs have this name; choose an unambiguous source";
+      return false;
+    }
+    card = &c;
+    if (device.empty()) break;
+  }
   if (!card) {
     error = cards.empty() ? "Nothing to record from" : "Can't find " + device;
     return false;
   }
   in_ready_ = false;
   in_.setOnBlock([this](const float* data, int frames, int channels, int, uint64_t) {
-    if (in_ready_.load(std::memory_order_acquire) && channels == capture_info_channels())
+    if (!in_ready_.load(std::memory_order_acquire)) return;
+    if (channels != capture_channels()) {
+      capture_abort(CaptureFault::FormatChanged, frames > 0 ? size_t(frames) : 0);
+    } else if (frames < 0 || frames > int(kCaptureRingFrames)) {
+      capture_abort(CaptureFault::InvalidBlock, frames > 0 ? size_t(frames) : 0);
+    } else {
       take_capture(data, size_t(frames) * size_t(channels));
+    }
   });
   if (!in_.open(*card)) {
     error = "Can't open " + input_name(*card) + ": " + in_.error();
     log("capture: %s", error.c_str());
     return false;
   }
-  capture_begin(in_.rate(), in_.channels());
+  if (!capture_begin(in_.rate(), in_.channels(), input_name(*card))) {
+    error = "Unsupported frame format on " + input_name(*card);
+    capture_close();
+    return false;
+  }
   in_ready_.store(true, std::memory_order_release);
-  info = CaptureInfo{in_.rate(), std::max(1, in_.channels())};
+  info = CaptureInfo{in_.rate(), in_.channels(), input_name(*card)};
   log("capture: \"%s\" (the SDK's input on card %s), %s, %d Hz, %d channels", input_name(*card).c_str(),
       in_.card().c_str(), in_.format().c_str(), in_.rate(), in_.channels());
   return true;
 }
 
+Platform::CaptureHealth SndstationPlatform::capture_health() {
+  if (in_ready_.load(std::memory_order_acquire)) {
+    if (!in_.isOpen()) capture_abort(CaptureFault::Disconnected);
+    else if (in_.rate() != capture_rate() || in_.channels() != capture_channels())
+      capture_abort(CaptureFault::FormatChanged);
+  }
+  return Sdl2Platform::capture_health();
+}
+
 void SndstationPlatform::capture_close() {
-  in_ready_ = false;
-  if (in_.isOpen()) in_.close();
+  in_ready_.store(false, std::memory_order_release);
   capture_end();
+  if (in_.isOpen()) in_.close();
 }
 
 }  // namespace twill

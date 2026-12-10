@@ -6,6 +6,7 @@
 #include <type_traits>
 
 #ifdef __linux__
+#include <cerrno>
 #include <dlfcn.h>
 #include <pthread.h>
 #include <sched.h>
@@ -31,6 +32,7 @@ namespace {
 // alsa-lib's, from <alsa/pcm.h>.
 constexpr int kStreamCapture = 1;
 constexpr int kAccessRwInterleaved = 3;
+constexpr int kNonBlock = 0x00000001;  // SND_PCM_NONBLOCK
 constexpr int kFormatS16 = 2, kFormatS24 = 6, kFormatS32 = 10, kFormatS24_3 = 32;  // little-endian
 
 struct Alsa {
@@ -49,8 +51,11 @@ struct Alsa {
   int (*hw_set_period_near)(void*, void*, unsigned long*, int*) = nullptr;
   int (*hw_set_buffer_near)(void*, void*, unsigned long*) = nullptr;
   int (*hw_params)(void*, void*) = nullptr;
+  int (*hw_get_rate)(const void*, unsigned*, int*) = nullptr;
+  int (*hw_get_channels)(const void*, unsigned*) = nullptr;
+  int (*hw_get_period)(const void*, unsigned long*, int*) = nullptr;
+  int (*wait)(void*, int) = nullptr;
   long (*readi)(void*, void*, unsigned long) = nullptr;
-  int (*recover)(void*, int, int) = nullptr;
   int (*start)(void*) = nullptr;
   const char* (*strerror)(int) = nullptr;
 };
@@ -74,8 +79,10 @@ const Alsa& alsa() {
                get(x.hw_set_rate_near, "snd_pcm_hw_params_set_rate_near") &&
                get(x.hw_set_period_near, "snd_pcm_hw_params_set_period_size_near") &&
                get(x.hw_set_buffer_near, "snd_pcm_hw_params_set_buffer_size_near") &&
-               get(x.hw_params, "snd_pcm_hw_params") && get(x.readi, "snd_pcm_readi") &&
-               get(x.recover, "snd_pcm_recover") && get(x.start, "snd_pcm_start") &&
+               get(x.hw_params, "snd_pcm_hw_params") && get(x.hw_get_rate, "snd_pcm_hw_params_get_rate") &&
+               get(x.hw_get_channels, "snd_pcm_hw_params_get_channels") &&
+               get(x.hw_get_period, "snd_pcm_hw_params_get_period_size") && get(x.wait, "snd_pcm_wait") &&
+               get(x.readi, "snd_pcm_readi") && get(x.start, "snd_pcm_start") &&
                get(x.strerror, "snd_strerror");
     return x;
   }();
@@ -88,6 +95,13 @@ std::string trimmed(const char* s) {
   return out;
 }
 
+Platform::CaptureFault alsa_fault(int error) {
+  using F = Platform::CaptureFault;
+  if (error == -EPIPE || error == -ESTRPIPE) return F::Discontinuity;
+  if (error == -ENODEV || error == -ENXIO || error == -ENOTTY) return F::Disconnected;
+  return F::DeviceError;
+}
+
 }  // namespace
 
 std::string AlsaCapture::device_for(const std::string& listed, bool plug) {
@@ -96,7 +110,7 @@ std::string AlsaCapture::device_for(const std::string& listed, bool plug) {
   if (!f) return std::string();
   char line[512];
   std::string found;
-  while (found.empty() && std::fgets(line, sizeof line, f)) {
+  while (std::fgets(line, sizeof line, f)) {
     // " 2 [Felucca        ]: USB-Audio - Felucca"
     int num = -1;
     char id[64] = {0};
@@ -104,7 +118,7 @@ std::string AlsaCapture::device_for(const std::string& listed, bool plug) {
     const char* dash = std::strstr(line, " - ");
     if (!dash) continue;
     const std::string card_name = trimmed(dash + 3);
-    for (int dev = 0; dev < 32 && found.empty(); ++dev) {
+    for (int dev = 0; dev < 32; ++dev) {
       char path[96];
       std::snprintf(path, sizeof path, "/proc/asound/card%d/pcm%dc/info", num, dev);
       FILE* info = std::fopen(path, "r");
@@ -112,8 +126,10 @@ std::string AlsaCapture::device_for(const std::string& listed, bool plug) {
       char l2[256];
       while (std::fgets(l2, sizeof l2, info)) {
         if (std::strncmp(l2, "name: ", 6) != 0) continue;
-        if (card_name + ", " + trimmed(l2 + 6) == listed)
+        if (card_name + ", " + trimmed(l2 + 6) == listed) {
+          if (!found.empty()) { std::fclose(info); std::fclose(f); return {}; }
           found = std::string(plug ? "plughw" : "hw") + ":CARD=" + id + ",DEV=" + std::to_string(dev);
+        }
         break;
       }
       std::fclose(info);
@@ -131,19 +147,19 @@ bool AlsaCapture::open(const std::string& pcm, int want_rate, std::string& error
     return false;
   }
   void* h = nullptr;
-  int err = a.pcm_open(&h, pcm.c_str(), kStreamCapture, 0);
+  int err = a.pcm_open(&h, pcm.c_str(), kStreamCapture, kNonBlock);
   if (err < 0) {
     error = a.strerror(err);
     return false;
   }
   void* hw = nullptr;
-  a.hw_malloc(&hw);
   auto fail = [&](const char* what, int e) {
     error = std::string(what) + ": " + a.strerror(e);
-    a.hw_free(hw);
+    if (hw) a.hw_free(hw);
     a.pcm_close(h);
     return false;
   };
+  if ((err = a.hw_malloc(&hw)) < 0 || !hw) return fail("settings allocation", err < 0 ? err : -ENOMEM);
   if ((err = a.hw_any(h, hw)) < 0) return fail("no settings", err);
   if ((err = a.hw_set_access(h, hw, kAccessRwInterleaved)) < 0) return fail("access", err);
   struct {
@@ -164,6 +180,12 @@ bool AlsaCapture::open(const std::string& pcm, int want_rate, std::string& error
   if ((err = a.hw_set_period_near(h, hw, &period, nullptr)) < 0) return fail("period", err);
   if ((err = a.hw_set_buffer_near(h, hw, &buffer)) < 0) return fail("buffer", err);
   if ((err = a.hw_params(h, hw)) < 0) return fail("settings", err);
+  if ((err = a.hw_get_rate(hw, &rate, nullptr)) < 0) return fail("negotiated rate", err);
+  if ((err = a.hw_get_channels(hw, &ch)) < 0) return fail("negotiated channels", err);
+  if ((err = a.hw_get_period(hw, &period, nullptr)) < 0) return fail("negotiated period", err);
+  if (rate > unsigned(Platform::kMaxCaptureRate) || ch > unsigned(Platform::kMaxCaptureChannels) ||
+      !Platform::valid_capture_format(int(rate), int(ch)) || period == 0 || period > 8192)
+    return fail("unsupported input frame format or period", -EINVAL);
   a.hw_free(hw);
 
   pcm_ = h;
@@ -179,12 +201,22 @@ bool AlsaCapture::open(const std::string& pcm, int want_rate, std::string& error
   return true;
 }
 
-void AlsaCapture::start(Block block, void* user) {
-  if (!pcm_ || thread_.joinable()) return;
+bool AlsaCapture::start(Block block, Fault fault, void* user, std::string& error) {
+  if (!pcm_ || thread_.joinable() || !block || !fault) {
+    error = "Input isn't ready to start";
+    return false;
+  }
+  const Alsa& a = alsa();
+  if (const int status = a.start(pcm_); status < 0) {
+    error = a.strerror(status);
+    return false;
+  }
   block_ = block;
+  fault_ = fault;
   user_ = user;
   stop_ = false;
   thread_ = std::thread([this] { run(); });
+  return true;
 }
 
 void AlsaCapture::run() {
@@ -193,25 +225,31 @@ void AlsaCapture::run() {
   sp.sched_priority = 70;
   pthread_setschedparam(pthread_self(), SCHED_FIFO, &sp);
   const Alsa& a = alsa();
-  a.start(pcm_);
   const size_t values = size_t(period_) * size_t(channels_);
   while (!stop_.load(std::memory_order_relaxed)) {
-    const long got = a.readi(pcm_, raw_.data(), (unsigned long)period_);
-    if (got < 0) {
-      if (got == -32) overruns_.fetch_add(1, std::memory_order_relaxed);  // -EPIPE
-      if (a.recover(pcm_, int(got), 1) < 0) break;
-      a.start(pcm_);
-      continue;
+    // Nonblocking read + bounded wait keeps Close/abort responsive even if an inactive device
+    // never wakes a blocking read. Short positive reads are valid consecutive whole frames.
+    const int ready = a.wait(pcm_, 100);
+    if (stop_.load(std::memory_order_relaxed)) break;
+    if (ready == -EAGAIN || ready == -EINTR || ready == 0) continue;
+    const long got = ready < 0 ? long(ready) : a.readi(pcm_, raw_.data(), static_cast<unsigned long>(period_));
+    if (got == -EAGAIN || got == -EINTR) continue;
+    if (got < 0 || got > period_) {
+      if (got == -EPIPE) overruns_.fetch_add(1, std::memory_order_relaxed);
+      fault_(user_, got < 0 ? alsa_fault(int(got)) : Platform::CaptureFault::InvalidBlock);
+      break;
     }
     const size_t n = size_t(got) * size_t(channels_);
-    to_float(raw_.data(), std::min(n, values), sample_bytes_, format_id_ == kFormatS24, conv_.data());
-    if (block_ && n) block_(user_, conv_.data(), n);
+    if (n && n <= values) {
+      to_float(raw_.data(), n, sample_bytes_, format_id_ == kFormatS24, conv_.data());
+      block_(user_, conv_.data(), n);
+    }
   }
 }
 
 void AlsaCapture::close() {
   stop_ = true;
-  // The read wakes within a period (or the device's going away ends it).
+  // The nonblocking reader wakes within 100 ms, even on a stalled input.
   if (thread_.joinable()) thread_.join();
   if (pcm_) alsa().pcm_close(pcm_);
   pcm_ = nullptr;
@@ -224,7 +262,10 @@ bool AlsaCapture::open(const std::string&, int, std::string& error) {
   error = "not Linux";
   return false;
 }
-void AlsaCapture::start(Block, void*) {}
+bool AlsaCapture::start(Block, Fault, void*, std::string& error) {
+  error = "not Linux";
+  return false;
+}
 void AlsaCapture::run() {}
 void AlsaCapture::close() {}
 

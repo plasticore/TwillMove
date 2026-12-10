@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <iterator>
 #include <new>
 
 #include "engine/SendReverb.h"
@@ -12,7 +13,7 @@ namespace twill {
 
 namespace {
 constexpr float kRate = 48000;
-constexpr int kChorusFrames = 4096;      // 85 ms
+constexpr int kChorusFrames = Effects::kChorusHistoryFrames;  // 85 ms
 constexpr int kDelayFrames = 48000 * 8;  // 8 s: a bar of 4/4 down to 30 BPM (longer ones are held to it)
 
 void shelf_or_peak(float* b, float* a, int kind, float freq, float gain_db) {
@@ -77,6 +78,44 @@ Effects::Effects()
 }
 
 Effects::~Effects() = default;
+
+uint8_t Effects::scrub_sleeping_audition_tails(uint8_t dirty) noexcept {
+  // A sleeper can still have old, sub-threshold SAMPLES, not just its filter history.
+  // Bounded work per grid; leave original behavior bit-for-bit when no capture was requested.
+  constexpr size_t kCells = 256;
+  const auto scrub = [=](auto* data, size_t length, size_t& at) {
+    const size_t n = std::min(kCells, length - at);
+    std::fill_n(data + at, n, 0);
+    at += n;
+    return at == length;
+  };
+  if ((dirty & AuditionDelay) && delay_asleep_) {
+    if (scrub(delay_buf_.data(), delay_buf_.size(), scrub_delay_)) {
+      // The normal sleep path has already cleared the low-pass history.
+      scrub_delay_ = 0;
+      dirty &= uint8_t(~AuditionDelay);
+    }
+  } else scrub_delay_ = 0;
+
+  const bool reverb_asleep = reverb_quiet_ >= 48000;
+  // The inactive reverb is not processing Music. If it wakes after a partial pass, discard
+  // all progress: its old feedback could have reached an already-cleared cell.
+  if ((dirty & AuditionReverb) && (reverb_lofi_ || reverb_asleep)) {
+    if (scrub(reverbs_->clean_mem, std::size(reverbs_->clean_mem), scrub_clean_reverb_)) {
+      reverbs_->clean.clear_decay_history();
+      scrub_clean_reverb_ = 0;
+      dirty &= uint8_t(~AuditionReverb);
+    }
+  } else scrub_clean_reverb_ = 0;
+  if ((dirty & AuditionLoFi) && (!reverb_lofi_ || reverb_asleep)) {
+    if (scrub(reverbs_->lofi_mem, std::size(reverbs_->lofi_mem), scrub_lofi_reverb_)) {
+      reverbs_->lofi.clear_decay_history();
+      scrub_lofi_reverb_ = 0;
+      dirty &= uint8_t(~AuditionLoFi);
+    }
+  } else scrub_lofi_reverb_ = 0;
+  return dirty;
+}
 
 void Effects::update_eq(const MixSettings& m) {
   const float g[3] = {m.eq_low, m.eq_mid, m.eq_high};

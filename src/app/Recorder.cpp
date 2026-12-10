@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
+#include <limits>
 
 #include "engine/Sample.h"
 
@@ -10,77 +12,184 @@ namespace twill {
 namespace {
 float to_db(float v) { return v > 1e-5f ? 20 * std::log10(v) : -100; }
 float from_db(float db) { return std::pow(10.0f, db / 20); }
+float input_gain(float db) {
+  return std::isfinite(db) ? from_db(std::clamp(db, Recorder::kMinGainDb, Recorder::kMaxGainDb)) : 1.f;
+}
+const char* fault_reason(Platform::CaptureFault fault) {
+  using F = Platform::CaptureFault;
+  switch (fault) {
+    case F::Overflow: return "Input buffer overflow";
+    case F::Discontinuity: return "Audio was lost at the input device";
+    case F::Disconnected: return "Input device disconnected";
+    case F::DeviceError: return "Input device stopped with an error";
+    case F::FormatChanged: return "Input frame format changed";
+    case F::InvalidBlock: return "Input returned invalid or incomplete frames";
+    case F::Stalled: return "Input device stopped sending audio";
+    case F::None: return "Input closed";
+  }
+  return "Unknown input fault";
+}
 }  // namespace
 
 bool Recorder::open(const std::string& input, std::string& error) {
+  const std::string selected = input;  // permit calling open(requested_input(), error)
   close();
-  Platform::CaptureInfo info;
-  if (!p_.capture_open(input, info, error)) return false;
-  info_ = info;
-  if (info_.channels < 1) info_.channels = 1;
+  requested_input_ = selected;
+  info_.name = selected.empty() ? "System default" : selected;
+  error.clear();
+  if (!p_.capture_open(selected, info_, error)) {
+    if (info_.name.empty()) info_.name = selected.empty() ? "System default" : selected;
+    if (error.empty()) error = "Can't open the selected input";
+    failure_reason_ = error;
+    state_ = State::Failed;
+    return false;
+  }
+  input_live_ = true;
+  if (info_.name.empty()) info_.name = selected.empty() ? "System default" : selected;
+  if (!Platform::valid_capture_format(info_.sample_rate, info_.channels)) {
+    input_failed(Platform::CaptureFault::FormatChanged);
+    error = "Unsupported input format (8 to 96 kHz, 1 to 8 channels)";
+    failure_reason_ = error;
+    return false;
+  }
+  p_.capture_monitor(false, channel, input_gain(gain_db));
   state_ = State::Ready;
-  take_.clear();
-  in_.clear();
-  level_db_ = peak_db_ = -100;
   return true;
 }
 
-void Recorder::close() {
-  if (state_ == State::Closed) return;
-  p_.capture_monitor(false, 0, 0);
-  p_.capture_close();
-  state_ = State::Closed;
+void Recorder::tear_down_input() {
+  monitor = false;
+  if (input_live_) {
+    p_.capture_monitor(false, 0, 0);
+    p_.capture_close();
+    input_live_ = false;
+  }
+}
+
+void Recorder::reset_take() {
   take_.clear();
+  pre_.clear();
+  pre_at_ = keep_start_ = keep_end_ = 0;
+  pre_full_ = false;
+  completion_ = Completion::None;
+}
+
+void Recorder::close() {
+  tear_down_input();
+  reset_take();
+  state_ = State::Closed;
   take_.shrink_to_fit();
+  in_.clear();
+  in_.shrink_to_fit();
+  info_ = {};
+  health_ = {};
+  requested_input_.clear();
+  failure_reason_.clear();
+  level_db_ = peak_db_ = -100;
+  peak_hold_ = 0;
+}
+
+void Recorder::input_failed(Platform::CaptureFault fault) {
+  health_.fault = fault;
+  failure_reason_ = fault_reason(fault);
+  const bool unfinished = state_ == State::Recording || state_ == State::Listening;
+  if (unfinished) failure_reason_ += "; take discarded";
+  tear_down_input();
+  // A gap *after* the stop boundary does not invalidate an already completed take. It does
+  // prevent new recording until the owner explicitly reopens the same (or a different) input.
+  if (state_ == State::Review) return;
+  reset_take();
+  take_.shrink_to_fit();
+  level_db_ = peak_db_ = -100;
+  in_.clear();
+  state_ = State::Failed;
 }
 
 void Recorder::start(bool on_sound) {
   if (state_ != State::Ready && state_ != State::Listening) return;
-  if (state_ == State::Ready) take_ch_ = channel == kStereo && info_.channels >= 2 ? 2 : 1;
-  take_.clear();
-  if (on_sound && state_ == State::Ready) {
-    pre_.assign(size_t(std::max(1.0f, kPreRollSeconds * float(rate()))) * size_t(take_ch_), 0.0f);
-    pre_at_ = 0;
-    pre_full_ = false;
-    state_ = State::Listening;
-    return;
+  // Drop Ready-state input queued *before* the press; when already armed, ingest the complete
+  // pre-roll up to the press instead. Either read can reveal a fault or auto-trigger the take.
+  if (!read_input() || (state_ != State::Ready && state_ != State::Listening)) return;
+  if (state_ == State::Ready) {
+    reset_take();
+    take_ch_ = channel == kStereo && info_.channels >= 2 ? 2 : 1;
+    if (on_sound) {
+      pre_.assign(size_t(std::max(1.0f, kPreRollSeconds * float(rate()))) * size_t(take_ch_), 0.0f);
+      state_ = State::Listening;
+      return;
+    }
   }
+  begin_recording();
+}
+
+void Recorder::begin_recording() {
+  take_.reserve(size_t(kMaxSeconds * float(rate())) * size_t(take_ch_));
   if (state_ == State::Listening) {  // at once: with what was waiting
-    if (pre_full_) take_.insert(take_.end(), pre_.begin() + long(pre_at_), pre_.end());
-    take_.insert(take_.end(), pre_.begin(), pre_.begin() + long(pre_at_));
+    const auto split = pre_.begin() + std::ptrdiff_t(pre_at_);
+    if (pre_full_) take_.insert(take_.end(), split, pre_.end());
+    take_.insert(take_.end(), pre_.begin(), split);
   }
-  take_.reserve(size_t(kMaxSeconds * float(rate())) * size_t(take_ch_) + pre_.size());
   state_ = State::Recording;
 }
 
 void Recorder::stop() {
   if (state_ == State::Listening) return cancel();
   if (state_ != State::Recording) return;
+  // UI input runs before its periodic tick. Do not lose the unread whole frames (or convert a
+  // fault already pending at the boundary into a good-looking Review) when A stops the take.
+  if (!read_input() || state_ != State::Recording) return;
+  finish(Completion::Manual);
+}
+
+void Recorder::finish(Completion how) {
   if (take_.empty()) return cancel();
   find_keep();
+  completion_ = how;
+  monitor = false;
+  p_.capture_monitor(false, channel, input_gain(gain_db));
   state_ = State::Review;
 }
 
 void Recorder::cancel() {
-  if (state_ == State::Closed) return;
-  take_.clear();
-  state_ = State::Ready;
+  if (state_ == State::Closed || state_ == State::Failed) return;
+  reset_take();
+  state_ = input_live_ ? State::Ready : State::Failed;
 }
 
 void Recorder::tick() {
-  if (state_ == State::Closed) return;
-  p_.capture_monitor(monitor && state_ != State::Review, channel, from_db(gain_db));
+  if (!input_live_ || !read_input()) return;
+  p_.capture_monitor(monitor && state_ != State::Review, channel, input_gain(gain_db));
+}
+
+bool Recorder::read_input() {
+  if (!input_live_) return false;
+  health_ = p_.capture_health();
+  if (health_.fault != Platform::CaptureFault::None) {
+    input_failed(health_.fault);
+    return false;
+  }
   in_.clear();
   const size_t frames = p_.capture_read(in_);
-  // Review: the input is still read, so it doesn't pile up, and the meter keeps falling.
+  health_ = p_.capture_health();
+  if (health_.fault != Platform::CaptureFault::None) {
+    input_failed(health_.fault);
+    return false;
+  }
+  const size_t ch = size_t(info_.channels);
+  if (in_.size() % ch || frames != in_.size() / ch ||
+      !std::all_of(in_.begin(), in_.end(), [](float v) { return std::isfinite(v); })) {
+    input_failed(Platform::CaptureFault::InvalidBlock);
+    return false;
+  }
   take_in(in_.data(), frames);
+  return state_ != State::Failed;
 }
 
 void Recorder::take_in(const float* in, size_t frames) {
   const int ch = info_.channels;
   const bool stereo = channel == kStereo && ch >= 2;
   const int use = channel >= ch ? ch - 1 : channel;
-  const float g = from_db(gain_db), thr = from_db(kThresholdDb);
+  const float g = input_gain(gain_db), thr = from_db(kThresholdDb);
   const size_t max_len = size_t(kMaxSeconds * float(rate()));
   float block_peak = 0;
   for (size_t f = 0; f < frames; ++f) {
@@ -90,20 +199,26 @@ void Recorder::take_in(const float* in, size_t frames) {
       x[0] = fr[0];
       x[1] = fr[1];
     } else if (use < 0) {  // the mix (Stereo, with a one-channel input, is the mix too)
-      for (int c = 0; c < ch; ++c) x[0] += fr[c];
-      x[0] /= float(ch);
+      double sum = 0;
+      for (int c = 0; c < ch; ++c) sum += fr[c];
+      x[0] = float(sum / ch);
       x[1] = x[0];
     } else {
       x[0] = x[1] = fr[use];
     }
-    x[0] *= g;
-    x[1] *= g;
+    const double l = double(x[0]) * g, r = double(x[1]) * g;
+    if (std::fabs(l) > std::numeric_limits<float>::max() || std::fabs(r) > std::numeric_limits<float>::max()) {
+      input_failed(Platform::CaptureFault::InvalidBlock);
+      return;
+    }
+    x[0] = float(l);
+    x[1] = float(r);
     const float peak = std::max(std::fabs(x[0]), std::fabs(x[1]));
     block_peak = std::max(block_peak, peak);
     const size_t n = size_t(take_ch_);
     if (state_ == State::Listening) {
       if (peak >= thr) {
-        start(false);  // from the moment kept before it
+        begin_recording();  // from the moment kept before it, with no recursive platform read
         take_.insert(take_.end(), x, x + n);
         continue;
       }
@@ -113,7 +228,9 @@ void Recorder::take_in(const float* in, size_t frames) {
     } else if (state_ == State::Recording) {
       take_.insert(take_.end(), x, x + n);
       if (take_frames() >= max_len) {
-        stop();
+        finish(Completion::Limit);
+        // A valid frame arriving after the exact limit cannot change the completed take.
+        break;
       }
     }
   }
@@ -129,8 +246,8 @@ void Recorder::take_in(const float* in, size_t frames) {
 }
 
 float Recorder::frame_peak(size_t frame) const {
+  if (frame >= take_frames()) return 0;
   const size_t n = size_t(take_ch_), i = frame * n;
-  if (i + n > take_.size()) return 0;
   return n == 2 ? std::max(std::fabs(take_[i]), std::fabs(take_[i + 1])) : std::fabs(take_[i]);
 }
 
@@ -160,6 +277,7 @@ void Recorder::find_keep() {
 }
 
 std::vector<float> Recorder::result() const {
+  if (state_ != State::Review || completion_ == Completion::None) return {};
   const size_t n = size_t(take_ch_);
   if (keep_end_ <= keep_start_ || keep_end_ > take_frames()) return {};
   std::vector<float> out(take_.begin() + long(keep_start_ * n), take_.begin() + long(keep_end_ * n));
@@ -184,6 +302,7 @@ std::vector<float> Recorder::result() const {
 
 std::vector<uint8_t> Recorder::wav() const {
   const std::vector<float> r = result();
+  if (r.empty()) return {};
   return encode_wav16_channels(r.data(), int(r.size() / size_t(take_ch_)), rate(), take_ch_);
 }
 

@@ -84,6 +84,11 @@ class GroupMixer {
     }
   }
 
+  void mark_audition_for_route(int track, std::array<InsertProcessor, kMixGroupCount>& inserts) const {
+    for (int g = 0; g < kMixGroupCount; ++g)
+      if (route_can_feed(routes_[track], g + 1)) inserts[g].mark_audition();
+  }
+
   void process_track_insert(int track, InsertProcessor& insert, float* dry, int n) const {
     const auto& route = routes_[track];
     process_gated(insert, dry, n, [&](int frame) {

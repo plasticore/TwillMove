@@ -99,6 +99,8 @@ void MixerView::open_effects() {
                       const auto* fx = insert_settings(target);
                       return fx ? insert_summary(*fx) : insert_unavailable(target);
                     }, nullptr, [this, target] { open_insert(target); }});
+  if (target.bus == InsertBus::Master)
+    fields.push_back({"Capture music", [] { return std::string("pre-master"); }, nullptr, [&app] { app.open_music_capture(); }});
   fields.push_back({"Group routing", [] { return std::string("open"); }, nullptr, [this] { open_routing(); }});
   for (const ParamInfo& info : effect_params()) {
     const ParamId id = info.id;
@@ -489,6 +491,7 @@ void MixerView::handle_input() {
   strip_ = std::min(strip_, n - 1);
   bool changed = false;
 
+  if (in.held(kL) && in.pressed(kY)) { app_.open_music_capture(); return; }
   if (in.pressed(kX)) {
     if (in.held(kL)) open_routing();
     else open_effects();
@@ -717,11 +720,11 @@ void MixerView::tick() {
 
 std::vector<Hint> MixerView::hints() const {
   const InputTracker& in = app_.input();
-  if (in.held(kL)) return {{"X", "group routing"}};
+  if (in.held(kL)) return {{"X", "group routing"}, {"Y", "Music capture"}};
   if (in.held(kA)) return {{"D-pad", "change"}, {"R+", "bigger steps"}};
-  if (!is_master(strip_) && (row_ == kMute || row_ == kSolo)) return {{"A", "switch"}, {"Y", "listen"}, {"X", "fx / insert"}};
-  if (is_master(strip_)) return {{"A+D-pad", "change"}, {"B", "reset"}, {"X", "fx / insert"}, {"Start", "play"}};
-  return {{"A+D-pad", "change"}, {"B", "reset"}, {"Y", "listen"}, {"X", "fx / insert"}, {"Start", "play"}};
+  if (!is_master(strip_) && (row_ == kMute || row_ == kSolo)) return {{"A", "switch"}, {"L1+Y", "capture"}, {"X", "fx / insert"}, {"Y", "listen"}};
+  if (is_master(strip_)) return {{"A+D-pad", "change"}, {"L1+Y", "capture"}, {"X", "fx / insert"}, {"B", "reset"}, {"Start", "play"}};
+  return {{"A+D-pad", "change"}, {"L1+Y", "capture"}, {"X", "fx / insert"}, {"B", "reset"}, {"Y", "listen"}, {"Start", "play"}};
 }
 
 void MixerView::draw(Canvas& c) {

@@ -93,6 +93,8 @@ add_library(twill_core STATIC
   src/platform/Midi.cpp
   src/platform/PortableStore.cpp
   src/app/App.cpp
+  src/app/AppCapture.cpp
+  src/app/CaptureFile.cpp
   src/app/AppPortable.cpp
   src/app/AppSession.cpp
   src/app/AppArp.cpp

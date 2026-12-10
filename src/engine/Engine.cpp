@@ -76,7 +76,8 @@ MacroParams macro_params_for(const MacroSettings& s, const ToneSettings& tone, f
 
 }  // namespace
 
-Engine::Engine(int max_voices, int max_synth_voices) : effects_(std::make_unique<Effects>()) {
+Engine::Engine(int max_voices, int max_synth_voices)
+    : effects_(std::make_unique<Effects>()), music_capture_(std::make_shared<MusicCapture>()) {
   max_synth_voices_ = max_synth_voices > 0 && max_synth_voices < max_voices ? max_synth_voices : 0;
   reset_midi_cc();
   for (auto& peak : group_peak_) peak.store(0.f, std::memory_order_relaxed);
@@ -95,7 +96,8 @@ Engine::Engine(int max_voices, int max_synth_voices) : effects_(std::make_unique
   for (size_t i = 0; i < voices_.size(); ++i) voice_zones_[i].store(-1);
   // Each voice's noise generator starts the same way every time, so a render is repeatable, and
   // differently from the others', so voices don't share their noise.
-  for (size_t i = 0; i < voices_.size(); ++i) voices_[i]->synth.seed_random(0x21u + uint32_t(i) * 0x9E3779B9u);
+  for (size_t i = 0; i < voices_.size(); ++i) voices_[i]->synth->seed_random(0x21u + uint32_t(i) * 0x9E3779B9u);
+  clean_audition_synth_.push(new PlaitsVoice());  // after all other fallible construction
 }
 
 Engine::~Engine() {
@@ -107,6 +109,10 @@ Engine::~Engine() {
     wake_.notify_all();
     for (std::thread& w : workers_) w.join();
   }
+  music_capture_->shutdown(clock_);
+  PlaitsVoice* spare;
+  while (clean_audition_synth_.pop(spare)) delete spare;
+  while (used_audition_synth_.pop(spare)) delete spare;
   Snapshot* s;
   while (incoming_.pop(s)) delete s;
   collect_garbage();
@@ -149,6 +155,13 @@ bool Engine::submit(std::unique_ptr<Snapshot> snapshot) {
 }
 
 void Engine::collect_garbage() {
+  PlaitsVoice* used;
+  if (used_audition_synth_.pop(used)) {
+    // Callback no longer reads this oscillator. Run the typed reset/reconstruction here,
+    // outside real time. Reuse the exact allocation; no new allocation to refill the spare.
+    used->reset_dormant();
+    if (!clean_audition_synth_.push(used)) delete used;  // spare ownership invariant
+  }
   Snapshot* s;
   while (outgoing_.pop(s)) {
     if (observer_) observer_->snapshot_event(Observer::SnapshotEvent::Collected, s->revision);
@@ -459,8 +472,8 @@ void Engine::flush_midi_notes() {
     }
 }
 
-void Engine::preview(const SampleData* sample) {
-  queue_command(Command{Command::Preview, 0, 0, 0, sample});
+bool Engine::preview(const SampleData* sample) {
+  return queue_command(Command{Command::Preview, 0, 0, 0, sample});
 }
 
 void Engine::apply_command(const Command& c) {
@@ -542,6 +555,7 @@ void Engine::apply_command(const Command& c) {
   elapsed_ticks_.store(elapsed_, std::memory_order_relaxed);
       break;
     case Command::Audition: {
+      if (music_capture_->audio_active()) break;
       const int track = resolve_mix_input(c, c.track);
       if (snap_ && track >= 0 && track < int(snap_->tracks.size())) {
         Note n;
@@ -551,6 +565,7 @@ void Engine::apply_command(const Command& c) {
         const int64_t gate = std::max<int64_t>(kSubBlock, int64_t(c.value * kSampleRate));
 #if TWILL_PLUGINS
         if (t.instrument == InstrumentType::Plugin) {
+          if (plugin_[track].inst) plugin_[track].audition = true;
           plugin_note(track, c.pitch, uint8_t(n.velocity), gate);
           break;
         }
@@ -559,9 +574,9 @@ void Engine::apply_command(const Command& c) {
           midi_note(t, c.pitch, uint8_t(n.velocity), gate);
           break;
         }
-        if (start_multi(track, t, n, gate, -1)) break;
+        if (start_multi(track, t, n, gate, -1, 0, nullptr, true)) break;
         Voice* v = allocate(track, t, c.pitch);
-        start_voice(*v, track, n, gate, false);
+        start_voice(*v, track, n, gate, false, -1, nullptr, false, true);
       }
       break;
     }
@@ -844,7 +859,7 @@ bool Engine::start_sampler(Voice& v, const SnapTrack& t, const SnapSampler& sm, 
 }
 
 void Engine::start_voice(Voice& v, int track, const Note& n, int64_t gate, bool legato, int zone,
-                         const SnapClip* source, bool arp_generated) {
+                         const SnapClip* source, bool arp_generated, bool audition) {
   if (arp_voice_ == &v) close_arp_pulse(arp_phase());  // a mono retrigger can reuse without cut()
   const SnapTrack& t = snap_->tracks[size_t(track)];
   if (v.track >= 0 && v.gate > 0 && v.session_run)
@@ -863,6 +878,12 @@ void Engine::start_voice(Voice& v, int track, const Note& n, int64_t gate, bool 
   v.live_owner = arp_generated ? kArpVoiceOwner : -1;
   v.session_run = v.session_occurrence = 0;
   v.sequenced = source != nullptr;
+  // Sampler start below resets its tone/envelope and holds no dormant audio block.
+  // A retriggered Macro may keep resonator/FM/oscillator and filter history.
+  const bool macro = t.instrument == InstrumentType::Macro;
+  v.audition_sound = audition || (macro && (v.audition_synth_dirty || v.audition_filter_dirty));
+  v.audition_filter_dirty = v.audition_sound;
+  if (macro) v.audition_synth_dirty = v.audition_sound;
   v.one_shot = false;
   v.zone = zone;
   if (!legato) {  // a legato note carries its modulators on, as it does the amp envelope
@@ -909,17 +930,17 @@ void Engine::start_voice(Voice& v, int track, const Note& n, int64_t gate, bool 
   if (legato) {
     v.pitch_target = note;  // a gliding note slews from the current pitch; others go straight there
     if (!n.glide) v.glide_note = note;
-    v.synth.legato_on();    // reopens the gate without a new edge if the last note just ended
+    v.synth->legato_on();    // reopens the gate without a new edge if the last note just ended
     v.env.resume();
   } else {
     v.glide_note = v.pitch_target = note;
-    v.synth.note_on();
+    v.synth->note_on();
     v.env.retrigger();
   }
 }
 
 bool Engine::start_multi(int track, const SnapTrack& t, const Note& n, int64_t gate, int live_owner, uint64_t run,
-                         const SnapClip* source) {
+                         const SnapClip* source, bool audition) {
   if (t.instrument != InstrumentType::Sampler || t.sampler.mode != SamplerMode::Multi) return false;
   // The zones this note plays: those holding its key and velocity, of each round robin only its
   // turn, and of each random group one.
@@ -1002,7 +1023,7 @@ bool Engine::start_multi(int track, const SnapTrack& t, const Note& n, int64_t g
       if (v->track == track && v->gate > 0 && (t.voices == 1 || v->note.pitch == oldest_pitch)) cut(*v);
   for (int k = 0; k < count; ++k) {
     Voice* v = any_voice(false);
-    start_voice(*v, track, n, gate, false, play[k], source);
+    start_voice(*v, track, n, gate, false, play[k], source, false, audition);
     v->live_owner = v->track == track ? live_owner : -1;
     if (v->track == track && run) {
       v->session_run = run;
@@ -1168,7 +1189,7 @@ void Engine::release(Voice& v, uint64_t trace_sample) {
                 trace_sample ? trace_sample : clock_, v.session_occurrence);
   v.gate = 0;
   v.released = clock_;
-  if (v.instrument == InstrumentType::Macro) v.synth.note_off();
+  if (v.instrument == InstrumentType::Macro) v.synth->note_off();
   v.env.gate_off();
 }
 
@@ -1451,7 +1472,7 @@ void Engine::render_voice(Voice& v, int n, bool grid_start, bool grid_end, float
     p.envelope = env_to;  // what the FM, timbre and morph amounts follow
     p.arp_step = float(60.0 * kSampleRate / (tempo() * arp_steps_per_beat(set.macro.arp_rate)));
     v.params = p;
-    v.synth.render(p, main, aux, n);
+    v.synth->render(p, main, aux, n);
     for (int i = 0; i < n; ++i) {
       const float x = set.macro.output == MacroOutput::Main ? main[i]
                       : set.macro.output == MacroOutput::Aux ? aux[i]
@@ -1502,6 +1523,7 @@ void Engine::render_voice(Voice& v, int n, bool grid_start, bool grid_end, float
   float& peak = v.block_peak;
   float meter = 0;
   out.tl = tl;
+  out.audition = v.audition_sound;
   out.sends = send_c != 0 || send_d != 0 || send_r != 0;
   out.send_c = send_c, out.send_d = send_d, out.send_r = send_r;
   for (int i = 0; i < n; ++i) {
@@ -1809,6 +1831,7 @@ void Engine::prepare_track_inserts(int frames, bool group_mix, bool grid_end) {
   for (int k = 0; k < n_jobs_; ++k) {
     const VoiceOut& v = job_out_[k];
     if (!(tracks & (1u << v.tl))) continue;
+    if (v.audition) track_inserts_[v.tl].mark_audition();
     auto& dry = track_insert_dry_[v.tl];
     for (int i = 0; i < frames; ++i) {
       dry[2 * i] += v.l[i];
@@ -1836,6 +1859,67 @@ void Engine::publish_insert_meters() {
     insert_gr_[kMaxTracks + g].store(group_inserts_[g].gain_reduction_db(), std::memory_order_relaxed);
   insert_gr_.back().store(master_bypass_ ? 0.f : master_insert_.gain_reduction_db(), std::memory_order_relaxed);
   was_insert_metered_ = next;
+}
+
+void Engine::capture_boundary(bool frames) {
+  const auto* snapshot = snap_;
+  music_capture_->audio_boundary(clock_, snapshot != nullptr, frames,
+      snapshot ? snapshot->mix_project_generation : 0, snapshot ? snapshot->session.epoch : 0,
+      [this] { return audition_blocks_capture(); });
+}
+
+bool Engine::audition_blocks_capture() {
+  bool busy = audition_wet_ != 0 || clock_ < audition_chorus_until_;
+  for (const auto& voice : voices_) {
+    const auto& v = *voice;
+    busy |= v.audition_synth_dirty || v.audition_filter_dirty || (v.track >= 0 && v.audition_sound);
+  }
+  for (const auto& slot : track_inserts_) busy |= slot.audition_history();
+  for (const auto& slot : group_inserts_) busy |= slot.audition_history();
+#if TWILL_PLUGINS
+  for (const auto& plugin : plugin_) busy |= plugin.inst && plugin.audition;
+#endif
+  // A refused Start authorizes cleaning only already-dormant sources. Never zero a
+  // sounding voice or feedback line; keep genuine music and normal note input intact.
+  audition_cleanup_ = busy;
+  return busy;
+}
+
+void Engine::clean_dormant_audition() {
+  for (size_t i = 0; i < voices_.size(); ++i) {
+    auto& v = *voices_[i];
+    if (v.audition_synth_dirty && (v.track < 0 || v.instrument != InstrumentType::Macro)) {
+      // Voice jobs from the prior callback are already joined. Transfer exactly one pointer
+      // each way; the ordinary control collector does every allocation and destruction.
+      PlaitsVoice* fresh;
+      if (!used_audition_synth_.has_space() || !clean_audition_synth_.pop(fresh)) continue;
+      fresh->seed_random(0x21u + uint32_t(i) * 0x9E3779B9u);
+      auto* old = v.synth.release();
+      v.synth.reset(fresh);  // former owner is empty; there is nothing to destroy
+      used_audition_synth_.push(old);
+      v.audition_synth_dirty = false;
+      if (v.track < 0) {
+        v.tone.reset();
+        v.env.reset();
+        v.audition_filter_dirty = v.audition_sound = false;
+      }
+      return;
+    }
+    if (v.track < 0 && v.audition_filter_dirty) {
+      v.tone.reset();
+      v.env.reset();
+      v.audition_filter_dirty = v.audition_sound = false;
+      return;
+    }
+  }
+}
+
+void Engine::mark_audition_sends(float chorus, float delay, float reverb, int frames) {
+  // If part of a route was muted, tracking may be conservative. It must not be optimistic:
+  // a very long echo can otherwise reappear after a deceptively quiet gap.
+  if (chorus != 0.f) audition_chorus_until_ = clock_ + uint64_t(frames) + Effects::kChorusHistoryFrames;
+  if (delay != 0.f) audition_wet_ |= Effects::AuditionDelay;
+  if (reverb != 0.f) audition_wet_ |= mix_.reverb_lofi ? Effects::AuditionLoFi : Effects::AuditionReverb;
 }
 
 void Engine::render_block(float* out, int frames) {
@@ -1867,6 +1951,7 @@ void Engine::render_block(float* out, int frames) {
     }
     group_mixer_.adopt(old, *s, matches);
     adopt_inserts(old, *s, matches);  // last old-plan reads precede publishing it to outgoing_
+    music_capture_->audio_scope(s->mix_project_generation, s->session.epoch);
     snap_ = s;
     // Sampler voices on a sample the new snapshot doesn't use stop here, so it can be freed.
     for (auto& v : voices_) {
@@ -1893,7 +1978,9 @@ void Engine::render_block(float* out, int frames) {
     }
     revision_.store(snap_->revision);
   }
-  // Commands after the snapshot, so an audition plays the newest settings.
+  if (audition_cleanup_) clean_dormant_audition();  // source users are quiescent at this edge
+  capture_boundary(frames > 0);  // arm/stop before older queued ordinary auditions
+  // Commands after the snapshot, so an audition plays the newest settings when not capturing.
   retry_midi_offs();
   drain_commands();
   if (snap_) read_performance_axes(true);
@@ -1921,6 +2008,7 @@ void Engine::render_block(float* out, int frames) {
   int active = 0;
 
   for (int pos = 0; pos < frames;) {
+    if (pos) capture_boundary(true);  // dedicated Stop/Cancel need not wait for a long callback
     // A callback can end partway through a grid block; the rest of it comes next callback. Work
     // that happens once per block runs at its start (grid_start) or end (grid_end) only, so a
     // split block behaves exactly like a whole one.
@@ -2059,6 +2147,10 @@ void Engine::render_block(float* out, int frames) {
     if (inserted_tracks) prepare_track_inserts(n, group_mix, grid_end);
     for (int k = 0; k < n_jobs_; ++k) {
       const VoiceOut& vo = job_out_[k];
+      if (vo.audition) {
+        if (vo.sends) mark_audition_sends(vo.send_c, vo.send_d, vo.send_r, n);
+        if (group_mix) group_mixer_.mark_audition_for_route(vo.tl, group_inserts_);
+      }
       const unsigned track_bit = 1u << vo.tl;
       if (inserted_tracks & track_bit) {
         // Inserted dry is added once below. Every send stays here in its original
@@ -2119,6 +2211,7 @@ void Engine::render_block(float* out, int frames) {
         if (lv.id == kParamSendDelay) send_d = lv.value;
         if (lv.id == kParamSendReverb) send_r = lv.value;
       }
+      if (pt.audition) mark_audition_sends(send_c, send_d, send_r, n);
       const float pan = std::max(-1.0f, std::min(1.0f, track_pan));
       const float gl = (pan > 0 ? 1 - pan : 1) * track_level, gr = (pan < 0 ? 1 + pan : 1) * track_level;
       const int at = int(clock_ % kPluginBlock);
@@ -2151,8 +2244,11 @@ void Engine::render_block(float* out, int frames) {
     float* block = out + 2 * pos;
     effects_->process(mix_, float(tempo()), bus_chorus, bus_delay, bus_reverb, block, n, snap_->bar_beats);
 
-    // V1D internal capture tap belongs here: Music = dry + shared returns, before *any*
-    // master processing and before browser preview. It must not advance an effect twice.
+    // Internal capture: Music is dry + shared returns, before both master chains and file preview.
+    // No second render, hardware resampling, output boost, limiter delay or device monitor.
+    music_capture_->append(clock_, block, size_t(n));
+    if (audition_cleanup_ && audition_wet_)
+      audition_wet_ = effects_->scrub_sleeping_audition_tails(audition_wet_);
     if (!master_bypass_ && master_insert_.active()) master_insert_.process(block, n);
 
     // The sample browser's preview skips the Music insert, as well as its shared sends.

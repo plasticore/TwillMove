@@ -48,6 +48,8 @@ class PlaitsVoice {
   ~PlaitsVoice();
   PlaitsVoice(const PlaitsVoice&) = delete;
   PlaitsVoice& operator=(const PlaitsVoice&) = delete;
+  // Control thread only, with no readers. Reuse preallocated storage after an audition.
+  void reset_dormant() noexcept;
 
   // Gate: high from note_on until note_off, as the module's trigger input sees a held gate. Engines
   // with their own envelopes (the six-op FM banks, for one) sustain while the gate is high. A

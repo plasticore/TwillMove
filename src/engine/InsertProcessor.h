@@ -82,7 +82,15 @@ class InsertProcessor {
 
   bool active() const noexcept { return phase_ < kFadeFrames || current_.plan.active(); }
 
+  // Provenance, not extra DSP. An exact reset, a zero state or a retired bank makes
+  // previous audition audio unavailable to the capture path.
+  void mark_audition() noexcept { if (active()) recent_audition_ = true; }
+  bool audition_history() const noexcept {
+    return recent_audition_ && (current_.history() || (phase_ < kFadeFrames && next_.history()));
+  }
+
   void clear() noexcept {
+    recent_audition_ = false;
     if (pristine_ && phase_ == kFadeFrames && current_.plan == target_) return;
     current_.reset(target_);
     next_.reset(InsertPlan{});
@@ -115,6 +123,7 @@ class InsertProcessor {
       io[2 * i] = a; io[2 * i + 1] = b;
       if (!active()) break;  // remaining samples already contain the unmodified input
     }
+    if (recent_audition_ && !audition_history()) recent_audition_ = false;
   }
 
   // Positive dB of compressor attenuation; no implicit makeup gain. Reporting, not a
@@ -135,6 +144,11 @@ class InsertProcessor {
     float peak_env = 0, gain = 1;
 
     void reset(const InsertPlan& p) noexcept { *this = {}; plan = p; }
+
+    bool history() const noexcept {
+      return low[0] != 0. || low[1] != 0. || wide[0] != 0. || wide[1] != 0. ||
+          peak_env != 0.f || gain != 1.f;
+    }
 
     float eq(float in, int c) noexcept {
       // Complementary bands: low = LP250(x), middle = LP2500(x)-low, high =
@@ -201,7 +215,7 @@ class InsertProcessor {
   Core current_{}, next_{};
   InsertPlan target_{};
   int phase_ = kFadeFrames;
-  bool pristine_ = true;
+  bool pristine_ = true, recent_audition_ = false;
 };
 
 }  // namespace twill

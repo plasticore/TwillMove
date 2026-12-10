@@ -16,6 +16,7 @@
 #include <thread>
 #include <vector>
 
+#include "audio/MusicCapture.h"
 #include "audio/SpscQueue.h"
 #include "engine/Effects.h"
 #include "engine/GroupMixer.h"
@@ -185,7 +186,21 @@ class Engine {
   void audition(int track, uint8_t pitch, float seconds, MixInputTarget mix = {});
   // Plays a sample as it is (the sample browser). The caller keeps it alive until it has finished
   // or preview(nullptr) has been called and a callback has passed.
-  void preview(const SampleData* sample);
+  bool preview(const SampleData* sample);  // whether the command was queued
+
+  // Internal capture is independent of transport and the normal, possibly full command queue.
+  // Control calls below are from one UI producer. The pinned reader is the only PCM consumer.
+  uint64_t start_music_capture(uint64_t project_generation) {
+    return music_capture_->request_start(project_generation);
+  }
+  bool stop_music_capture(uint64_t take) { return music_capture_->request_end(take, false); }
+  bool cancel_music_capture(uint64_t take) { return music_capture_->request_end(take, true); }
+  MusicCaptureInfo music_capture_info(uint64_t take) const { return music_capture_->info(take); }
+  size_t read_music_capture(uint64_t take, float* stereo, size_t frames, uint64_t& first_frame) {
+    return music_capture_->read(take, stereo, frames, first_frame);
+  }
+  bool release_music_capture(uint64_t take, bool discard = false) { return music_capture_->release(take, discard); }
+  std::shared_ptr<MusicCapture> music_capture_reader() const { return music_capture_; }
   // A note played live (a MIDI keyboard): velocity 0 releases it. On MIDI Out tracks it goes
   // straight out.
   void live_note(int track, uint8_t pitch, uint8_t velocity, MixInputTarget mix = {});
@@ -280,7 +295,7 @@ class Engine {
     float mod_random[kModulators] = {};
     float mod_out[kModulators] = {};
     // Macro oscillator.
-    PlaitsVoice synth;
+    std::unique_ptr<PlaitsVoice> synth = std::make_unique<PlaitsVoice>();
     MacroParams params;
     float glide_note = 60;     // the pitch, sliding towards pitch_target when gliding
     float pitch_target = 60;
@@ -302,6 +317,8 @@ class Engine {
     uint64_t session_run = 0, session_occurrence = 0;
     bool arp_source = false;  // includes its release/cut tail; keeps modulation RNG independent
     bool sequenced = false;   // live and audition voices never belong to a playback handoff
+    bool audition_sound = false;  // tagged through a voice's release or reuse of contaminated state
+    bool audition_synth_dirty = false, audition_filter_dirty = false;
     int live_owner = -1;       // held by a live note, rather than a timer
     bool one_shot = false;     // a kit drum: plays to the end of its sample, whatever the note length
     float fade = 1;            // a kit slot's decay: the level now, and its fall per grid block
@@ -320,12 +337,12 @@ class Engine {
   void schedule_track(int track, double t0, double t1, double tps);
   void start_note(int track, const Note& n, double tps, const SnapClip& source, uint64_t run = 0);
   void start_voice(Voice& v, int track, const Note& n, int64_t gate, bool legato, int zone = -1,
-                   const SnapClip* source = nullptr, bool arp_generated = false);
+                   const SnapClip* source = nullptr, bool arp_generated = false, bool audition = false);
   bool start_sampler(Voice& v, const SnapTrack& t, const SnapSampler& sampler, const Note& n, int zone);
   // A multisample's note: a voice for each zone it plays (layers, a round robin's turn), the track's
   // polyphony counted in notes. True if it's a multisample track (whether or not anything played).
   bool start_multi(int track, const SnapTrack& t, const Note& n, int64_t gate, int live_owner, uint64_t run = 0,
-                   const SnapClip* source = nullptr);
+                   const SnapClip* source = nullptr, bool audition = false);
   void render_sampler(Voice& v, float* l, float* r, int n);
   void render_sampler_run(Voice& v, float* l, float* r, int n);  // no edges in reach
   void update_modulators(Voice& v, const SnapTrack& t);
@@ -334,7 +351,7 @@ class Engine {
   struct VoiceOut {
     float l[kSubBlock], r[kSubBlock];
     float send_c = 0, send_d = 0, send_r = 0;
-    bool sends = false;
+    bool sends = false, audition = false;
     int tl = 0;
     float meter = 0;
   };
@@ -679,6 +696,16 @@ class Engine {
   uint64_t clock_ = 0;         // samples rendered since start
   uint32_t rng_ = 0x2545F491;  // for note probability; fixed seed so renders repeat exactly
   std::unique_ptr<Effects> effects_;
+  std::shared_ptr<MusicCapture> music_capture_;
+  void capture_boundary(bool frames);
+  bool audition_blocks_capture();
+  void clean_dormant_audition();
+  void mark_audition_sends(float chorus, float delay, float reverb, int frames);
+  uint64_t audition_chorus_until_ = 0;
+  uint8_t audition_wet_ = 0;
+  bool audition_cleanup_ = false;
+  // One spare, built/recycled on control, swapped only into a dormant synth on audio.
+  SpscQueue<PlaitsVoice*, 1> clean_audition_synth_, used_audition_synth_;
   bool master_bypass_ = false;
   std::atomic<float> output_boost_{1.0f};
   const SampleData* preview_ = nullptr;
@@ -702,6 +729,7 @@ class Engine {
     int count = 0;
     float out[2][kPluginBlock] = {};
     uint8_t held[128] = {};  // notes on, not yet off (a count: a note can be struck again while held)
+    bool audition = false;  // hosted DSP tails are opaque until that instance leaves the graph
   };
   PluginTrack plugin_[kMaxTracks];
   struct PluginOff {

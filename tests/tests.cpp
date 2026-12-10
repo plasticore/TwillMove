@@ -12,12 +12,14 @@
 #include <cstdio>
 #include <cstring>
 #include <cctype>
+#include <limits>
 #include <set>
 #include <string>
 #include <thread>
 #include <vector>
 
 #include <dirent.h>
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -2411,11 +2413,12 @@ Project make() {
 
 }  // namespace ui_test_song
 
-struct UiDriver {
-  twill::NullPlatform platform;
+template<class TestPlatform = twill::NullPlatform>
+struct UiDriverFor {
+  TestPlatform platform;
   twill::App app{platform};
   twill::Canvas canvas;
-  explicit UiDriver(bool no_audio = false) {
+  explicit UiDriverFor(bool no_audio = false) {
     platform.audio_fails = no_audio;
     canvas.resize(1024, 768);
     // Start on the fixed test song, as if it had been autosaved.
@@ -2423,7 +2426,7 @@ struct UiDriver {
     app.start();
     step(0);
   }
-  ~UiDriver() { app.stop(); }
+  ~UiDriverFor() { app.stop(); }
   bool audio = false;  // run the engine as an audio device would, a frame's worth per step
   // One frame with `held` buttons down.
   void step(uint32_t held) {
@@ -2518,6 +2521,7 @@ struct UiDriver {
     return n;
   }
 };
+using UiDriver = UiDriverFor<>;
 
 void test_ui_note_panel_start_length_snap() {
   UiDriver ui;
@@ -3142,14 +3146,24 @@ void test_ui_browser_up_a_folder() {
   ui.tap(twill::kLeft, twill::kSelect);  // arrangement -> mixer
   ui.tap(twill::kLeft, twill::kSelect);  // -> sound view
   for (int i = 0; i < 3; ++i) ui.tap(twill::kRight);  // engine -> sampler
-  ui.tap(twill::kDown, 0, 3);  // past Load and Save: mode
-  ui.tap(twill::kDown);  // sample
-  ui.tap(twill::kA);     // the browser, in samples/: [Up a folder], Factory/ (selected)
-  ui.tap(twill::kA);     // into Factory/: [Up a folder], 36 Kick.wav (selected), ...
-  ui.tap(twill::kUp);    // "Up a folder"
-  ui.tap(twill::kA);     // back in samples/, Factory/ selected
+  auto& inst = ui.app.instrument();
+  const int sample = inst.find_row("Sample");
+  CHECK(sample >= 0);
+  if (sample < 0) return;
+  for (int i = 0; i < 32 && inst.selection() != sample; ++i) ui.tap(twill::kDown);
+  CHECK(inst.selection() == sample);
+  ui.tap(twill::kA);     // samples/: [Up a folder], Factory/ (selected)
+  CHECK(inst.browsing() && inst.browser_selection() == 1);
+  ui.tap(twill::kA);     // Factory/: [Up a folder], 36 Kick.wav (selected)
+  CHECK(inst.browsing() && inst.browser_selection() == 1);
+  ui.tap(twill::kUp);    // select ".." inside Factory/
+  CHECK(inst.browsing() && inst.browser_selection() == 0);
+  ui.tap(twill::kA);     // back in samples/, Factory/ selected again
+  CHECK(inst.browsing() && inst.browser_selection() == 1);
   ui.tap(twill::kA);     // into Factory/ again
+  CHECK(inst.browsing() && inst.browser_selection() == 1);
   ui.tap(twill::kA);     // pick 36 Kick
+  CHECK(!inst.browsing());
   CHECK(ui.app.project().tracks[0].sampler.sample == "samples/Factory/36 Kick.wav");
 }
 
@@ -5359,11 +5373,134 @@ void test_recorder() {
   CHECK(p.capture_opened == "(closed)");
 }
 
-// The recorder in the sound view: Record opens it, A listens, a sound records, A stops, A keeps:
-// saved in samples/Recorded and into the track, one undo step.
+// Device ingress faults are injected without opening audio. A Stop must not hide a fault that
+// appeared during its last drain, and a fault after a clean completed take must not taint it.
+void test_recorder_device_faults() {
+  struct FaultInput : twill::NullPlatform {
+    CaptureHealth health;
+    CaptureFault during_read = CaptureFault::None;
+    bool capture_open(const std::string& name, CaptureInfo& info, std::string& error) override {
+      health = {};
+      during_read = CaptureFault::None;
+      return NullPlatform::capture_open(name, info, error);
+    }
+    size_t capture_read(std::vector<float>& out) override {
+      const size_t frames = NullPlatform::capture_read(out);
+      health.accepted_frames += frames;
+      if (during_read != CaptureFault::None) health.fault = during_read;
+      return frames;
+    }
+    CaptureHealth capture_health() override { return health; }
+  } p;
+  using State = twill::Recorder::State;
+  using Fault = twill::Platform::CaptureFault;
+  p.inputs = {"USB synth"};
+  p.capture_info = {44100, 2, "Exact USB synth"};
+  auto feed = [&](size_t n) {
+    for (size_t i = 0; i < n; ++i) p.capture_feed.insert(p.capture_feed.end(), {0.2f, -0.1f});
+  };
+  twill::Recorder r(p);
+  std::string error;
+  r.monitor = true;  // stale flag from the previous source is never restored by open()
+  CHECK(r.open("USB synth", error));
+  CHECK(r.input_name() == "Exact USB synth" && r.rate() == 44100 && r.input_channels() == 2);
+  CHECK(!r.monitor && !p.monitor_on);
+  r.channel = twill::Recorder::kStereo;
+  feed(10);  // old, unpolled Ready frames aren't added to a new take
+  r.start(false);
+  CHECK(r.state() == State::Recording && r.take_frames() == 0);
+  feed(40);
+  r.monitor = true;
+  r.tick();
+  CHECK(r.take_frames() == 40 && p.monitor_on);
+  feed(15);
+  r.stop();  // includes the exact healthy unread prefix, even before the next frame tick
+  CHECK(r.state() == State::Review && r.completion() == twill::Recorder::Completion::Manual);
+  CHECK(r.take_frames() == 55 && r.take_channels() == 2 && !p.monitor_on);
+  CHECK(r.take()[0] == 0.2f && r.take()[1] == -0.1f);
+  p.health.fault = Fault::Disconnected;
+  r.tick();
+  CHECK(r.state() == State::Review && !r.wav().empty());
+  r.cancel();
+  CHECK(r.state() == State::Failed && p.capture_opened == "(closed)" && r.wav().empty());
+
+  CHECK(r.open(r.requested_input(), error));  // explicitly retry exactly the named source
+  CHECK(r.requested_input() == "USB synth" && !r.monitor && !p.monitor_on);
+  r.start(false);
+  feed(24);
+  r.tick();
+  feed(12);
+  p.during_read = Fault::Overflow;
+  p.health.refused_frames = 17;
+  r.stop();
+  CHECK(r.state() == State::Failed && r.take().empty() && r.result().empty() && r.wav().empty());
+  CHECK(r.capture_health().fault == Fault::Overflow && r.capture_health().refused_frames == 17);
+  CHECK(r.failure_reason().find("discarded") != std::string::npos && !p.monitor_on);
+
+  for (int bad = 0; bad < 2; ++bad) {
+    CHECK(r.open("USB synth", error));
+    r.start(true);
+    p.capture_feed = {bad == 1 ? std::numeric_limits<float>::quiet_NaN() : 0.2f};
+    if (bad == 1) p.capture_feed.push_back(-0.1f);  // complete shape, but nonfinite
+    r.tick();
+    CHECK(r.state() == State::Failed && r.capture_health().fault == Fault::InvalidBlock && r.wav().empty());
+  }
+  p.capture_info.channels = 0;
+  CHECK(!r.open("USB synth", error));
+  CHECK(r.state() == State::Failed && p.capture_opened == "(closed)" && !r.failure_reason().empty());
+}
+
+// The real atomic WAV writer uses the pinned data root. Keep every other fixture file in memory
+// and use a fresh private temporary directory only for actual recorded WAVs.
+struct RecorderUiPlatform : twill::NullPlatform {
+  RecorderUiPlatform() {
+    const char* tmp = std::getenv("TMPDIR");
+    root = std::string(tmp && *tmp ? tmp : "/tmp") + "/twill-device-take-test-XXXXXX";
+    if (::mkdtemp(&root[0])) fd = ::open(root.c_str(), O_DIRECTORY | O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    else root.clear();
+  }
+  ~RecorderUiPlatform() override {
+    if (fd >= 0) {
+      ::unlinkat(fd, "samples/Recorded/Kick Input take.wav", 0);
+      ::unlinkat(fd, "samples/Recorded/Kick Input take 2.wav", 0);
+      ::unlinkat(fd, "samples/Recorded", AT_REMOVEDIR);
+      ::unlinkat(fd, "samples", AT_REMOVEDIR);
+      ::close(fd);
+    }
+    if (!root.empty()) ::rmdir(root.c_str());
+  }
+  int portable_root_fd() const override { return fd; }
+  std::vector<uint8_t> recorded(const char* path) const {
+    std::vector<uint8_t> out;
+    const int file = ::openat(fd, path, O_NOFOLLOW | O_RDONLY | O_CLOEXEC);
+    if (file < 0) return out;
+    uint8_t buf[4096];
+    for (ssize_t got; (got = ::read(file, buf, sizeof buf)) > 0;) out.insert(out.end(), buf, buf + got);
+    ::close(file);
+    return out;
+  }
+  int fd = -1;
+  std::string root;
+};
+
+using RecorderUi = UiDriverFor<RecorderUiPlatform>;
+
+bool finish_device_keep(RecorderUi& ui) {
+  for (int i = 0; i < 2000 && ui.app.capture_saving(); ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    ui.step(0);
+  }
+  return !ui.app.capture_saving() && !ui.app.instrument().recorder_open();
+}
+
+// The recorder in the sound view: open / choose exact device, threshold and trim, then explicitly
+// keep and assign. The authentic file and one-step edit are audited separately.
 void test_ui_recorder() {
-  UiDriver ui;
+  RecorderUi ui;
+  CHECK(ui.platform.portable_root_fd() >= 0);
+  if (ui.platform.portable_root_fd() < 0) return;
   ui.platform.inputs = {"Test mic", "USB Synth"};
+  ui.app.set_setting("rec.monitor", "on"); // preexisting preference is ignored for safety
   ui.app.show(twill::App::View::Instrument);
   ui.step(0);
   for (int i = 0; i < 3; ++i) ui.tap(twill::kRight);  // Kick: engine -> sampler
@@ -5381,6 +5518,8 @@ void test_ui_recorder() {
   // The input: the next one, remembered.
   CHECK(iv.find_row("Input") == 0);
   ui.tap(twill::kRight);
+  CHECK(ui.platform.capture_opened == "");  // choosing alone never opens another source
+  ui.tap(twill::kA);
   CHECK(ui.platform.capture_opened == "Test mic");
   CHECK(ui.app.setting("rec.input") == "Test mic");
   ui.tap(twill::kDown);  // Channel: mono, nothing to change
@@ -5391,7 +5530,7 @@ void test_ui_recorder() {
   CHECK(ui.platform.read_file("settings.txt", settings));
   CHECK(std::string(settings.begin(), settings.end()).find("rec.gain=1\n") != std::string::npos);
   ui.tap(twill::kLeft);
-  // Monitoring: off to begin with; on (at the gain) and off again, remembered.
+  // Monitoring: off on open, changed only by explicit input for this open session.
   ui.step(0);
   CHECK(!ui.platform.monitor_on);
   ui.tap(twill::kDown);  // Monitor
@@ -5400,9 +5539,9 @@ void test_ui_recorder() {
   ui.step(0);
   CHECK(ui.platform.monitor_on && ui.app.setting("rec.monitor") == "on");
   CHECK(std::fabs(ui.platform.monitor_gain - 1.0f) < 1e-4f);
-  ui.tap(twill::kRight);
+  ui.tap(twill::kLeft);
   ui.step(0);
-  CHECK(!ui.platform.monitor_on && ui.app.setting("rec.monitor") == "off");
+  CHECK(!ui.platform.monitor_on && ui.app.setting("rec.monitor") == "on");
   ui.tap(twill::kRight);  // on, for the take
   ui.step(0);
   CHECK(ui.platform.monitor_on);
@@ -5423,11 +5562,16 @@ void test_ui_recorder() {
   CHECK(r.state() == twill::Recorder::State::Review);
   ui.step(0);
   CHECK(!ui.platform.monitor_on);  // not over the take's playback
-  ui.tap(twill::kA);  // keep
-  CHECK(!iv.recorder_open());
+  ui.tap(twill::kDown);  // Keep + assign, not the default Keep WAV
+  CHECK(iv.find_row("Keep + assign") == iv.selection());
+  ui.tap(twill::kA);
+  CHECK(finish_device_keep(ui));
   CHECK(ui.platform.capture_opened == "(closed)");
-  const std::string path = "samples/Recorded/Kick rec 1.wav";
-  CHECK(ui.platform.files.count(path) == 1);
+  const std::string path = "samples/Recorded/Kick Input take.wav";
+  const auto wav = ui.platform.recorded(path.c_str());
+  std::string error;
+  auto sample = twill::decode_sample(wav.data(), wav.size(), path, error);
+  CHECK(wav.size() > 44 && sample && sample->frames > 0);
   CHECK(ui.app.project().tracks[0].sampler.sample == path);
   ui.app.history().undo();
   CHECK(ui.app.project().tracks[0].sampler.sample == before);
@@ -5436,13 +5580,13 @@ void test_ui_recorder() {
   ui.tap(twill::kA);
   CHECK(iv.recorder_open());
   CHECK(ui.platform.capture_opened == "Test mic");  // remembered
+  CHECK(!ui.platform.monitor_on && !iv.recorder()->monitor);
   ui.app.show(twill::App::View::Mixer);
   ui.step(0);
   CHECK(!iv.recorder_open() && ui.platform.capture_opened == "(closed)");
 }
 
-// An input that won't open (on a handheld, one the sound system holds): the recorder opens the
-// default instead and forgets it, and choosing inputs passes over it.
+// An unavailable remembered input stays explicit; enumerate, select, then confirm a working input.
 void test_ui_recorder_bad_input() {
   UiDriver ui;
   ui.platform.inputs = {"Held codec", "USB Synth"};
@@ -5457,16 +5601,21 @@ void test_ui_recorder_bad_input() {
   while (iv.selection() != rec) ui.tap(twill::kDown);
   ui.tap(twill::kA);
   CHECK(iv.recorder_open());
-  CHECK(ui.platform.capture_opened == "");
-  CHECK(ui.app.setting("rec.input").empty());
-  ui.tap(twill::kRight);  // past the one that won't open
+  CHECK(iv.recorder()->state() == twill::Recorder::State::Failed);
+  CHECK(ui.platform.capture_opened == "(closed)");
+  CHECK(ui.app.setting("rec.input") == "Held codec" && iv.find_row("Input unavailable") >= 0);
+  ui.tap(twill::kRight);  // choose USB, but no active input until explicit confirmation
+  CHECK(ui.platform.capture_opened == "(closed)");
+  ui.tap(twill::kA);
   CHECK(iv.recorder_open());
+  CHECK(iv.recorder()->state() == twill::Recorder::State::Ready);
   CHECK(ui.platform.capture_opened == "USB Synth");
   CHECK(ui.app.setting("rec.input") == "USB Synth");
-  ui.tap(twill::kLeft);  // back past it again, to the default
-  CHECK(ui.platform.capture_opened == "");
-  ui.tap(twill::kLeft);
+  ui.tap(twill::kLeft);  // choosing a refused input does not secretly select default
   CHECK(ui.platform.capture_opened == "USB Synth");
+  ui.tap(twill::kA);
+  CHECK(iv.recorder()->state() == twill::Recorder::State::Failed);
+  CHECK(ui.platform.capture_opened == "(closed)" && ui.app.setting("rec.input") == "USB Synth");
 }
 
 // A handheld whose own inputs are all held by its sound system lists none, and still records
@@ -5474,6 +5623,7 @@ void test_ui_recorder_bad_input() {
 void test_ui_recorder_default_only() {
   UiDriver ui;
   ui.platform.default_input = true;
+  ui.platform.refuse = "Held codec";
   ui.app.set_setting("rec.input", "Held codec");  // remembered, not listed now
   ui.app.show(twill::App::View::Instrument);
   ui.step(0);
@@ -5484,6 +5634,10 @@ void test_ui_recorder_default_only() {
   while (iv.selection() != rec) ui.tap(twill::kDown);
   ui.tap(twill::kA);
   CHECK(iv.recorder_open());
+  CHECK(iv.recorder()->state() == twill::Recorder::State::Failed);
+  CHECK(ui.platform.capture_opened == "(closed)");
+  ui.tap(twill::kRight);  // explicitly select System default
+  ui.tap(twill::kA);
   CHECK(ui.platform.capture_opened == "");
   CHECK(iv.find_row("Input") == 0);
   ui.tap(twill::kRight);  // nothing else to choose
@@ -5538,8 +5692,7 @@ void test_ui_no_sound_said() {
   CHECK(fine.app.audio_ok() && fine.app.message_text() != twill::App::kNoSoundMessage);
 }
 
-// A default with nothing to record from (sndstation on the Brick Pro: ALSA's default is the
-// built-in codec, which has no capture device): the recorder opens the first input that works.
+// A default with nothing to record from: do not open the first alternative until explicitly chosen.
 void test_ui_recorder_default_fails() {
   UiDriver ui;
   ui.platform.inputs = {"Felucca"};
@@ -5552,22 +5705,33 @@ void test_ui_recorder_default_fails() {
   while (iv.selection() != rec) ui.tap(twill::kDown);
   ui.tap(twill::kA);
   CHECK(iv.recorder_open());
+  CHECK(iv.recorder()->state() == twill::Recorder::State::Failed);
+  CHECK(ui.platform.capture_opened == "(closed)");
+  ui.tap(twill::kRight);
+  CHECK(ui.platform.capture_opened == "(closed)");
+  ui.tap(twill::kA);
   CHECK(ui.platform.capture_opened == "Felucca");
   CHECK(ui.app.setting("rec.input") == "Felucca");
-  ui.tap(twill::kRight);  // the default won't open: still the Felucca
-  CHECK(iv.recorder_open() && ui.platform.capture_opened == "Felucca");
+  ui.tap(twill::kRight);  // choose default without touching current input
+  CHECK(ui.platform.capture_opened == "Felucca");
+  ui.tap(twill::kA);
+  CHECK(iv.recorder_open() && iv.recorder()->state() == twill::Recorder::State::Failed);
+  CHECK(ui.platform.capture_opened == "(closed)" && ui.app.setting("rec.input") == "Felucca");
 }
 
 // The recorder with the pointer: the picture is one big button (record, stop), and the rows act
 // as the settings do: Keep, pressed when selected.
 void test_ui_recorder_pointer() {
-  UiDriver ui;
+  RecorderUi ui;
+  CHECK(ui.platform.portable_root_fd() >= 0);
+  if (ui.platform.portable_root_fd() < 0) return;
   ui.platform.inputs = {"Test mic"};
   ui.app.set_setting("rec.start", "press");
   ui.app.show(twill::App::View::Instrument);
   ui.step(0);
   for (int i = 0; i < 3; ++i) ui.tap(twill::kRight);
   twill::InstrumentView& iv = ui.app.instrument();
+  const std::string before = ui.app.project().tracks[0].sampler.sample;
   const int rec = iv.find_row("Record");
   ui.click(iv.row_rect(rec));
   ui.pause();
@@ -5581,14 +5745,19 @@ void test_ui_recorder_pointer() {
   ui.pause();
   ui.click(iv.picture_rect());
   CHECK(iv.recorder()->state() == twill::Recorder::State::Review);
-  const int keep = iv.find_row("Keep");
-  CHECK(keep > 0);
+  const int keep = iv.find_row("Keep WAV");
+  CHECK(keep >= 0);
+  if (keep < 0) return;
   ui.pause();
   ui.click(iv.row_rect(keep));
   ui.pause();
-  ui.click(iv.row_rect(keep));
-  CHECK(!iv.recorder_open());
-  CHECK(ui.app.project().tracks[0].sampler.sample == "samples/Recorded/Kick rec 1.wav");
+  if (iv.recorder_open() && !ui.app.capture_saving()) ui.click(iv.row_rect(keep));
+  CHECK(finish_device_keep(ui));
+  CHECK(ui.app.project().tracks[0].sampler.sample == before);  // Keep WAV is not Keep + assign
+  const auto wav = ui.platform.recorded("samples/Recorded/Kick Input take.wav");
+  std::string error;
+  auto sample = twill::decode_sample(wav.data(), wav.size(), "pointer take", error);
+  CHECK(wav.size() > 44 && sample && sample->frames > 0);
 }
 
 // The speakers card: recording from a mic while the song plays asks once; B stops the song.
@@ -6301,6 +6470,7 @@ int main(int argc, char** argv) {
       {"ui_pointer_mixer", test_ui_pointer_mixer},
       {"ui_pointer_sound", test_ui_pointer_sound},
       {"recorder", test_recorder},
+      {"recorder_device_faults", test_recorder_device_faults},
       {"resampler", test_resampler},
       {"output_at_44k", test_output_at_44k},
       {"recorder_stereo", test_recorder_stereo},

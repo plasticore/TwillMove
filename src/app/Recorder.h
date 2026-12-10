@@ -12,13 +12,14 @@ namespace twill {
 
 class Recorder {
  public:
-  enum class State { Closed, Ready, Listening, Recording, Review };
+  enum class State { Closed, Ready, Listening, Recording, Review, Failed };
+  enum class Completion { None, Manual, Limit };
 
   explicit Recorder(Platform& p) : p_(p) {}
   ~Recorder() { close(); }
 
-  // Opens an input (empty: the system's default) and shows its level: Ready. False, with `error`
-  // set, if it can't.
+  // Explicitly opens this input (empty: the system default), never another one. A failed open
+  // and a failed take both have State::Failed and no savable PCM; only explicit open retries.
   bool open(const std::string& input, std::string& error);
   void close();
   // Each frame: takes in what the input heard since.
@@ -28,11 +29,16 @@ class Recorder {
   void start(bool on_sound);
   // Recording: stops, and the take is ready to keep (Review); back to Ready if nothing was heard.
   void stop();
-  // Back to Ready, dropping whatever was waiting or recorded.
+  // Back to Ready, dropping the current take, or Failed if this source has since disconnected.
   void cancel();
 
   State state() const { return state_; }
-  bool open() const { return state_ != State::Closed; }
+  bool open() const { return state_ != State::Closed && state_ != State::Failed; }
+  Completion completion() const { return completion_; }
+  const std::string& failure_reason() const { return failure_reason_; }
+  const std::string& input_name() const { return info_.name; }
+  const std::string& requested_input() const { return requested_input_; }
+  Platform::CaptureHealth capture_health() const { return health_; }
   int rate() const { return info_.sample_rate; }
   int input_channels() const { return info_.channels; }
 
@@ -67,12 +73,22 @@ class Recorder {
   static constexpr float kMinGainDb = -12, kMaxGainDb = 36;
 
  private:
+  bool read_input();
   void take_in(const float* frames, size_t count);
+  void begin_recording();
+  void finish(Completion how);
+  void reset_take();
+  void tear_down_input();
+  void input_failed(Platform::CaptureFault fault);
   void find_keep();
 
   Platform& p_;
   State state_ = State::Closed;
+  Completion completion_ = Completion::None;
   Platform::CaptureInfo info_;
+  Platform::CaptureHealth health_;
+  std::string requested_input_, failure_reason_;
+  bool input_live_ = false;
   std::vector<float> in_;     // from the input, interleaved
   std::vector<float> take_;   // interleaved take_ch_, gain applied
   int take_ch_ = 1;           // 1, or 2 for a stereo take (fixed when it starts)

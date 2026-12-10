@@ -1,5 +1,6 @@
 #include "app/App.h"
 #include "app/AppPortable.h"
+#include "app/AppCapture.h"
 
 #include <algorithm>
 #include <cctype>
@@ -136,6 +137,10 @@ bool App::open_audio() {
 
 void App::set_safe_audio(bool on) {
   if (on == safe_audio() && audio_pref_ >= 0) return;
+  if ((capture_ && capture_->take) || (instrument_ && instrument_->recorder_open())) {
+    message("Finish or discard recording before changing the audio device", 4);
+    return;
+  }
   const bool reopen = on != safe_audio();
   audio_pref_ = on ? 1 : 0;
   save_settings();
@@ -153,6 +158,7 @@ std::string App::audio_buffer_text() const {
 }
 
 void App::stop() {
+  shutdown_capture();
   cancel_portable_open();
   finish_portable();  // a requested save isn't abandoned on shutdown
   clear_arp();
@@ -795,6 +801,11 @@ void App::open_controls() {
       {"Y", "listen"},
       {"X", "FX / selected insert"},
       {"L1 + X", "routing / bus insert"},
+      {"L1 + Y", "Music capture"},
+      {"MUSIC CAPTURE", ""},
+      {"A", "selected capture action"},
+      {"B or X", "hide, keep recording"},
+      {"Start", "transport only"},
       {"INSERT EFFECT", ""},
       {"Up / Down", "choose"},
       {"Left / Right", "change"},
@@ -1004,6 +1015,7 @@ void App::install_song_grid(const SessionFileLayout& saved) {
 }
 
 void App::replace_project(Project p, const SessionFileLayout& saved, const AppPortableJob* verified) {
+  cancel_capture_for_project();
   if (mixer_) mixer_->forget_project();
   clear_arp();
   song_open_ = false;
@@ -1729,6 +1741,7 @@ void App::step_sound(int track, int step) {
 // --- Inspector ------------------------------------------------------------------------------
 
 void App::open_inspector(std::string title, std::vector<InspectorField> fields, std::string note) {
+  if (music_capture_panel() && title != inspector_title_) stop_capture_preview();
   session_launch_press_ = {};
   session_route_panel_ = false;
   inspector_title_ = std::move(title);
@@ -1751,6 +1764,7 @@ void App::select_inspector_row(int row) {
 }
 
 void App::close_inspector() {
+  if (music_capture_panel()) stop_capture_preview();
   if (!inspector_fields_.empty() && inspector_title_ == "Checking portable project") cancel_portable_open();
   session_route_panel_ = false;
   menu_panel_ = false;
@@ -2038,6 +2052,7 @@ bool App::frame(const InputState& state, Canvas& canvas) {
   }
 
   pump_portable();
+  pump_capture();
   pump_loads();
   // While a preset loads: its progress in the hint bar, a few times a second.
   if (!loader_->idle() && now - load_redraw_us_ >= 150000) {
@@ -2102,7 +2117,8 @@ bool App::frame(const InputState& state, Canvas& canvas) {
           else handle_inspector();
         } else if (song_open_) handle_song();
         else handle_session();
-      } else if (!session_locked()) {
+      } else if (music_capture_panel()) handle_inspector();
+      else if (!session_locked()) {
         if (name_edit_) handle_name_edit();
         else if (inspector_open()) handle_inspector();
         else if (view_ == View::Arrangement) arrangement_->handle_input();
@@ -2113,6 +2129,7 @@ bool App::frame(const InputState& state, Canvas& canvas) {
         // Only these mixer panels stay usable during Session/Song. No clip edits, auditions
         // or transport ownership changes; routing, insert type and bypass remain stopped edits.
         if (mixer_->routing_open() || mixer_->insert_open()) handle_inspector();
+        else if (!inspector_open() && input_.held(kL) && input_.pressed(kY)) open_music_capture();
         else if (!inspector_open() && input_.pressed(kX)) {
           if (input_.held(kL)) mixer_->open_routing();
           else mixer_->open_strip_insert();
@@ -2164,7 +2181,8 @@ bool App::frame(const InputState& state, Canvas& canvas) {
     }
   }
   // Playing music, or played on a MIDI keyboard in the last five minutes: no dimming or sleeping.
-  const bool awake = engine_->playing() || (last_midi_in_us_ && p_.micros() - last_midi_in_us_ < 300000000ull);
+  const bool awake = engine_->playing() || sampling_ || (capture_ && capture_->take) ||
+                     (last_midi_in_us_ && p_.micros() - last_midi_in_us_ < 300000000ull);
   if (awake != awake_) {
     awake_ = awake;
     p_.keep_awake(awake);
@@ -2273,6 +2291,10 @@ void App::do_quit_item() {
   } else if (what == QuitItem::Quit) {
     quit_ = true;
   } else {
+    if ((capture_ && capture_->take) || capture_saving() || instrument_->recorder_open()) {
+      message("Finish or discard the recording before sleeping", 4);
+      return;
+    }
     // Saved first, in case the battery runs out while it sleeps; the song stops.
     if (engine_->playing()) engine_->stop();
     autosave(true);
@@ -2413,6 +2435,7 @@ void App::draw(Canvas& c) {
           else draw_session(c);
         }
         else mixer_->draw(c);
+        if (music_capture_panel()) draw_music_capture(c);
         if (inspector_open()) draw_inspector(c);
         if (name_edit_) draw_name_edit(c);
         if (notice_open()) draw_notice(c);
@@ -2610,6 +2633,8 @@ void App::draw_hint_bar(Canvas& c) {
     if (view_ == View::PianoRoll) hints.push_back({"Up/Down", "notes/lane"});
   } else if (input_.held(kMenu)) {
     hints = {{"release", "settings: theme, tempo, save..."}, {"Start", "quit"}};
+  } else if (music_capture_panel()) {
+    hints = {{"Up/Down", "choose"}, {"A", "action"}, {"B/X", "hide"}, {"Start", "transport"}};
   } else if (view_ == View::Mixer && mixer_->insert_open()) {
     hints = mixer_->insert_hints();
   } else if (inspector_open()) {
@@ -2635,6 +2660,7 @@ void App::draw_hint_bar(Canvas& c) {
     if (view_ == View::Mixer) {
       hints.insert(hints.begin(), {"X", "insert"});
       hints.insert(hints.begin(), {"L1+X", "groups"});
+      hints.insert(hints.begin(), {"L1+Y", "capture"});
     }
   } else {
     hints = view_ == View::Arrangement ? arrangement_->hints()

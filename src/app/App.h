@@ -38,6 +38,7 @@ class InstrumentView;
 class MixerView;
 class PianoRollView;
 class PresetLoader;
+struct AppCaptureState;
 struct AppPortableJob;
 struct AppPortableState;
 
@@ -160,6 +161,21 @@ class App {
   void set_setting(const std::string& key, const std::string& value);
   // A sample being recorded: REC in the top bar, as for recording from MIDI.
   void set_sampling(bool on);
+  struct CaptureTarget {
+    uint64_t project = 0, scope = 0, track_id = 0, source_reset = 0;
+    SamplerMode mode = SamplerMode::Single;
+    int slot = -1;
+    std::string previous, label;
+  };
+  CaptureTarget capture_target(int track, int slot) const;
+  bool capture_target_current(const CaptureTarget& target) const;
+  void open_music_capture(int track = -1, int slot = -1);
+  bool music_capture_panel() const;
+  bool music_capture_claimed() const;
+  bool capture_saving() const;
+  bool save_device_capture(const CaptureTarget& target, std::vector<uint8_t> wav, bool assign);
+  void play_capture_preview(const std::vector<uint8_t>& wav);
+  void stop_capture_preview();
   // Arms or disarms recording from MIDI (the settings panel's "Record from MIDI").
   void toggle_recording();
   // A panel listing every button combination.
@@ -384,6 +400,20 @@ class App {
   void name_portable_copy();
   bool begin_portable_save(const std::string& leaf, bool copy);
   void pump_portable();
+  void pump_capture();
+  void pump_capture_preview();
+  void preview_music_capture();
+  bool capture_has_memory(uint64_t bytes) const;
+  void cancel_capture_for_project();
+  void shutdown_capture();
+  void draw_music_capture(Canvas& c);
+  void refresh_music_capture_panel();
+  void start_music_capture();
+  void stop_music_capture();
+  void discard_music_capture(bool hide = false);
+  void publish_music_capture(bool assign);
+  int capture_target_index(const CaptureTarget& target) const;
+  bool assign_capture(const CaptureTarget& target, const std::string& path, size_t bytes_expected, std::string& reason);
   void accept_portable_open(const std::shared_ptr<AppPortableJob>& job);
   void reset_resource_scope();
   void install_portable_resources(const AppPortableJob& job);
@@ -439,6 +469,7 @@ class App {
 
   Platform& p_;
   std::unique_ptr<AppPortableState> portable_;
+  std::unique_ptr<AppCaptureState> capture_;
   Theme theme_;
   Project project_;
   SessionGrid session_grid_;

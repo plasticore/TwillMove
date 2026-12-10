@@ -3,6 +3,7 @@
 // on send buses, then a three-band EQ.
 // Real-time safe: all memory is allocated up front.
 #pragma once
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <vector>
@@ -20,6 +21,12 @@ class Effects {
   // `bar_beats`: a bar's length in beats, for the delay's longest time.
   void process(const MixSettings& m, float tempo, const float* chorus_in, const float* delay_in,
                const float* reverb_in, float* out, int n, float bar_beats = 4);
+  // An audition in Chorus ages out of its finite ring. Feedback buses can only be
+  // proven clean by bounded scrubbing *after* that processor already sleeps; never wipe a live tail.
+  enum AuditionWet : uint8_t { AuditionDelay = 1, AuditionReverb = 2, AuditionLoFi = 4 };
+  static constexpr int kChorusHistoryFrames = 4096;
+  uint8_t scrub_sleeping_audition_tails(uint8_t dirty) noexcept;
+
   // The master EQ, in place.
   void master_eq(const MixSettings& m, float* io, int n);
   // The master compressor, in place: stereo-linked, 10 ms attack, automatic makeup gain.
@@ -78,6 +85,7 @@ class Effects {
   };
   std::unique_ptr<Reverbs, ReverbsDeleter> reverbs_;
   bool reverb_lofi_ = false;
+  size_t scrub_delay_ = 0, scrub_clean_reverb_ = 0, scrub_lofi_reverb_ = 0;
   std::vector<float> reverb_frames_;
   // EQ.
   Biquad eq_[3];

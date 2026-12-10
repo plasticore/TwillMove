@@ -101,16 +101,31 @@ class Platform {
 
   // Recording (design §6, "Recording samples"): the system's inputs (a built-in mic, USB mics and
   // interfaces), by name; none where the platform can't record (the browser). capture_open opens
-  // one (empty: the system's default) and starts it; what it hears gathers until capture_read takes
-  // it, as interleaved float at the input's own rate and channel count. Only one at a time.
+  // exactly the named input (or the system's default if empty), fixes its frame format and starts
+  // it. Read passes whole interleaved float frames in that negotiated format. Never reopen or switch
+  // a source behind the caller; any known gap or loss invalidates the open session until explicit
+  // close/reopen. Only one input at a time.
   // capture_available: whether there's anything to record from, the default at least (a handheld
   // may list no inputs of its own, since the ones its sound system holds are left out, and still
   // record through the default).
   virtual bool capture_available() { return false; }
   virtual std::vector<std::string> capture_devices() { return {}; }
+  static constexpr int kMinCaptureRate = 8000, kMaxCaptureRate = 96000, kMaxCaptureChannels = 8;
+  static bool valid_capture_format(int rate, int channels) noexcept {
+    return rate >= kMinCaptureRate && rate <= kMaxCaptureRate && channels >= 1 && channels <= kMaxCaptureChannels;
+  }
   struct CaptureInfo {
     int sample_rate = 0;
     int channels = 0;
+    std::string name{};  // actual named device if known (may be "System default")
+  };
+  enum class CaptureFault : uint8_t {
+    None, Overflow, Discontinuity, Disconnected, DeviceError, FormatChanged, InvalidBlock, Stalled
+  };
+  struct CaptureHealth {
+    CaptureFault fault = CaptureFault::None;  // first observed fault, sticky for the open session
+    size_t accepted_frames = 0;              // whole frames published by the producer, since open
+    size_t refused_frames = 0;               // whole frames known refused at the fault; hardware loss may be unknown
   };
   virtual bool capture_open(const std::string& device, CaptureInfo& info, std::string& error) {
     (void)device;
@@ -123,6 +138,9 @@ class Platform {
     (void)out;
     return 0;
   }
+  // Control thread, including immediately before/after a final read. A port capable of exposing
+  // hardware errors must not return healthy after it has detected a gap or disconnection.
+  virtual CaptureHealth capture_health() { return {}; }
   virtual void capture_close() {}
   // Monitoring: the open input played out with the song as it comes in (one channel, or the mix
   // of all at -1, or the first two in stereo at -2, with `gain`, linear), straight from the input's thread to the output's for the

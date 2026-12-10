@@ -38,6 +38,7 @@ class Sdl2Platform : public Platform {
   std::vector<std::string> capture_devices() override;
   bool capture_open(const std::string& device, CaptureInfo& info, std::string& error) override;
   size_t capture_read(std::vector<float>& out) override;
+  CaptureHealth capture_health() override;
   void capture_close() override;
   void capture_monitor(bool on, int channel, float gain) override;
 
@@ -101,11 +102,16 @@ class Sdl2Platform : public Platform {
   // monitor set up for an input at `rate` with `channels` (before it starts), what it brings
   // (from its thread: interleaved float, `n` values), and its end. capture_read and
   // capture_monitor then work as for SDL's input.
-  void capture_begin(int rate, int channels);
+  bool capture_begin(int rate, int channels, const std::string& name);
   void take_capture(const float* in, size_t n);
+  // First fault wins; RT-safe from the hardware input callback as well as the UI. Count only
+  // whole frames we know were rejected (a driver sometimes reports loss without a size).
+  void capture_abort(CaptureFault fault, size_t refused_frames = 0) noexcept;
   void capture_end();
   bool capture_allowed() const;
   int capture_channels() const { return capture_info_.channels; }
+  int capture_rate() const { return capture_info_.sample_rate; }
+  static constexpr size_t kCaptureRingFrames = 65536;  // 1.36 s at 48 kHz; 2 MiB at 8 channels
 
   const char* name_ = "SDL2";
   bool handheld_ = false;
@@ -114,9 +120,6 @@ class Sdl2Platform : public Platform {
  private:
   static void sdl_audio_callback(void* user, Uint8* stream, int len);
   static void sdl_capture_callback(void* user, Uint8* stream, int len);
-  std::string alsa_plughw_for(const std::string& listed) const;
-  SDL_AudioDeviceID open_capture_device(const std::string& device, const SDL_AudioSpec& want, SDL_AudioSpec& have,
-                                        int allow, std::string* used) const;
   void open_controller(int device_index);
   SDL_Joystick* active_joystick() const;
   void close_controller();
@@ -153,16 +156,18 @@ class Sdl2Platform : public Platform {
   AudioCallback audio_cb_ = nullptr;
   void* audio_user_ = nullptr;
 
-  // Recording: the input's audio thread writes into the ring, the app's thread reads from it
-  // (one writer, one reader); what doesn't fit is dropped.
+  // Recording: input thread publishes complete frame batches; the app is the only reader.
+  // No overwrite, partial batch or recovery once the session reports a fault.
   SDL_AudioDeviceID capture_dev_ = 0;
   CaptureInfo capture_info_;
   std::vector<float> capture_ring_;
-  std::atomic<size_t> capture_write_{0}, capture_read_{0};
-  std::string capture_name_;  // the input open now ("" for the default)
+  std::atomic<size_t> capture_write_{0}, capture_read_{0};  // absolute frame ordinals since open
+  std::atomic<size_t> capture_refused_{0};
+  std::atomic<CaptureFault> capture_fault_{CaptureFault::None};
   std::atomic<bool> capture_live_{false};
+  std::atomic<uint64_t> capture_progress_us_{0};  // producer time, not when UI last drained
   int presented_ = 0;  // frames shown, for the log (the first two)
-  std::unique_ptr<class AlsaCapture> alsa_in_;  // handhelds: an input read from the card itself  // an input is open (SDL's or a subclass's)
+  std::unique_ptr<class AlsaCapture> alsa_in_;  // handhelds: a named input read from the card itself
   std::atomic<int> monitor_in_rate_{48000};  // the input's rate, for monitoring at the output's
   bool capture_s16_ = false;          // the input comes as 16-bit (handhelds), converted here
   std::vector<float> capture_conv_;   // the input's thread's: a 16-bit block as float
@@ -170,6 +175,7 @@ class Sdl2Platform : public Platform {
   // output thread mixes it in. The settings are the app's, read by the input thread.
   std::vector<float> monitor_ring_;
   std::atomic<size_t> monitor_write_{0}, monitor_read_{0};
+  std::atomic<size_t> monitor_begin_{0};  // anything before the last explicit enable is stale
   std::atomic<bool> monitor_on_{false};
   std::atomic<int> monitor_channel_{0};
   std::atomic<float> monitor_gain_{1.0f};
@@ -183,8 +189,6 @@ class Sdl2Platform : public Platform {
   int monitor_logged_[3] = {0, 0, 0};
   uint64_t monitor_logged_us_ = 0;
   [[maybe_unused]] bool capture_rt_tried_ = false;  // the input's thread asked for real-time scheduling (Linux handhelds)
-  // Handhelds: the inputs SDL lists, and of those, the ones that opened when tried.
-  std::vector<std::string> capture_listed_, capture_usable_;
 
   SDL_Joystick* joystick_ = nullptr;  // borrowed from controller_ if SDL has a mapping
   SDL_GameController* controller_ = nullptr;

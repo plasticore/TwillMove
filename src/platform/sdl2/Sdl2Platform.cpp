@@ -32,6 +32,8 @@ namespace twill {
 
 namespace {
 
+constexpr uint64_t kCaptureStallUs = 2000000;
+
 // The web build keeps its files in the browser's IndexedDB, mounted at /twill-move (web/pre.js). A
 // write lands in memory; this copies it to IndexedDB (web/pre.js runs one copy at a time).
 void persist() {
@@ -591,6 +593,10 @@ void Sdl2Platform::poll_input(InputState& out) {
   const auto previous_sticks = stick_instance_;
   SDL_Event e;
   while (SDL_PollEvent(&e)) {
+    // An audio removal carries an open SDL device ID, not its enumerated index. Don't confuse
+    // unplugging another input (or an output) with the one currently being recorded.
+    if (e.type == SDL_AUDIODEVICEREMOVED && e.adevice.iscapture && capture_dev_ && e.adevice.which == capture_dev_)
+      capture_abort(CaptureFault::Disconnected);
     if (take_event(e)) {
       // A platform SDK (sndstation) may own all pad handles itself, so we cannot identify its
       // active handle here. Don't let its previous notes survive a device topology change.
@@ -861,111 +867,15 @@ bool Sdl2Platform::capture_allowed() const {
 
 bool Sdl2Platform::capture_available() { return capture_allowed() && SDL_GetNumAudioDevices(1) != 0; }  // -1: can't tell, so maybe
 
-// On a handheld SDL may list the sound cards themselves (KNULLI: ALSA's), which the sound system
-// (PipeWire) holds, so they never open and only the default (through PipeWire) does. Each is tried
-// once, and those that won't open are left out, until the list changes.
-// Under ALSA, SDL opens a listed input through the card's "default:" device, which for a USB card
-// goes through dsnoop (for sharing the input), and that overran and lost bits of the sound on the
-// Brick Pro under sndstation: short clicks in the take and in the monitoring. The card's plain
-// device with conversions (plughw) is clean, so a listed input is opened as that: SDL takes
-// AUDIODEV for its default input. Its name is "<card>, <device>", from the kernel's own list.
-// Empty if it's not an ALSA card's input (or not Linux).
-std::string Sdl2Platform::alsa_plughw_for(const std::string& listed) const {
-#ifdef __linux__
-  const char* driver = SDL_GetCurrentAudioDriver();
-  if (listed.empty() || !driver || std::strcmp(driver, "alsa") != 0) return std::string();
-  FILE* f = std::fopen("/proc/asound/cards", "r");
-  if (!f) return std::string();
-  char line[512];
-  std::string found;
-  while (found.empty() && std::fgets(line, sizeof line, f)) {
-    // " 2 [Felucca        ]: USB-Audio - Felucca"
-    int num = -1;
-    char id[64] = {0};
-    if (std::sscanf(line, " %d [%63[^] ]", &num, id) != 2) continue;
-    const char* dash = std::strstr(line, " - ");
-    if (!dash) continue;
-    std::string card_name = dash + 3;
-    while (!card_name.empty() && (card_name.back() == '\n' || card_name.back() == ' ')) card_name.pop_back();
-    for (int dev = 0; dev < 32 && found.empty(); ++dev) {
-      char path[96];
-      std::snprintf(path, sizeof path, "/proc/asound/card%d/pcm%dc/info", num, dev);
-      FILE* info = std::fopen(path, "r");
-      if (!info) continue;
-      char l2[256];
-      while (std::fgets(l2, sizeof l2, info)) {
-        if (std::strncmp(l2, "name: ", 6) != 0) continue;
-        std::string pcm = l2 + 6;
-        while (!pcm.empty() && (pcm.back() == '\n' || pcm.back() == ' ')) pcm.pop_back();
-        if (card_name + ", " + pcm == listed) found = "plughw:CARD=" + std::string(id) + ",DEV=" + std::to_string(dev);
-        break;
-      }
-      std::fclose(info);
-    }
-  }
-  std::fclose(f);
-  return found;
-#else
-  (void)listed;
-  return std::string();
-#endif
-}
-
-// Opens an input by its listed name (empty: the default), as plughw where it's an ALSA card's.
-SDL_AudioDeviceID Sdl2Platform::open_capture_device(const std::string& device, const SDL_AudioSpec& want,
-                                                    SDL_AudioSpec& have, int allow, std::string* used) const {
-  const std::string pcm = alsa_plughw_for(device);
-  if (used) *used = pcm.empty() ? (device.empty() ? std::string("default") : device) : pcm;
-  if (pcm.empty()) return SDL_OpenAudioDevice(device.empty() ? nullptr : device.c_str(), 1, &want, &have, allow);
-  const char* was = std::getenv("AUDIODEV");
-  const std::string keep = was ? was : "";
-  setenv("AUDIODEV", pcm.c_str(), 1);
-  const SDL_AudioDeviceID id = SDL_OpenAudioDevice(nullptr, 1, &want, &have, allow);
-  if (was) setenv("AUDIODEV", keep.c_str(), 1);
-  else unsetenv("AUDIODEV");
-  return id;
-}
-
 std::vector<std::string> Sdl2Platform::capture_devices() {
   std::vector<std::string> out;
   if (!capture_allowed()) return out;
+  // Enumeration is not permission to open every input. A listed source may be unavailable;
+  // report that on explicit selection, instead of probing mics or silently selecting another.
   const int n = SDL_GetNumAudioDevices(1);
   for (int i = 0; i < n; ++i)
     if (const char* name = SDL_GetAudioDeviceName(i, 1)) out.push_back(name);
-  if (!handheld_) return out;
-  if (out == capture_listed_) return capture_usable_;
-  capture_listed_ = out;
-  capture_usable_.clear();
-  for (const std::string& d : out) {
-    if (capture_live_ && d == capture_name_) {  // open now, so it opens
-      capture_usable_.push_back(d);
-      continue;
-    }
-    // A card's own input, as it would be opened (AlsaCapture); else through SDL.
-    const std::string hw = AlsaCapture::device_for(d);
-    if (!hw.empty()) {
-      AlsaCapture test;
-      std::string err;
-      if (test.open(hw, 48000, err)) {
-        test.close();
-        capture_usable_.push_back(d);
-        continue;
-      }
-    }
-    SDL_AudioSpec want{}, have{};
-    want.freq = 48000;
-    want.format = AUDIO_F32SYS;
-    want.channels = 2;
-    want.samples = 512;
-    const SDL_AudioDeviceID id = open_capture_device(d, want, have, SDL_AUDIO_ALLOW_CHANNELS_CHANGE, nullptr);
-    if (id) {
-      SDL_CloseAudioDevice(id);
-      capture_usable_.push_back(d);
-    } else {
-      log("capture: leaving out \"%s\": %s", d.c_str(), SDL_GetError());
-    }
-  }
-  return capture_usable_;
+  return out;
 }
 
 #ifdef __linux__
@@ -976,18 +886,23 @@ bool set_real_time(bool on, int priority = 70);
 
 void Sdl2Platform::sdl_capture_callback(void* user, Uint8* stream, int len) {
   auto* self = static_cast<Sdl2Platform*>(user);
+  if (len == 0 || !self->capture_live_.load(std::memory_order_acquire) ||
+      self->capture_fault_.load(std::memory_order_acquire) != CaptureFault::None) return;
+  const size_t ch = size_t(self->capture_info_.channels);
+  const size_t frame_bytes = ch * (self->capture_s16_ ? sizeof(int16_t) : sizeof(float));
+  if (len < 0 || !stream || size_t(len) % frame_bytes) {
+    self->capture_abort(CaptureFault::InvalidBlock, len > 0 ? size_t(len) / frame_bytes : 0);
+    return;
+  }
   if (self->capture_s16_) {  // to float, a block at a time through the space set aside
     const int16_t* s = reinterpret_cast<const int16_t*>(stream);
-    size_t count = size_t(len) / sizeof(int16_t);
-    while (count > 0) {
-      const size_t chunk = std::min(count, self->capture_conv_.size()) / size_t(std::max(1, self->capture_info_.channels)) *
-                           size_t(std::max(1, self->capture_info_.channels));
-      if (chunk == 0) break;
-      for (size_t i = 0; i < chunk; ++i) self->capture_conv_[i] = float(s[i]) * (1.0f / 32768.0f);
-      self->take_capture(self->capture_conv_.data(), chunk);
-      s += chunk;
-      count -= chunk;
+    const size_t count = size_t(len) / sizeof(int16_t);
+    if (count > self->capture_conv_.size()) {
+      self->capture_abort(CaptureFault::InvalidBlock, count / ch);
+      return;
     }
+    for (size_t i = 0; i < count; ++i) self->capture_conv_[i] = float(s[i]) * (1.0f / 32768.0f);
+    self->take_capture(self->capture_conv_.data(), count);
     return;
   }
   self->take_capture(reinterpret_cast<const float*>(stream), size_t(len) / sizeof(float));
@@ -996,6 +911,8 @@ void Sdl2Platform::sdl_capture_callback(void* user, Uint8* stream, int len) {
 // The input's thread: interleaved float, `n` values, into the app's ring and the monitor's.
 void Sdl2Platform::take_capture(const float* in, size_t n) {
   Sdl2Platform* self = this;
+  if (!self->capture_live_.load(std::memory_order_acquire) || n == 0 ||
+      self->capture_fault_.load(std::memory_order_acquire) != CaptureFault::None) return;
 #ifdef __linux__
   // Handhelds: the input's thread at real-time priority as the output's is, so it isn't held off
   // while monitoring (a late input block is a gap in what's heard).
@@ -1004,15 +921,35 @@ void Sdl2Platform::take_capture(const float* in, size_t n) {
     set_real_time(true);
   }
 #endif
-  const size_t cap = self->capture_ring_.size();
-  size_t w = self->capture_write_.load(std::memory_order_relaxed);
+  constexpr size_t cap = kCaptureRingFrames, mask = cap - 1;
+  const size_t w = self->capture_write_.load(std::memory_order_relaxed);
   const size_t r = self->capture_read_.load(std::memory_order_acquire);
-  // Whole frames only, and only what fits.
-  const size_t ch = size_t(std::max(1, self->capture_info_.channels));
-  size_t room = cap - 1 - (w - r);
-  size_t take = std::min(n, room) / ch * ch;
-  for (size_t i = 0; i < take; ++i) self->capture_ring_[(w + i) % cap] = in[i];
-  self->capture_write_.store(w + take, std::memory_order_release);
+  const size_t ch = size_t(self->capture_info_.channels), frames = n / ch;
+  if (!in || n % ch) {
+    self->capture_abort(CaptureFault::InvalidBlock, frames);
+    return;
+  }
+  if (frames > cap - (w - r)) {
+    // Reject the entire incoming block, never a partial block presented as gap-free audio.
+    self->capture_abort(CaptureFault::Overflow, frames);
+    return;
+  }
+  if (!std::all_of(in, in + n, [](float v) { return std::isfinite(v); })) {
+    self->capture_abort(CaptureFault::InvalidBlock, frames);
+    return;
+  }
+  // Don't mistake stale buffered frames for a healthy running device when the UI was held up,
+  // or resume a take across a long unexplained halt even if no UI poll observed the halt.
+  const uint64_t now = self->micros(), previous = self->capture_progress_us_.load(std::memory_order_relaxed);
+  if (now >= previous && now - previous >= kCaptureStallUs) {
+    self->capture_abort(CaptureFault::Stalled, frames);
+    return;
+  }
+  const size_t at = w & mask, first = std::min(frames, cap - at);
+  std::copy_n(in, first * ch, self->capture_ring_.data() + at * ch);
+  std::copy_n(in + first * ch, (frames - first) * ch, self->capture_ring_.data());
+  self->capture_progress_us_.store(now, std::memory_order_release);
+  self->capture_write_.store(w + frames, std::memory_order_release);
 
   // Monitoring: the channel chosen (or the mono mix, or the first two in stereo), with the gain,
   // as frames of left and right.
@@ -1027,7 +964,7 @@ void Sdl2Platform::take_capture(const float* in, size_t n) {
   const float g = self->monitor_gain_.load(std::memory_order_relaxed);
   size_t mw = self->monitor_write_.load(std::memory_order_relaxed);
   const size_t mr = self->monitor_read_.load(std::memory_order_acquire);
-  const size_t frames = n / ch, fit = std::min(frames, mcap - 1 - (mw - mr));
+  const size_t fit = std::min(frames, mcap - 1 - (mw - mr));
   for (size_t f = 0; f < fit; ++f) {
     const float* fr = in + f * ch;
     float lv, rv;
@@ -1053,7 +990,7 @@ void Sdl2Platform::take_capture(const float* in, size_t n) {
 // the ring fills past the mark, a touch slower when it empties, so it keeps the same small delay.
 void Sdl2Platform::mix_monitor(float* out, int frames) {
   const size_t w = monitor_write_.load(std::memory_order_acquire);
-  if (!monitor_on_.load(std::memory_order_acquire)) {  // whatever is left is old by the time it's on
+  if (!monitor_on_.load(std::memory_order_acquire) || capture_fault_.load(std::memory_order_acquire) != CaptureFault::None) {
     if (monitor_primed_ || monitor_read_.load(std::memory_order_relaxed) != w) monitor_read_.store(w, std::memory_order_release);
     monitor_primed_ = false;
     monitor_pos_ = 0;
@@ -1062,6 +999,15 @@ void Sdl2Platform::mix_monitor(float* out, int frames) {
   const size_t cap = monitor_ring_.size() / 2;  // frames of two
   if (cap < 2) return;
   size_t r = monitor_read_.load(std::memory_order_relaxed);
+  const size_t floor = monitor_begin_.load(std::memory_order_acquire);
+  // Fast off/on or switching source may not have given the output a silent block in between.
+  // Don't replay any monitor data from before the newly enabled source.
+  if (r < floor) {
+    r = std::min(floor, w);
+    monitor_read_.store(r, std::memory_order_release);
+    monitor_primed_ = false;
+    monitor_pos_ = 0;
+  }
   // The input comes at 48 kHz (SDL converts it); an output at another rate (a USB device at
   // 44.1 kHz, through sndstation's own stream) reads it that much faster or slower.
   const int out_rate = audio_info().sample_rate;  // virtual: sndstation keeps its own
@@ -1105,9 +1051,12 @@ void Sdl2Platform::mix_monitor(float* out, int frames) {
 }
 
 void Sdl2Platform::capture_monitor(bool on, int channel, float gain) {
-  on = on && capture_live_.load();
+  on = on && capture_live_.load(std::memory_order_acquire) &&
+       capture_fault_.load(std::memory_order_acquire) == CaptureFault::None;
   monitor_channel_.store(channel, std::memory_order_relaxed);
-  monitor_gain_.store(gain, std::memory_order_relaxed);
+  monitor_gain_.store(std::isfinite(gain) ? std::max(0.f, gain) : 0.f, std::memory_order_relaxed);
+  if (on && !monitor_on_.load(std::memory_order_acquire))
+    monitor_begin_.store(monitor_write_.load(std::memory_order_acquire), std::memory_order_release);
   monitor_on_.store(on, std::memory_order_release);
 }
 
@@ -1117,24 +1066,41 @@ bool Sdl2Platform::capture_open(const std::string& device, CaptureInfo& info, st
     error = "Recording isn't available here";
     return false;
   }
-  // Handhelds: an input chosen by name is read from the card itself (AlsaCapture), not through
-  // SDL, whose way in clicked on the TrimUI Brick; SDL if that won't open (a card the system's
-  // sound server holds).
+  const std::string name = device.empty() ? "System default" : device;
+  if (!device.empty()) {
+    const auto listed = capture_devices();
+    const auto matches = std::count(listed.begin(), listed.end(), device);
+    if (matches == 0) {
+      error = "Can't find " + name;
+      return false;
+    }
+    if (matches > 1) {
+      error = "Several inputs have this name; choose an unambiguous source";
+      return false;
+    }
+  }
+  // Prefer direct ALSA on a handheld for a named physical device; the exact same card's plug
+  // adapter or the explicitly named SDL device are the only fallbacks. Never substitute an
+  // unnamed device or change the process-global AUDIODEV when opening a named input.
   if (handheld_ && !device.empty()) {
     const std::string hw = AlsaCapture::device_for(device);
-    std::string err;
     if (!hw.empty()) {
       if (!alsa_in_) alsa_in_ = std::make_unique<AlsaCapture>();
-      if (alsa_in_->open(hw, 48000, err)) {
-        capture_begin(alsa_in_->rate(), alsa_in_->channels());
-        capture_name_ = device;
-        alsa_in_->start([](void* u, const float* d, size_t n) { static_cast<Sdl2Platform*>(u)->take_capture(d, n); }, this);
-        info = CaptureInfo{alsa_in_->rate(), alsa_in_->channels()};
-        log("capture: \"%s\" (%s, read directly), %s, %d Hz, %d channels, %d frames a period", device.c_str(), hw.c_str(),
-            alsa_in_->format(), alsa_in_->rate(), alsa_in_->channels(), alsa_in_->period());
-        return true;
+      for (const std::string& pcm : {hw, "plug" + hw}) {
+        if (alsa_in_->open(pcm, 48000, error) && capture_begin(alsa_in_->rate(), alsa_in_->channels(), name) &&
+            alsa_in_->start([](void* u, const float* d, size_t n) { static_cast<Sdl2Platform*>(u)->take_capture(d, n); },
+                            [](void* u, CaptureFault fault) { static_cast<Sdl2Platform*>(u)->capture_abort(fault); },
+                            this, error)) {
+          info = capture_info_;
+          log("capture: \"%s\" (%s, read directly), %s, %d Hz, %d channels, %d frames a period", name.c_str(), pcm.c_str(),
+              alsa_in_->format(), alsa_in_->rate(), alsa_in_->channels(), alsa_in_->period());
+          error.clear();
+          return true;
+        }
+        log("capture: %s won't open directly: %s", pcm.c_str(), error.c_str());
+        capture_end();
+        alsa_in_->close();
       }
-      log("capture: %s won't open directly (%s); through SDL", hw.c_str(), err.c_str());
     }
   }
   SDL_AudioSpec want{}, have{};
@@ -1147,56 +1113,93 @@ bool Sdl2Platform::capture_open(const std::string& device, CaptureInfo& info, st
   want.format = capture_s16_ ? AUDIO_S16SYS : AUDIO_F32SYS;
   want.channels = 2;
   want.samples = 512;
-  capture_conv_.assign(size_t(want.samples) * 8 * 4, 0.0f);  // room for SDL's blocks, 8 channels
   want.callback = sdl_capture_callback;
   want.userdata = this;
-  // Ring first: the callback may run as soon as the device opens. Not the input's own rate: 48 kHz
-  // (SDL converts), as the output runs.
-  capture_begin(48000, 2);
-  std::string used;
-  capture_dev_ = open_capture_device(device, want, have, SDL_AUDIO_ALLOW_CHANNELS_CHANGE, &used);
+  // SDL opens paused. Allocate for its actual app-facing format before unpausing; the backend
+  // itself may resample the physical input to the obtained callback rate.
+  capture_dev_ = SDL_OpenAudioDevice(device.empty() ? nullptr : device.c_str(), 1, &want, &have, SDL_AUDIO_ALLOW_CHANNELS_CHANGE);
   if (!capture_dev_) {
-    capture_end();
-    error = std::string("Can't open the input: ") + SDL_GetError();
+    error = "Can't open " + name + ": " + SDL_GetError();
     log("capture: %s", error.c_str());
     return false;
   }
-  SDL_LockAudioDevice(capture_dev_);
-  capture_info_ = CaptureInfo{have.freq, std::max(1, int(have.channels))};
-  SDL_UnlockAudioDevice(capture_dev_);
+  if (have.format != want.format || have.samples == 0 || have.samples > 8192 ||
+      !capture_begin(have.freq, int(have.channels), name)) {
+    error = "Unsupported frame format on " + name;
+    capture_close();
+    return false;
+  }
+  if (capture_s16_) capture_conv_.resize(size_t(have.samples) * size_t(have.channels));
   info = capture_info_;
-  capture_name_ = device;
-  log("capture: \"%s\" (%s), %d Hz, %d channels, %d frames a block", device.empty() ? "default" : device.c_str(),
-      used.c_str(), have.freq, int(have.channels), int(have.samples));
+  log("capture: \"%s\" (SDL), %d Hz, %d channels, %d frames a block", name.c_str(),
+      have.freq, int(have.channels), int(have.samples));
+  error.clear();
   SDL_PauseAudioDevice(capture_dev_, 0);
   return true;
 }
 
-void Sdl2Platform::capture_begin(int rate, int channels) {
-  // Eight seconds of 8 channels.
-  capture_ring_.assign(size_t(48000) * 8 * 8 + 1, 0.0f);
+bool Sdl2Platform::capture_begin(int rate, int channels, const std::string& name) {
+  if (!valid_capture_format(rate, channels)) return false;
+  capture_ring_.assign(kCaptureRingFrames * size_t(channels), 0.f);
   capture_write_ = 0;
   capture_read_ = 0;
-  capture_info_ = CaptureInfo{rate, std::max(1, channels)};
-  monitor_in_rate_ = rate > 0 ? rate : 48000;
+  capture_refused_ = 0;
+  capture_fault_ = CaptureFault::None;
+  capture_progress_us_.store(micros(), std::memory_order_relaxed);
+  capture_rt_tried_ = false;
+  capture_info_ = CaptureInfo{rate, channels, name};
+  monitor_in_rate_ = rate;
   // A second of left and right for monitoring, made once: the output thread may be reading it (it
   // only looks once monitoring is on, which is after this).
   monitor_on_ = false;
+  monitor_burst_ = 0;
   if (monitor_ring_.empty()) monitor_ring_.assign(size_t(48000 + 1) * 2, 0.0f);
-  capture_live_ = true;
+  capture_live_.store(true, std::memory_order_release);
+  return true;
 }
 
 void Sdl2Platform::capture_end() {
-  monitor_on_ = false;
-  capture_live_ = false;
+  monitor_on_.store(false, std::memory_order_release);
+  capture_live_.store(false, std::memory_order_release);
+}
+
+void Sdl2Platform::capture_abort(CaptureFault why, size_t refused_frames) noexcept {
+  if (!capture_live_.load(std::memory_order_acquire)) return;
+  if (refused_frames) capture_refused_.fetch_add(refused_frames, std::memory_order_relaxed);
+  auto expected = CaptureFault::None;
+  capture_fault_.compare_exchange_strong(expected, why, std::memory_order_release, std::memory_order_relaxed);
+  monitor_on_.store(false, std::memory_order_release);
+}
+
+Platform::CaptureHealth Sdl2Platform::capture_health() {
+  using F = CaptureFault;
+  if (capture_live_.load(std::memory_order_acquire) && capture_fault_.load(std::memory_order_acquire) == F::None) {
+    const uint64_t now = micros();
+    const uint64_t progress = capture_progress_us_.load(std::memory_order_acquire);
+    if (capture_dev_ && SDL_GetAudioDeviceStatus(capture_dev_) != SDL_AUDIO_PLAYING) {
+      capture_abort(F::Disconnected);
+    } else if (now >= progress && now - progress >= kCaptureStallUs &&
+               capture_progress_us_.load(std::memory_order_acquire) == progress) {
+      // SDL and some SDK drivers don't expose hardware overrun counts. At least detect a
+      // producer that stopped completely, without padding fake audio or switching sources.
+      capture_abort(F::Stalled);
+    }
+  }
+  const auto fault = capture_fault_.load(std::memory_order_acquire);
+  return CaptureHealth{fault, capture_write_.load(std::memory_order_acquire), capture_refused_.load(std::memory_order_relaxed)};
 }
 
 size_t Sdl2Platform::capture_read(std::vector<float>& out) {
-  if (!capture_live_) return 0;
-  const size_t cap = capture_ring_.size();
+  if (!capture_live_.load(std::memory_order_acquire) || capture_fault_.load(std::memory_order_acquire) != CaptureFault::None) return 0;
   const size_t r = capture_read_.load(std::memory_order_relaxed);
   const size_t w = capture_write_.load(std::memory_order_acquire);
-  for (size_t i = r; i != w; ++i) out.push_back(capture_ring_[i % cap]);
+  const size_t frames = w - r, ch = size_t(capture_info_.channels), at = r & (kCaptureRingFrames - 1);
+  if (frames) {
+    const size_t first = std::min(frames, kCaptureRingFrames - at), previous = out.size();
+    out.resize(previous + frames * ch);
+    std::copy_n(capture_ring_.data() + at * ch, first * ch, out.data() + previous);
+    std::copy_n(capture_ring_.data(), (frames - first) * ch, out.data() + previous + first * ch);
+  }
   capture_read_.store(w, std::memory_order_release);
   // Monitoring's troubles, now and then, for anyone hearing clicks.
   const uint64_t now = micros();
@@ -1208,15 +1211,15 @@ size_t Sdl2Platform::capture_read(std::vector<float>& out) {
       for (int i = 0; i < 3; ++i) monitor_logged_[i] = got[i];
     }
   }
-  return (w - r) / size_t(std::max(1, capture_info_.channels));
+  return frames;
 }
 
 void Sdl2Platform::capture_close() {
+  capture_end();  // silence monitoring immediately, before waiting for either producer
   if (alsa_in_ && alsa_in_->is_open()) {
-    if (alsa_in_->overruns() > 0) log("capture: the input overran %d times (sound lost)", alsa_in_->overruns());
     alsa_in_->close();
+    if (alsa_in_->overruns() > 0) log("capture: the input overran %d times (take invalid)", alsa_in_->overruns());
   }
-  capture_end();
   if (capture_dev_) SDL_CloseAudioDevice(capture_dev_);
   capture_dev_ = 0;
 }
@@ -1353,7 +1356,10 @@ bool Sdl2Platform::remove_file(const char* name) {
 }
 
 uint64_t Sdl2Platform::micros() const {
-  return SDL_GetPerformanceCounter() * 1000000ull / SDL_GetPerformanceFrequency();
+  // Convert whole seconds before multiplying: the raw nanosecond counter would otherwise
+  // overflow every few hours of an always-on handheld, invalidating capture stall timestamps.
+  const uint64_t count = SDL_GetPerformanceCounter(), freq = SDL_GetPerformanceFrequency();
+  return freq ? (count / freq) * 1000000ull + (count % freq) * 1000000ull / freq : 0;
 }
 
 void Sdl2Platform::log(const char* fmt, ...) {

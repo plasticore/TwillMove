@@ -39,6 +39,7 @@ class SndstationPlatform : public Sdl2Platform {
   bool capture_available() override;
   std::vector<std::string> capture_devices() override;
   bool capture_open(const std::string& device, CaptureInfo& info, std::string& error) override;
+  CaptureHealth capture_health() override;
   void capture_close() override;
   int capture_info_channels() const { return capture_channels(); }
 #if TWILL_PLUGINS

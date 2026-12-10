@@ -345,13 +345,18 @@ std::vector<InstrumentView::Row> InstrumentView::rows() {
       };
       sample.reset = [change] { change([](Track& tr) { tr.sampler.sample.clear(); }); };
       out.push_back(sample);
-      if (app.platform().capture_available()) {
+      if (app.platform().capture_available() || !app.setting("rec.input").empty()) {
         Row rec;
         rec.label = "Record";
-        rec.value = [] { return std::string("press A"); };
+        rec.value = [] { return std::string("Device input"); };
         rec.press = [this] { open_recorder(-1); };
         out.push_back(rec);
       }
+      Row music;
+      music.label = "Record music";
+      music.value = [] { return std::string("Pre-master"); };
+      music.press = [&app, track] { app.open_music_capture(track, -1); };
+      out.push_back(music);
       for (ParamId id : {kParamRootNote, kParamFineTune, kParamSampleStart, kParamSampleEnd, kParamLoopMode})
         out.push_back(param_row(id));
       if (t.sampler.loop != LoopMode::Off) {
@@ -387,13 +392,18 @@ std::vector<InstrumentView::Row> InstrumentView::rows() {
       };
       ss.reset = [change, k] { change([k](Track& tr) { tr.sampler.kit[k].sample.clear(); }); };
       out.push_back(ss);
-      if (app.platform().capture_available()) {
+      if (app.platform().capture_available() || !app.setting("rec.input").empty()) {
         Row rec;
         rec.label = "Record into slot";
-        rec.value = [] { return std::string("press A"); };
+        rec.value = [] { return std::string("Device input"); };
         rec.press = [this, k] { open_recorder(k); };
         out.push_back(rec);
       }
+      Row music;
+      music.label = "Record slot music";
+      music.value = [] { return std::string("Pre-master"); };
+      music.press = [&app, track, k] { app.open_music_capture(track, k); };
+      out.push_back(music);
       struct SlotField {
         const char* label;
         float KitSlot::*member;
@@ -792,8 +802,11 @@ std::vector<Hint> InstrumentView::hints() const {
     switch (recorder_->state()) {
       case Recorder::State::Listening: return {{"A", "record now"}, {"B", "cancel"}};
       case Recorder::State::Recording: return {{"A", "stop"}, {"B", "cancel"}};
-      case Recorder::State::Review: return {{"A", "keep"}, {"Y", "play"}, {"B", "again"}, {"X", "discard"}};
-      default: return {{"A", "record"}, {"Up/Down", "choose"}, {"Left/Right", "change"}, {"B", "close"}};
+      case Recorder::State::Review:
+        if (app_.capture_saving()) return {{"B/X", "hide"}};
+        return {{"Up/Down", "choose"}, {"A", "action"}, {"Y", "preview"}, {"B", "again"}, {"X", "discard"}};
+      case Recorder::State::Failed: return {{"Left/Right", "input"}, {"A", "open input"}, {"B/X", "close"}};
+      default: return {{"Up/Down", "choose"}, {"Left/Right", "change"}, {"A", "open / record"}, {"B", "close"}};
     }
   }
   if (browser_open_)
@@ -806,10 +819,13 @@ std::vector<Hint> InstrumentView::hints() const {
 void InstrumentView::tick() {
   if (recorder_open_ && recorder_) {
     // The track it records into is gone or another is shown: put away.
-    if (app_.track() != rec_track_ || rec_track_ >= int(app_.project().tracks.size())) {
+    const int shown_track = app_.track();
+    if (shown_track < 0 || shown_track >= int(app_.project().tracks.size()) ||
+        app_.project().tracks[size_t(shown_track)].mix_track_id != rec_target_.track_id) {
       close_recorder();
       return;
     }
+    rec_track_ = shown_track;
     const size_t had = recorder_->take_frames();
     recorder_->tick();
     // The take's peaks (the louder channel), 10 ms at a time, as it grows.
@@ -829,7 +845,7 @@ void InstrumentView::tick() {
     app_.set_sampling(st == Recorder::State::Recording);
     if (st != rec_drawn_) {
       rec_drawn_ = st;
-      if (st == Recorder::State::Review) sel_ = 0, top_ = 0;
+      if (st == Recorder::State::Review || st == Recorder::State::Failed) sel_ = 0, top_ = 0;
       if (st == Recorder::State::Listening || st == Recorder::State::Recording) sel_ = 5;  // Record now / Stop
       app_.invalidate(app_.content_rect());
     } else if (st != Recorder::State::Review) {
@@ -2094,101 +2110,60 @@ void draw_level_meter(Canvas& c, const App& app, Rect m, float level_db, float p
 
 }  // namespace
 
-std::string InstrumentView::chosen_input() const {
-  const std::string want = app_.setting("rec.input");
-  if (want.empty()) return want;
-  for (const std::string& d : app_.platform().capture_devices())
-    if (d == want) return d;
-  return std::string();  // not there now (unplugged): the system's default
-}
-
 bool InstrumentView::input_is_mic() const {
-  std::string n = chosen_input();
-  if (n.empty()) {
-    const std::vector<std::string> d = app_.platform().capture_devices();
-    n = d.empty() ? std::string("mic") : d.front();
-  }
+  std::string n = recorder_->input_name();
   for (char& ch : n) ch = char(std::tolower(static_cast<unsigned char>(ch)));
-  return n.find("mic") != std::string::npos;
-}
-
-std::string InstrumentView::take_name() const {
-  std::string base;
-  for (char ch : app_.project().tracks[size_t(rec_track_)].name)
-    base += (std::isalnum(static_cast<unsigned char>(ch)) || ch == '-' || ch == '_' || ch == ' ') ? ch : '_';
-  if (base.empty()) base = "Take";
-  std::vector<Platform::DirEntry> have;
-  app_.platform().list_dir("samples/Recorded", have);
-  for (int n = 1;; ++n) {
-    const std::string name = base + " rec " + std::to_string(n);
-    bool taken = false;
-    for (const auto& e : have) taken = taken || e.name == name + ".wav";
-    if (!taken) return name;
-  }
+  return n.find("mic") != std::string::npos || n == "system default" || n.empty();
 }
 
 bool InstrumentView::reopen_input() {
-  std::string err;
-  const std::string want = chosen_input();
-  if (!recorder_->open(want, err)) {
-    // An input that can't be opened (on a handheld, one its sound system holds; or a default with
-    // nothing to record from, as sndstation's built-in codec on the Brick Pro) mustn't keep the
-    // recorder shut: the default, then each input listed, and the one that opens remembered.
-    std::vector<std::string> others{std::string()};
-    for (const std::string& d : app_.platform().capture_devices()) others.push_back(d);
-    std::string opened;
-    bool ok = false;
-    std::string err2;
-    for (const std::string& o : others) {
-      if (o == want) continue;
-      if (recorder_->open(o, err2)) {
-        ok = true;
-        opened = o;
-        break;
-      }
-    }
-    if (!ok) {
-      app_.message(err);
-      close_recorder();
-      return false;
-    }
-    app_.set_setting("rec.input", opened);
-    app_.message("Can't open " + (want.empty() ? std::string("the default input") : want) + ", so " +
-                 (opened.empty() ? std::string("the default") : opened) + ": " + err);
-  }
-  if (recorder_->channel >= recorder_->input_channels()) recorder_->channel = 0;
-  if (recorder_->input_channels() == 1) recorder_->channel = 0;
+  std::string error;
+  recorder_->monitor = false;
   rec_bins_.clear();
+  if (!recorder_->open(rec_choice_, error)) {
+    // Keep this panel and the requested name visible so the next choice is explicit.
+    rec_warning_ = false;
+    rec_drawn_ = recorder_->state();
+    app_.message(error.empty() ? "Could not open the selected input" : error, 4);
+    app_.invalidate_all();
+    return false;
+  }
+  if (recorder_->channel >= recorder_->input_channels() || recorder_->input_channels() == 1)
+    recorder_->channel = 0;
+  app_.set_setting("rec.input", rec_choice_);
+  rec_warning_ = rec_warned_ = false;
+  rec_drawn_ = recorder_->state();
+  app_.invalidate_all();
   return true;
 }
 
 void InstrumentView::open_recorder(int slot) {
+  if (app_.music_capture_claimed() || app_.capture_saving()) {
+    app_.message("Finish or discard the Music take before opening Device Input", 4);
+    return;
+  }
   if (!recorder_) recorder_ = std::make_unique<Recorder>(app_.platform());
   rec_track_ = app_.track();
-  rec_slot_ = slot;
+  rec_target_ = app_.capture_target(rec_track_, slot);
+  if (!rec_target_.track_id) { app_.message("No sampler slot selected"); return; }
+  rec_choice_ = app_.setting("rec.input");
   const std::string gain = app_.setting("rec.gain"), ch = app_.setting("rec.channel");
-  recorder_->gain_db = gain.empty() ? 0 : std::max(Recorder::kMinGainDb, std::min(Recorder::kMaxGainDb, float(std::atof(gain.c_str()))));
+  recorder_->gain_db = gain.empty() ? 0 : std::clamp(float(std::atof(gain.c_str())), Recorder::kMinGainDb, Recorder::kMaxGainDb);
   recorder_->channel = ch.empty() ? 0 : std::max(Recorder::kStereo, std::atoi(ch.c_str()));
   recorder_->normalize = app_.setting("rec.normalize") != "off";
-  recorder_->monitor = app_.setting("rec.monitor") == "on";  // off at first: a mic would howl through speakers
+  recorder_->monitor = false;  // never restore monitoring from any earlier device or session
   saved_sel_ = sel_;
   saved_top_ = top_;
   recorder_open_ = true;
-  // The inputs first, while none is open: a handheld tries each (and leaves out those that won't
-  // open), and the default may be one of them, which, open, would look busy.
-  app_.platform().capture_devices();
-  if (!reopen_input()) return;
   sel_ = top_ = 0;
-  rec_warning_ = false;
-  rec_drawn_ = recorder_->state();
-  app_.invalidate_all();
+  rec_warning_ = rec_warned_ = false;
+  reopen_input();
 }
 
 void InstrumentView::close_recorder() {
   if (!recorder_open_) return;
   if (recorder_) recorder_->close();
-  app_.engine().preview(nullptr);
-  rec_preview_.reset();
+  app_.stop_capture_preview();
   app_.set_sampling(false);
   recorder_open_ = rec_warning_ = false;
   rec_bins_.clear();
@@ -2212,6 +2187,13 @@ std::vector<InstrumentView::Row> InstrumentView::recorder_rows() {
   };
   const Recorder::State st = r.state();
   if (st == Recorder::State::Review) {
+    if (app.capture_saving()) {
+      out.push_back({"Publishing WAV", [] { return std::string("please wait"); }, {}, {}, {}, {}, kParamNone, true});
+      return out;
+    }
+    out.push_back(action("Keep WAV", "press A", [this] { recorder_keep(false); }));
+    out.push_back(action("Keep + assign", "press A", [this] { recorder_keep(true); }));
+    out.push_back(action("Preview", "press Y", [this] { recorder_play(); }));
     Row norm;
     norm.label = "Normalize";
     norm.value = [&r] { return std::string(r.normalize ? "On" : "Off"); };
@@ -2222,12 +2204,6 @@ std::vector<InstrumentView::Row> InstrumentView::recorder_rows() {
     out.push_back(norm);
     char b[64];
     const float rate = float(std::max(1, r.rate()));
-    Row name;
-    name.label = "Name";
-    const std::string n = take_name();
-    name.value = [n] { return n; };
-    name.dim = true;
-    out.push_back(name);
     Row len;
     len.label = "Length";
     std::snprintf(b, sizeof b, "%.2f s", float(r.keep_end() - r.keep_start()) / rate);
@@ -2243,42 +2219,42 @@ std::vector<InstrumentView::Row> InstrumentView::recorder_rows() {
     cut.value = [cs] { return cs; };
     cut.dim = true;
     out.push_back(cut);
-    out.push_back(action("Keep", "press A", [this] { recorder_keep(); }));
-    out.push_back(action("Play", "press Y", [this] { recorder_play(); }));
-    out.push_back(action("Record again", "press B", [&r] { r.cancel(); }));
+    out.push_back(action("Record again", "press B", [this, &r] { app_.stop_capture_preview(); r.cancel(); }));
     out.push_back(action("Discard", "press X", [this] { close_recorder(); }));
     return out;
   }
-  const bool busy = st != Recorder::State::Ready;
-  const std::vector<std::string> inputs = app.platform().capture_devices();
+  const bool healthy = st != Recorder::State::Failed;
+  const bool busy = healthy && st != Recorder::State::Ready;
+  const bool chosen = rec_choice_ != r.requested_input();
   Row input;
   input.label = "Input";
-  input.value = [this] {
-    const std::string n = chosen_input();
-    return n.empty() ? std::string("Default") : n;
+  input.value = [this, chosen] {
+    const std::string name = rec_choice_.empty() ? "System default" : rec_choice_;
+    return chosen ? name + " (A to open)" : name;
   };
-  if (!busy && !inputs.empty())
-    input.adjust = [this, &app, inputs](int step, bool) {
-      // The default, then each input by name.
-      std::vector<std::string> options{""};
-      options.insert(options.end(), inputs.begin(), inputs.end());
-      const auto it = std::find(options.begin(), options.end(), chosen_input());
-      const int at = it == options.end() ? 0 : int(it - options.begin()), n = int(options.size());
-      // The next one that opens: one that won't is passed over (and said so).
-      std::string skipped, err;
-      for (int k = 1; k < n; ++k) {
-        const std::string& o = options[size_t(((at + step * k) % n + n) % n)];
-        if (recorder_->open(o, err)) {
-          app.set_setting("rec.input", o);
-          break;
-        }
-        if (skipped.empty()) skipped = "Can't open " + o + ": " + err;
-      }
-      reopen_input();
-      if (!skipped.empty()) app.message(skipped);
+  if (!busy) {
+    input.adjust = [this](int step, bool) {
+      std::vector<std::string> choices{""};
+      const auto inputs = app_.platform().capture_devices();
+      for (const auto& device : inputs)
+        if (std::find(choices.begin(), choices.end(), device) == choices.end()) choices.push_back(device);
+      if (std::find(choices.begin(), choices.end(), rec_choice_) == choices.end()) choices.push_back(rec_choice_);
+      const int at = int(std::find(choices.begin(), choices.end(), rec_choice_) - choices.begin()), n = int(choices.size());
+      rec_choice_ = choices[size_t((at + step + n) % n)];
     };
+    if (!healthy || chosen) input.press = [this] { reopen_input(); };
+  }
   input.dim = busy;
   out.push_back(input);
+  if (!healthy) {
+    Row status;
+    status.label = "Input unavailable";
+    status.value = [&r] { return r.failure_reason(); };
+    status.dim = true;
+    out.push_back(status);
+    out.push_back(action("Close", "press B", [this] { close_recorder(); }));
+    return out;
+  }
   Row ch;
   ch.label = "Channel";
   ch.value = [&r] {
@@ -2320,13 +2296,11 @@ std::vector<InstrumentView::Row> InstrumentView::recorder_rows() {
   }
   gain.dim = busy;
   out.push_back(gain);
-  Row mon;  // can be changed while recording too
+  Row mon;
   mon.label = "Monitor";
   mon.value = [&r] { return std::string(r.monitor ? "On" : "Off"); };
-  mon.adjust = [&r, &app](int, bool) {
-    r.monitor = !r.monitor;
-    app.set_setting("rec.monitor", r.monitor ? "on" : "off");
-  };
+  if (!busy) mon.adjust = [&r](int step, bool) { r.monitor = step > 0; };
+  mon.dim = busy;
   out.push_back(mon);
   Row start;
   start.label = "Start";
@@ -2349,6 +2323,11 @@ void InstrumentView::recorder_go() {
   Recorder& r = *recorder_;
   switch (r.state()) {
     case Recorder::State::Ready:
+      if (rec_choice_ != r.requested_input()) {
+        sel_ = top_ = 0;
+        app_.message("Press A on Input to open the chosen device", 4);
+        return;
+      }
       // Through the speakers the mic hears the song: said once.
       if (app_.engine().playing() && !rec_warned_ && input_is_mic()) {
         rec_warning_ = rec_warned_ = true;
@@ -2356,7 +2335,7 @@ void InstrumentView::recorder_go() {
         return;
       }
       rec_bins_.clear();
-      app_.engine().preview(nullptr);
+      app_.stop_capture_preview();
       r.start(app_.setting("rec.start") != "press");
       break;
     case Recorder::State::Listening: r.start(false); break;
@@ -2367,43 +2346,23 @@ void InstrumentView::recorder_go() {
 }
 
 void InstrumentView::recorder_play() {
-  const std::vector<uint8_t> wav = recorder_->wav();
-  std::string err;
-  rec_preview_ = decode_sample(wav.data(), wav.size(), "take", err);
-  app_.engine().preview(rec_preview_.get());
+  if (!app_.capture_saving() && recorder_->state() == Recorder::State::Review)
+    app_.play_capture_preview(recorder_->wav());
 }
 
-void InstrumentView::recorder_keep() {
-  const std::vector<uint8_t> wav = recorder_->wav();
-  if (wav.size() <= 44) {
-    app_.message("Nothing to keep");
-    return;
-  }
-  Platform& p = app_.platform();
-  const std::string name = take_name(), path = "samples/Recorded/" + name + ".wav";
-  p.make_dir("samples/Recorded");
-  if (!p.write_file(path.c_str(), wav)) {
-    app_.message("Couldn't save " + name);
-    return;
-  }
-  // Into the track, as if picked in the browser: one undo step, which brings back the old sample.
-  const int track = rec_track_, slot = rec_slot_;
-  Track copy = app_.project().tracks[size_t(track)];
-  std::string logical = path, error;
-  if (!app_.portable_project_name().empty() && !app_.pick_sample_source(path, logical, error)) {
-    app_.message("Take saved in Recorded, not added to project: " + error, 5); return;
-  }
-  if (slot < 0) copy.sampler.sample = logical;
-  else copy.sampler.kit[slot].sample = logical;
-  app_.history().change_track(track, copy);
-  close_recorder();
-  app_.message("Kept " + name);
+void InstrumentView::recorder_keep(bool assign) {
+  if (recorder_->state() == Recorder::State::Review)
+    app_.save_device_capture(rec_target_, recorder_->wav(), assign);
 }
 
 void InstrumentView::recorder_input() {
   const InputTracker& in = app_.input();
   Recorder& r = *recorder_;
   const Rect content = app_.content_rect();
+  if (app_.capture_saving()) {
+    if (in.pressed(kB | kX)) close_recorder();
+    return;
+  }
   if (rec_warning_) {
     if (in.pressed(kA) || in.pressed(kB)) {
       rec_warning_ = false;
@@ -2419,7 +2378,8 @@ void InstrumentView::recorder_input() {
       else if (in.pressed(kB)) r.cancel(), app_.invalidate(content);
       return;
     case Recorder::State::Ready:
-    case Recorder::State::Review: {
+    case Recorder::State::Review:
+    case Recorder::State::Failed: {
       std::vector<Row> list = recorder_rows();
       const int n = int(list.size());
       auto usable = [&](int i) { return !list[size_t(i)].dim; };
@@ -2439,14 +2399,16 @@ void InstrumentView::recorder_input() {
         app_.invalidate(content);
         return;  // the input may have been opened again
       }
-      if (r.state() == Recorder::State::Ready) {
-        if (in.pressed(kA)) row.press && !row.dim ? row.press() : recorder_go();
-        else if (in.pressed(kB) || in.pressed(kX)) close_recorder();
-        else if (in.pressed(kY)) app_.audition(app_.track(), audition_note());
+      if (r.state() == Recorder::State::Ready || r.state() == Recorder::State::Failed) {
+        if (in.pressed(kB | kX)) close_recorder();
+        else if (in.pressed(kA) && row.press && !row.dim) row.press();
+        else if (in.pressed(kA) && r.state() == Recorder::State::Failed) reopen_input();
+        else if (in.pressed(kA)) recorder_go();
+        else if (in.pressed(kY) && r.state() == Recorder::State::Ready) app_.audition(app_.track(), audition_note());
       } else {
-        if (in.pressed(kA)) row.press && !row.dim ? row.press() : recorder_keep();
+        if (in.pressed(kA) && row.press && !row.dim) row.press();
         else if (in.pressed(kY)) recorder_play();
-        else if (in.pressed(kB)) r.cancel(), app_.invalidate(content);
+        else if (in.pressed(kB)) { app_.stop_capture_preview(); r.cancel(); app_.invalidate(content); }
         else if (in.pressed(kX)) close_recorder();
       }
       if (in.pressed(~0u)) app_.invalidate(content);
@@ -2486,13 +2448,18 @@ void InstrumentView::draw_recorder(Canvas& c, const Rect& pic) {
       break;
     }
     case Recorder::State::Review:
-      heading = "KEEP?";
-      sub = r.normalize ? "Trimmed and normalized" : "Trimmed";
+      heading = app_.capture_saving() ? "PUBLISHING WAV" : "REVIEW INPUT";
+      sub = r.completion() == Recorder::Completion::Limit ? "30 s limit. Trimmed take."
+            : r.normalize ? "Trimmed and normalized" : "Trimmed";
+      break;
+    case Recorder::State::Failed:
+      heading = "INPUT UNAVAILABLE";
+      sub = r.failure_reason();
+      heading_col = th.cursor;
       break;
     default:
-      heading = "READY";
-      sub = rec_slot_ < 0 ? "Into " + t.name + ", saved in samples/Recorded"
-                          : "Into " + t.name + ", slot " + std::to_string(rec_slot_ + 1) + ", saved in samples/Recorded";
+      heading = "DEVICE INPUT";
+      sub = r.input_name() + " / " + std::to_string(r.rate()) + " Hz / " + std::to_string(r.input_channels()) + " ch";
       break;
   }
   float x = pic.x + app_.u(16);
@@ -2507,20 +2474,28 @@ void InstrumentView::draw_recorder(Canvas& c, const Rect& pic) {
   c.text(big, x, pic.y + int(app_.u(42)), heading.c_str(), heading_col);
   c.text(sm, pic.x + app_.u(16), pic.y + int(app_.u(64)),
          fit_text(sm, sub, float(pic.w) - app_.u(32)).c_str(), th.text_secondary);
+  if (st == Recorder::State::Review || st == Recorder::State::Recording || st == Recorder::State::Listening) {
+    const std::string detail = r.input_name() + " / " + std::to_string(r.rate()) + " Hz / " +
+                               (r.take_channels() == 2 ? "Stereo" : "Mono");
+    c.text(sm, pic.x + app_.u(16), pic.y + int(app_.u(80)),
+           fit_text(sm, detail, float(pic.w) - app_.u(32)).c_str(), th.text_secondary);
+  }
 
-  // The meter (not in Keep?: nothing comes in that matters), then the waveform.
+  // Meter on the live side and waveform on both sides.
   const Rect meter{pic.x + int(app_.u(16)), pic.y + int(app_.u(84)), pic.w - int(app_.u(32)), int(app_.u(14))};
   Rect wave{pic.x + int(app_.u(16)), pic.y + int(app_.u(128)), pic.w - int(app_.u(32)),
             pic.bottom() - pic.y - int(app_.u(144))};
   if (st == Recorder::State::Review) wave = Rect{wave.x, meter.y, wave.w, wave.bottom() - meter.y};
-  else draw_level_meter(c, app_, meter, r.level_db(), r.peak_db(), col, st == Recorder::State::Listening);
+  else if (st != Recorder::State::Failed)
+    draw_level_meter(c, app_, meter, r.level_db(), r.peak_db(), col, st == Recorder::State::Listening);
   c.fill(wave, th.row_white);
   c.stroke_rect(wave, std::max(1, int(app_.u(1))), th.divider);
   const int mid = wave.y + wave.h / 2;
   c.hline(wave.x, wave.right(), mid, th.grid_beat);
   const int nb = int(rec_bins_.size());
   if (nb == 0 || st == Recorder::State::Ready || st == Recorder::State::Listening) {
-    const char* m = st == Recorder::State::Listening ? "Make a sound"
+    const char* m = st == Recorder::State::Failed ? "Choose Input and press A"
+                    : st == Recorder::State::Listening ? "Make a sound"
                     : app_.setting("rec.start") == "press" ? "Press A to record"
                                                             : "Press A, then make a sound";
     c.text(sm, wave.x + (wave.w - sm.measure(m)) / 2, mid - int(app_.u(8)), m, th.text_secondary);

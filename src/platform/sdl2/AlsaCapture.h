@@ -16,12 +16,15 @@
 #include <thread>
 #include <vector>
 
+#include "platform/Platform.h"
+
 namespace twill {
 
 class AlsaCapture {
  public:
   // Each period read, on the reading thread: interleaved float (-1..1), `n` values. Must not block.
   using Block = void (*)(void* user, const float* data, size_t n);
+  using Fault = void (*)(void* user, Platform::CaptureFault fault);
 
   ~AlsaCapture() { close(); }
 
@@ -29,8 +32,10 @@ class AlsaCapture {
   // channels or one, in the first format it takes of S16, S32, S24 in 4 bytes, S24 in 3. Doesn't
   // start reading. False with `error` set if it can't.
   bool open(const std::string& pcm, int want_rate, std::string& error);
-  // Starts the reading thread (real-time priority where allowed, as the output's).
-  void start(Block block, void* user);
+  // Starts the reading thread (real-time priority where allowed, as the output's). An xrun,
+  // disconnect or other terminal error invokes Fault once and ends this stream; no recovery/retry
+  // behind the caller, since it would conceal missing frames or reopen a different device.
+  bool start(Block block, Fault fault, void* user, std::string& error);
   void close();
 
   bool is_open() const { return pcm_ != nullptr; }
@@ -61,6 +66,7 @@ class AlsaCapture {
   std::vector<uint8_t> raw_;
   std::vector<float> conv_;
   Block block_ = nullptr;
+  Fault fault_ = nullptr;
   void* user_ = nullptr;
   std::atomic<bool> stop_{false};
   std::thread thread_;
