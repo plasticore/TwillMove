@@ -4,6 +4,8 @@
 #include <array>
 #include <cstdint>
 #include <optional>
+#include <string>
+#include <vector>
 
 #include "model/Project.h"
 
@@ -21,11 +23,34 @@ struct SessionSlot {
   bool operator==(const SessionSlot& other) const { return clip == other.clip && stop == other.stop; }
 };
 
+constexpr int kMaxSongSections = 64;
+constexpr int kMaxSongRepeats = 16;
+constexpr int kMaxSongCaptionBytes = 32;
+// Repeating a section extends its span without retriggering. A new section, even one
+// pointing to the same scene, is a new launch. Captions never participate in identity.
+struct SongSection {
+  uint64_t scene = 0;
+  int repeats = 1;
+  std::string caption;
+  bool operator==(const SongSection& other) const {
+    return scene == other.scene && repeats == other.repeats && caption == other.caption;
+  }
+};
+bool valid_song_caption(const std::string& caption);
+struct SongFileSection {
+  int row = -1;  // -1 in a live export means the source scene was replaced; never serialize it
+  int repeats = 1;
+  std::string caption;
+  bool valid() const;
+};
+
 // File-only coordinates are resolved once on load, never reused to address a live track.
 struct SessionFileLayout {
   static constexpr int kRows = 8;
   bool present = false;
   std::array<std::array<SessionSlot, kRows>, kMaxTracks> tracks{};
+  std::vector<SongFileSection> song;
+  bool valid_song(const Project& project) const;
 };
 
 struct SessionGrid {
@@ -42,13 +67,14 @@ struct SessionGrid {
   uint64_t generation = 1;
   std::array<Column, kColumns> columns{};
   std::array<uint64_t, kScenes> scenes{};
+  std::vector<SongSection> song;
 
   void install(Project& project);
   void refresh(Project& project, int playable_tracks);
   void replace_scene(int row);
   void seed(const Project& project);
   SessionFileLayout file_layout(const Project& project) const;
-  void restore_layout(const Project& project, const SessionFileLayout& saved);
+  bool restore_layout(const Project& project, const SessionFileLayout& saved);
   bool set_stop(const Project& project, int scene, int column);
   bool bind(const Project& project, int scene, int column, uint32_t clip);
   bool uses_clip(ClipId clip) const;

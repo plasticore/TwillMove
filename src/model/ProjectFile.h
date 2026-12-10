@@ -6,6 +6,7 @@
 //   PROJ  project settings          TRAK  one per track, in order (with its arrangement)
 //   CLIP  arrangement/library clip; SCLP  standalone Session clip (same payload)
 //   SESS  optional slot layout (file track order + Clip IDs; no live runtime identifiers)
+//   SONG  optional v1 chain: nonempty list of (SESS row, repeats, UTF-8 caption)
 //
 // Every chunk payload starts with its own u16 version. Readers skip chunks they don't know, and
 // ignore bytes past the fields they know at the end of a chunk, so newer files still open in older
@@ -21,6 +22,8 @@ namespace twill {
 
 struct SessionFileLayout;
 std::vector<uint8_t> save_project(const Project& p);
+// An invalid Song layout (e.g. a replaced scene) returns no bytes: don't truncate a
+// previous save. Fix or remove the missing section and try again.
 std::vector<uint8_t> save_project(const Project& p, const SessionFileLayout* session);
 // On failure returns false, leaves `out` untouched and puts a reason in `error`.
 bool load_project(const uint8_t* data, size_t size, Project& out, std::string& error);

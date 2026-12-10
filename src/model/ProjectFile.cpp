@@ -11,6 +11,7 @@ namespace {
 constexpr uint32_t kFormatVersion = 1;
 constexpr uint16_t kProjVersion = 10, kProjVersionWithScaleLock = 11, kProjVersionWithPerformanceMapping = 12;
 constexpr uint16_t kTrakVersion = 14, kClipVersion = 2, kClipVersionWithMutedNotes = 3;
+constexpr uint16_t kSongVersion = 1;
 
 class Writer {
  public:
@@ -65,9 +66,9 @@ class Reader {
   uint32_t u32() { uint32_t v = 0; get(&v, 4); return v; }
   int32_t i32() { int32_t v = 0; get(&v, 4); return v; }
   float f32() { float v = 0; get(&v, 4); return v; }
-  std::string str() {
+  std::string str(size_t limit = 0xffff) {
     uint16_t n = u16();
-    if (!ok_ || pos_ + n > end_) return fail(), std::string();
+    if (!ok_ || n > limit || size_t(n) > end_ - pos_) return fail(), std::string();
     std::string s(reinterpret_cast<const char*>(d_ + pos_), n);
     pos_ += n;
     return s;
@@ -103,6 +104,7 @@ std::vector<uint8_t> save_project(const Project& p) {
 }
 
 std::vector<uint8_t> save_project(const Project& p, const SessionFileLayout* session) {
+  if (session && !session->valid_song(p)) return {};
   Writer w;
   w.tag("TWIL");
   w.u32(kFormatVersion);
@@ -297,6 +299,17 @@ std::vector<uint8_t> save_project(const Project& p, const SessionFileLayout* ses
       }
     }
     w.end_chunk(c);
+    if (!session->song.empty()) {
+      c = w.begin_chunk("SONG");
+      w.u16(kSongVersion);
+      w.u8(uint8_t(session->song.size()));
+      for (const auto& s : session->song) {
+        w.u8(uint8_t(s.row));
+        w.u8(uint8_t(s.repeats));
+        w.str(s.caption);
+      }
+      w.end_chunk(c);
+    }
   }
   return w.take();
 }
@@ -349,6 +362,7 @@ bool load_project(const uint8_t* data, size_t size, Project& out, std::string& e
   SessionFileLayout loaded;
   int layout_tracks = 0;
   bool have_standalone = false;
+  bool have_song = false;
   uint16_t proj_version = 0;
 #if TWILL_PLUGINS
   std::vector<std::pair<size_t, PluginSettings>> plugs;  // PLUG chunks, put on their tracks at the end
@@ -356,11 +370,12 @@ bool load_project(const uint8_t* data, size_t size, Project& out, std::string& e
   while (r.ok() && !r.at_end()) {
     if (!r.tag(tag)) break;
     uint32_t len = r.u32();
-    size_t start = r.pos(), stop = start + len, file_end = r.end();
-    if (!r.ok() || stop > file_end) {
+    const size_t start = r.pos(), file_end = r.end();
+    if (!r.ok() || size_t(len) > file_end - start) {
       error = "project file is truncated";
       return false;
     }
+    const size_t stop = start + len;
     r.set_end(stop);  // fields past a chunk's end read as failures, not as the next chunk
 
     if (std::memcmp(tag, "PROJ", 4) == 0) {
@@ -573,6 +588,42 @@ bool load_project(const uint8_t* data, size_t size, Project& out, std::string& e
         }
         slot.stop = stop_bit != 0;
       }
+    } else if (std::memcmp(tag, "SONG", 4) == 0) {
+      if (!session) {
+        // The Arrangement-only API historically skips SCLP/SESS. Preserve this for
+        // old files, but validate a new chain and its references before projecting it.
+        SessionFileLayout checked;
+        Project projected;
+        if (!load_project(data, size, projected, error, &checked)) return false;
+        auto& clips = projected.clips;
+        clips.erase(std::remove_if(clips.begin(), clips.end(),
+                                  [](const Clip& c) { return c.session_only; }), clips.end());
+        out = std::move(projected);
+        return true;
+      }
+      const uint16_t version = r.u16();
+      const int count = r.u8();
+      if (have_song || version != kSongVersion || count < 1 || count > kMaxSongSections) {
+        error = "invalid or unsupported Song chain";
+        return false;
+      }
+      have_song = true;
+      loaded.song.reserve(size_t(count));
+      for (int i = 0; i < count; ++i) {
+        SongFileSection s;
+        s.row = r.u8();
+        s.repeats = r.u8();
+        s.caption = r.str(kMaxSongCaptionBytes);
+        if (!r.ok() || !s.valid()) {
+          error = "invalid Song section";
+          return false;
+        }
+        loaded.song.push_back(std::move(s));
+      }
+      if (!r.at_end()) {
+        error = "unexpected data in Song chain";
+        return false;
+      }
     }
 #if TWILL_PLUGINS
     else if (std::memcmp(tag, "PLUG", 4) == 0) {
@@ -595,6 +646,10 @@ bool load_project(const uint8_t* data, size_t size, Project& out, std::string& e
     r.set_end(file_end);
     r.seek(stop);
   }
+  if (!r.ok()) {
+    error = "project file is truncated";
+    return false;
+  }
   if (!have_proj) {
     error = "project file has no project settings";
     return false;
@@ -612,7 +667,8 @@ bool load_project(const uint8_t* data, size_t size, Project& out, std::string& e
     if (track < p.tracks.size()) p.tracks[track].plugin = std::move(pl);
 #endif
   if (session) {
-    if ((have_standalone && !loaded.present) || (loaded.present && size_t(layout_tracks) != p.tracks.size())) {
+    if (((have_standalone || have_song) && !loaded.present) ||
+        (loaded.present && size_t(layout_tracks) != p.tracks.size())) {
       error = "Session layout does not match the project's tracks";
       return false;
     }

@@ -42,8 +42,8 @@ class Engine {
   static constexpr int kPluginBlock = 8 * kSubBlock;
 #endif
 
-  enum class SessionAction : uint8_t { Enter, Exit, LaunchSlot, LaunchScene, StopTrack, ReturnTrack };
-  enum class SessionResult : uint8_t { Idle, Queued, Applied, Empty, Stale, Busy, Invalid, Conflict, Unavailable };
+  enum class SessionAction : uint8_t { Enter, Exit, LaunchSlot, LaunchScene, StopTrack, ReturnTrack, StartSong };
+  enum class SessionResult : uint8_t { Idle, Queued, Applied, Empty, Stale, Busy, Invalid, Conflict, Unavailable, Unsupported };
   struct SessionRequest {
     SessionAction action = SessionAction::Enter;
     uint64_t epoch = 0;
@@ -58,6 +58,11 @@ class Engine {
     int active = -1;
     int queued = -1;  // kScenes = STOP; kScenes + 1 = hand back to Arrangement
     bool muted = false;  // when not muted and no active Session clip, Arrangement owns the track
+  };
+  struct SongState {
+    bool active = false;
+    int entry = -1, queued = -1;  // zero-based explicit sections; never count a repeat as a launch
+    SessionResult result = SessionResult::Idle;
   };
   struct SessionCaptureStamp {
     uint64_t epoch = 0, scene = 0, track = 0, run = 0;
@@ -105,6 +110,8 @@ class Engine {
   void collect_garbage();                            // frees snapshots the audio thread let go of
   void play();
   uint64_t request_session(SessionRequest request);  // 0 means queue refused
+  SongState song_state() const;                      // coherent, pointer-free transport feedback
+  void stop_song();                                  // ordered, reliable; never stops an ordinary Session
   bool session_mode() const { return session_mode_.load(); }
   uint64_t session_reply() const { return session_reply_.load(); }
   static SessionResult reply_result(uint64_t reply) { return SessionResult(reply & 255); }
@@ -193,7 +200,7 @@ class Engine {
 
  private:
   struct Command {
-    enum Kind : uint8_t { Play, Stop, Locate, Audition, Preview, LiveOn, LiveOff, Tempo, Session } kind;
+    enum Kind : uint8_t { Play, Stop, Locate, Audition, Preview, LiveOn, LiveOff, Tempo, Session, StopSong } kind;
     int track;
     uint8_t pitch;
     double value;
@@ -399,7 +406,7 @@ class Engine {
   SpscQueue<Snapshot*, kSnapshotQueueSize> outgoing_;
   static constexpr size_t kCommandQueueSize = 64;
   SpscQueue<Command, kCommandQueueSize> commands_;
-  std::atomic<uint64_t> urgent_stop_{0};
+  std::atomic<uint64_t> urgent_stop_{0}, urgent_song_stop_{0};
   std::array<std::atomic<uint64_t>, kLiveKeys> urgent_off_{};
   std::atomic<bool> have_urgent_off_{false};
   uint64_t command_sequence_ = 0;  // UI producer only
@@ -459,11 +466,23 @@ class Engine {
   double transport_phase(uint64_t sample, double tps) const {
     return phase_anchor_ + double(sample >= phase_clock_ ? sample - phase_clock_ : 0) * tps;
   }
+  // Only a cursor into the CURRENT immutable plan. No snapshot-owned pointer survives adoption.
+  // Exactly one next explicit section occupies the existing SessionPending columns. Empty rows
+  // can still be pending in the chain without taking any column; repeats have no separate clock.
+  uint64_t song_sequence_ = 0;
+  int song_entry_ = -1, song_next_ = -1;
+  double song_origin_ = 0;
+  bool song_previous_mode_ = false;
+  std::atomic<uint64_t> song_status_{0};
+  void start_song(uint64_t sequence);
+  void cue_song_entry(int index);
+  void finish_song(SessionResult result);
+  void clear_song_status(SessionResult result);
+  void publish_song(SessionResult result);
   void apply_session(const SessionRequest& request, uint64_t sequence);
   void reply_session(uint64_t sequence, SessionResult result);
   void publish_session();
   void publish_session_captures();
-  bool session_cc_conflict(const std::array<int, SessionGrid::kColumns>& rows) const;
   void session_grid(double tps, double now);
   void schedule_session_notes(int col, double end, double tps);
   int session_column_for_track(int track) const;
@@ -499,14 +518,14 @@ class Engine {
   std::array<LivePlugin, kLiveKeys> live_plugin_{};
 #endif
 
-  uint64_t applied_stop_ = 0;
+  uint64_t applied_stop_ = 0, applied_song_stop_ = 0;
   std::array<uint64_t, kLiveKeys> applied_off_{};
   // Reused as scratch when there are overflow releases.
   struct UrgentCommand {
     uint64_t sequence;
-    size_t key;  // kLiveKeys denotes Stop
+    size_t key;  // kLiveKeys: global Stop; kLiveKeys+1: Song-only Stop
   };
-  std::array<UrgentCommand, kLiveKeys + 1> urgent_commands_{};
+  std::array<UrgentCommand, kLiveKeys + 2> urgent_commands_{};
 
   // Audio thread.
   Snapshot* snap_ = nullptr;

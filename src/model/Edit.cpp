@@ -1,8 +1,26 @@
 #include "model/Edit.h"
 
 #include <algorithm>
+#include <unordered_set>
 
 namespace twill {
+
+struct SongChange {
+  uint64_t epoch;
+  std::vector<SongSection> before, after;
+};
+
+struct SongAppendRecord {
+  struct Target {
+    int index;
+    uint64_t track, reset;
+    std::vector<Placement> before, after;
+  };
+  uint64_t epoch = 0;
+  ClipId next_before = 1, next_after = 1;
+  std::vector<Clip> clips;  // fresh, ascending IDs; never aliases the Session library
+  std::vector<Target> targets;
+};
 
 bool EditHistory::apply(const Edit& e) {
   switch (e.kind) {
@@ -70,6 +88,16 @@ bool EditHistory::apply(const Edit& e) {
       }
       return session_->set_slot(e.slot_key, e.slot_after);
     }
+    case Edit::Kind::SetSong: {
+      const auto& s = *e.song_change;
+      if (!session_ || session_->epoch != s.epoch ||
+          session_->song != (e.after ? s.before : s.after)) return false;
+      session_->song = e.after ? s.after : s.before;
+      ++session_->generation;
+      return true;
+    }
+    case Edit::Kind::AppendSong:
+      return apply_song_append(*e.song_append, e.after != 0);
     case Edit::Kind::SetArrangement:
       if (e.track < 0 || e.track >= int(p_.tracks.size())) return false;
       p_.tracks[e.track].arrangement = e.placements_after;
@@ -149,6 +177,8 @@ Edit EditHistory::inverse(const Edit& e) {
     case Edit::Kind::SetTrackFlags:
     case Edit::Kind::SetProjectParam:
     case Edit::Kind::MoveTrack:
+    case Edit::Kind::SetSong:
+    case Edit::Kind::AppendSong:
       inv.before = e.after;
       inv.after = e.before;
       break;
@@ -490,6 +520,188 @@ bool EditHistory::set_session_slot(SessionSlotKey key, SessionSlot slot) {
   edit.slot_after = slot;
   if (!apply(edit)) return false;
   record(edit);
+  return true;
+}
+
+bool EditHistory::set_song(uint64_t expected_epoch, const std::vector<SongSection>& sections) {
+  if (!session_ || !expected_epoch || expected_epoch != session_->epoch ||
+      sections.size() > kMaxSongSections) return false;
+  for (const auto& section : sections) {
+    if (!section.scene || section.repeats < 1 || section.repeats > kMaxSongRepeats ||
+        !valid_song_caption(section.caption)) return false;
+    if (session_->row_for_scene(section.scene) < 0) {
+      // A replaced scene is deliberately not "fixed" by using its old row. Let people
+      // repair missing entries one at a time, but don't introduce more stale references.
+      const auto same = [&](const SongSection& s) { return s.scene == section.scene; };
+      if (std::count_if(sections.begin(), sections.end(), same) >
+          std::count_if(session_->song.begin(), session_->song.end(), same)) return false;
+    }
+  }
+  if (sections == session_->song) return true;
+  Edit edit = Edit::of(Edit::Kind::SetSong);
+  edit.after = 1;
+  edit.song_change = std::make_shared<SongChange>(SongChange{expected_epoch, session_->song, sections});
+  if (!apply(edit)) return false;
+  record(edit);
+  return true;
+}
+
+bool EditHistory::apply_song_append(const SongAppendRecord& record, bool forward) {
+  if (!session_ || record.epoch != session_->epoch) return false;
+  std::array<const std::vector<Placement>*, kMaxTracks> results{};
+  for (const auto& t : record.targets) {
+    if (t.index < 0 || t.index >= int(p_.tracks.size()) || t.index >= kMaxTracks ||
+        session_->track_index(p_, session_->column_for_track(t.track)) != t.index ||
+        p_.tracks[t.index].session_reset != t.reset ||
+        p_.tracks[t.index].arrangement != (forward ? t.before : t.after)) return false;
+    results[size_t(t.index)] = forward ? &t.after : &t.before;
+  }
+  const auto find_generated = [&](ClipId id) {
+    const auto it = std::lower_bound(record.clips.begin(), record.clips.end(), id,
+        [](const Clip& clip, ClipId key) { return clip.id < key; });
+    return it != record.clips.end() && it->id == id ? it : record.clips.end();
+  };
+  const auto generated = [&](ClipId id) { return find_generated(id) != record.clips.end(); };
+  std::vector<bool> found(record.clips.size());
+  for (const Clip& live : p_.clips) {
+    const auto it = find_generated(live.id);
+    if (it == record.clips.end()) continue;
+    const size_t index = size_t(it - record.clips.begin());
+    if (forward || found[index] || live.session_only || !(live == *it)) return false;
+    found[index] = true;
+  }
+  if (!forward && std::find(found.begin(), found.end(), false) != found.end()) return false;
+  for (const Clip& clone : record.clips) {
+    if (session_->uses_clip(clone.id)) return false;  // never adopt a dangling reference or delete a rebound clone
+  }
+  for (size_t i = 0; i < p_.tracks.size(); ++i) {
+    const auto& existing = !forward && i < results.size() && results[i]
+        ? *results[i] : p_.tracks[i].arrangement;
+    if (std::any_of(existing.begin(), existing.end(), [&](const Placement& pl) { return generated(pl.clip_id); }))
+      return false;
+  }
+
+  // All checks and allocating copies precede the first visible edit, including on redo.
+  std::vector<std::vector<Placement>> prepared;
+  prepared.reserve(record.targets.size());
+  for (const auto& t : record.targets) prepared.push_back(forward ? t.after : t.before);
+  if (forward) {
+    auto clones = record.clips;
+    if (clones.size() > p_.clips.max_size() - p_.clips.size()) return false;
+    p_.clips.reserve(p_.clips.size() + clones.size());
+    for (auto& c : clones) p_.clips.push_back(std::move(c));
+    p_.next_clip_id = std::max(p_.next_clip_id, record.next_after);
+  }
+  for (size_t i = 0; i < prepared.size(); ++i)
+    p_.tracks[record.targets[i].index].arrangement.swap(prepared[i]);
+  if (!forward) {
+    p_.clips.erase(std::remove_if(p_.clips.begin(), p_.clips.end(),
+                                 [&](const Clip& c) { return generated(c.id); }), p_.clips.end());
+    if (p_.next_clip_id == record.next_after) p_.next_clip_id = record.next_before;
+  }
+  return true;
+}
+
+bool EditHistory::append_song_arrangement(const SongExportBatch& batch, std::string& reason) {
+  const auto fail = [&](const char* why) { reason = why; return false; };
+  if (!session_ || !batch.epoch || batch.epoch != session_->epoch ||
+      batch.generation != session_->generation ||
+      (batch.expected_revision && *batch.expected_revision != revision_))
+    return fail("Song changed; preview again");
+  if (session_->song.empty() || std::any_of(session_->song.begin(), session_->song.end(),
+      [&](const SongSection& s) { return session_->row_for_scene(s.scene) < 0; }))
+    return fail("Song is empty or has a missing scene");
+  if (group_depth_) return fail("Finish the current edit first");
+  if (p_.tracks.size() > kMaxTracks || batch.expected_arrangements.size() != p_.tracks.size())
+    return fail("Arrangement tracks changed");
+  if (p_.time_sig_num < 1 || p_.time_sig_num > kTimeSigNumMax || p_.time_sig_den < 1 ||
+      p_.time_sig_den > 16 || (p_.time_sig_den & (p_.time_sig_den - 1)) != 0)
+    return fail("Invalid project time signature");
+  int64_t tail = 0;
+  std::unordered_set<ClipId> occupied;
+  occupied.reserve(p_.clips.size());
+  for (const Clip& c : p_.clips) occupied.insert(c.id);
+  const auto valid_geometry = [](const Placement& pl) {
+    return pl.start >= 0 && pl.offset >= 0 && pl.length > 0 &&
+           int64_t(pl.start) + pl.length <= INT32_MAX && int64_t(pl.offset) + pl.length <= INT32_MAX;
+  };
+  for (size_t i = 0; i < p_.tracks.size(); ++i) {
+    const auto& existing = p_.tracks[i].arrangement;
+    if (existing != batch.expected_arrangements[i]) return fail("Arrangement changed; preview again");
+    for (const auto& pl : existing) {
+      if (!valid_geometry(pl)) return fail("Existing placement exceeds the timeline");
+      occupied.insert(pl.clip_id);
+      tail = std::max(tail, int64_t(pl.start) + pl.length);
+    }
+  }
+  const int64_t bar = p_.bar_ticks();
+  if (batch.append_start != (tail + bar - 1) / bar * bar) return fail("Append position changed");
+  constexpr size_t kMaxPieces = size_t(kMaxSongSections) * kMaxSongRepeats * SessionGrid::kColumns;
+  if (batch.clips.empty() || batch.clips.size() > kMaxPieces) return fail("Invalid export clip count");
+
+  auto record = std::make_shared<SongAppendRecord>();
+  record->epoch = batch.epoch;
+  record->next_before = p_.next_clip_id;
+  record->clips.reserve(batch.clips.size());
+  std::array<std::vector<Placement>, kMaxTracks> additions;
+  ClipId id = std::max<ClipId>(1, std::max(p_.next_clip_id, next_authored_clip_id_));
+  size_t pieces = 0;
+  for (const auto& item : batch.clips) {
+    const int index = session_->track_index(p_, session_->column_for_track(item.track));
+    if (index < 0) return fail("Export track changed");
+    if (item.placements.empty() || item.placements.size() > kMaxPieces - pieces)
+      return fail("Invalid export placement count");
+    pieces += item.placements.size();
+    if (item.content.length <= 0 || item.content.lanes.size() > kMaxLanesPerClip ||
+        item.content.notes.size() > UINT32_MAX ||
+        std::any_of(item.content.notes.begin(), item.content.notes.end(),
+                    [](const Note& n) { return n.num_locks > kMaxLocksPerNote; }) ||
+        std::any_of(item.content.lanes.begin(), item.content.lanes.end(),
+                    [](const Lane& l) { return l.points.size() > UINT32_MAX; }))
+      return fail("Invalid generated clip");
+    while (id != UINT32_MAX && (occupied.count(id) || session_->uses_clip(id))) ++id;
+    if (id == UINT32_MAX) return fail("No more clip IDs available");
+    for (auto pl : item.placements) {
+      if (!valid_geometry(pl) || pl.start < batch.append_start || pl.offset >= item.content.length)
+        return fail("Invalid appended placement");
+      pl.clip_id = id;
+      additions[index].push_back(pl);
+    }
+    record->clips.push_back(item.content);
+    auto& clone = record->clips.back();
+    clone.id = id++;
+    clone.track = index;
+    clone.session_only = false;
+  }
+  record->next_after = id;
+  for (size_t i = 0; i < p_.tracks.size(); ++i) {
+    auto& add = additions[i];
+    if (add.empty()) continue;
+    const auto& track = p_.tracks[i];
+    if (track.arrangement.size() > UINT32_MAX - add.size()) return fail("Too many placements on track");
+    std::sort(add.begin(), add.end(), [](const Placement& a, const Placement& b) { return a.start < b.start; });
+    int64_t last = batch.append_start;
+    for (const auto& pl : add) {
+      if (pl.start < last) return fail("New placements overlap");
+      last = int64_t(pl.start) + pl.length;
+    }
+    record->targets.push_back({int(i), track.session_id, track.session_reset, track.arrangement, track.arrangement});
+    auto& after = record->targets.back().after;
+    after.insert(after.end(), add.begin(), add.end());  // even a legacy unsorted prefix is preserved exactly
+  }
+  Edit change = Edit::of(Edit::Kind::AppendSong);
+  change.after = 1;
+  change.song_append = record;
+  Group group;
+  group.push_back(std::move(change));
+  if (undo_.size() == undo_.capacity()) undo_.reserve(undo_.size() + std::max<size_t>(1, undo_.size()));
+  if (!apply(group.front())) return fail("Arrangement changed; preview again");
+  next_authored_clip_id_ = record->next_after;  // commit the ID reservation only after the entire edit succeeds
+  undo_.push_back(std::move(group));
+  redo_.clear();
+  last_mergeable_ = false;
+  ++revision_;
+  reason.clear();
   return true;
 }
 

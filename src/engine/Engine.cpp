@@ -141,6 +141,8 @@ bool Engine::queue_command(Command cmd) {
   if (commands_.push(cmd)) return true;
   if (cmd.kind == Command::Stop) {
     urgent_stop_.store(cmd.sequence, std::memory_order_release);
+  } else if (cmd.kind == Command::StopSong) {
+    urgent_song_stop_.store(cmd.sequence, std::memory_order_release);
   } else if (cmd.kind == Command::LiveOff) {
     urgent_off_[size_t(cmd.owner)].store(cmd.sequence, std::memory_order_release);
     have_urgent_off_.store(true, std::memory_order_release);
@@ -150,6 +152,7 @@ bool Engine::queue_command(Command cmd) {
 
 void Engine::play() { queue_command(Command{Command::Play, 0, 0, 0, nullptr}); }
 void Engine::stop() { queue_command(Command{Command::Stop, 0, 0, 0, nullptr}); }
+void Engine::stop_song() { queue_command(Command{Command::StopSong, 0, 0, 0, nullptr}); }
 void Engine::set_tempo_override(double bpm) { queue_command(Command{Command::Tempo, 0, 0, bpm, nullptr}); }
 void Engine::locate(Tick t) { queue_command(Command{Command::Locate, 0, 0, double(t), nullptr}); }
 void Engine::audition(int track, uint8_t pitch, float seconds) {
@@ -176,6 +179,10 @@ void Engine::apply_ordered_command(const Command& cmd) {
   if (session_mode_.load() && playing_.load() && (cmd.kind == Command::Play || cmd.kind == Command::Locate))
     return;
   switch (cmd.kind) {
+    case Command::StopSong:
+      if (cmd.sequence <= applied_song_stop_) return;
+      applied_song_stop_ = cmd.sequence;
+      break;
     case Command::Stop:
       if (cmd.sequence <= applied_stop_) return;
       applied_stop_ = cmd.sequence;
@@ -205,6 +212,8 @@ void Engine::drain_commands() {
   size_t urgent_count = 0;
   if (const uint64_t sequence = urgent_stop_.exchange(0, std::memory_order_acq_rel))
     urgent_commands_[urgent_count++] = UrgentCommand{sequence, kLiveKeys};
+  if (const uint64_t sequence = urgent_song_stop_.exchange(0, std::memory_order_acq_rel))
+    urgent_commands_[urgent_count++] = UrgentCommand{sequence, kLiveKeys + 1};
   if (have_urgent_off_.exchange(false, std::memory_order_acq_rel)) {
     for (size_t key = 0; key < urgent_off_.size(); ++key)
       if (const uint64_t sequence = urgent_off_[key].exchange(0, std::memory_order_acq_rel))
@@ -215,6 +224,8 @@ void Engine::drain_commands() {
   const auto apply_urgent = [this](const UrgentCommand& urgent) {
     if (urgent.key == kLiveKeys)
       apply_ordered_command(Command{Command::Stop, 0, 0, 0, nullptr, urgent.sequence});
+    else if (urgent.key == kLiveKeys + 1)
+      apply_ordered_command(Command{Command::StopSong, 0, 0, 0, nullptr, urgent.sequence});
     else
       apply_ordered_command(Command{Command::LiveOff, 0, 0, 0, nullptr, urgent.sequence, int(urgent.key)});
   };
@@ -396,6 +407,9 @@ void Engine::apply_command(const Command& c) {
       anchor_tick_ = tick_;
       anchor_clock_ = clock_;
       break;
+    case Command::StopSong:
+      finish_song(SessionResult::Applied);
+      break;
     case Command::Stop:
       clear_performance_axes();
       performance_ = {};
@@ -408,7 +422,11 @@ void Engine::apply_command(const Command& c) {
       for (size_t i = 0; i < kPerformanceInputCount; ++i)
         release_live(int(kTrackLiveKeys + kPerformanceInputStart + i), true);
       if (session_mode_.load()) {
-        clear_session(true);
+        clear_session(!song_sequence_);
+        if (song_sequence_) {
+          session_mode_.store(song_previous_mode_);
+          clear_song_status(SessionResult::Applied);
+        }
         // Stop all sequenced Arrangement voices as well. A live MIDI keyboard owns its
         // own releases; never synthesize its Note Off during a Session handoff.
         for (auto& v : voices_)
@@ -458,6 +476,7 @@ void Engine::apply_command(const Command& c) {
       }
       break;
     case Command::Tempo:
+      if (song_sequence_ && c.value != tempo_override_) finish_song(SessionResult::Stale);
       if (snap_ && playing_.load()) {
         phase_anchor_ = transport_phase(clock_, tempo() * kTicksPerQuarter / (60.0 * kSampleRate));
         phase_clock_ = clock_;
@@ -915,12 +934,21 @@ void Engine::schedule(double t0, double t1, double phase) {
   for (int ti = 0; ti < int(snap_->tracks.size()); ++ti) {
     const int col = session_column_for_track(ti);
     if (col >= 0 && session_runs_[col].scene >= 0) continue;
+    // The transport itself ends at Song EOF, including for untouched Arrangement tracks.
+    // Clip the look-ahead before it can emit an onset beyond the final edge one grid early.
     double end = t1;
+    if (song_sequence_) {
+      const double edge = song_origin_ + snap_->song_plan.total_ticks;
+      if (edge < phase + (t1 - t0)) {
+        end = t0 + std::max(0.0, edge - phase);
+        if (std::abs(end - std::round(end)) < 1e-8) end = std::round(end);
+      }
+    }
     if (col >= 0 && session_pending_[col].scene >= 0) {
       // Arrangement searches the block ahead. Do not emit a downbeat from the old
       // source one grid early while the quantized handoff is still pending.
       const auto& pending = session_pending_[col];
-      if (!pending.immediate && pending.tick < phase + (t1 - t0)) {
+      if (!pending.immediate && pending.tick < phase + (end - t0)) {
         end = t0 + std::max(0.0, pending.tick - phase);
         if (std::abs(end - std::round(end)) < 1e-8) end = std::round(end);
       }
@@ -1575,8 +1603,8 @@ void Engine::render_block(float* out, int frames) {
                            MidiMessage{}});
   if (!snap_) return;
 
-  const bool playing = playing_.load();
-  const bool session = session_mode_.load();
+  bool playing = playing_.load();
+  bool session = session_mode_.load();
   const double tps = tempo() * kTicksPerQuarter / (60.0 * kSampleRate);
   const float glide_step = 1.0f - std::exp(-float(kSubBlock) / (kGlideSeconds * kSampleRate));
   float bus_chorus[2 * kSubBlock], bus_delay[2 * kSubBlock], bus_reverb[2 * kSubBlock];
@@ -1597,7 +1625,15 @@ void Engine::render_block(float* out, int frames) {
 #endif
     if (playing && grid_start) {
       grid_phase_ = transport_phase(clock_, tps);
-      if (session) session_grid(tps, grid_phase_);
+      if (session) {
+        session_grid(tps, grid_phase_);
+        // Song can finish between two scheduler grids of this SAME callback. Do not run any
+        // more Arrangement notes, automation or outgoing MIDI clocks on a stopped transport.
+        playing = playing_.load(std::memory_order_relaxed);
+        session = session_mode_.load(std::memory_order_relaxed);
+      }
+    }
+    if (playing && grid_start) {
       // Notes for the whole grid block start at its first sample. Ticks come from the anchor
       // rather than being summed per block, so long playback doesn't drift.
       const uint64_t block_end = clock_ + kSubBlock;

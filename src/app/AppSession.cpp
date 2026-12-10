@@ -18,7 +18,7 @@ const char* queued_route_name(const Engine::SessionState& state) {
 }
 
 bool App::session_locked() const {
-  return session_prototype_ && ((engine_->session_mode() && engine_->playing()) ||
+  return session_prototype_ && (song_busy() || (engine_->session_mode() && engine_->playing()) ||
       Engine::reply_sequence(engine_->session_reply()) < session_request_);
 }
 
@@ -29,6 +29,10 @@ bool App::send_session(Engine::SessionAction action, bool immediate, bool cancel
 }
 
 bool App::send_session_at(SessionSlotKey target, Engine::SessionAction action, bool immediate, bool cancel_cue) {
+  if (action != Engine::SessionAction::StartSong && song_busy()) {
+    message("Stop Song before changing Session routes", 3);
+    return false;
+  }
   if (!audio_ok_) {
     message("Session audio callback unavailable", 3);
     return false;
@@ -89,7 +93,10 @@ void App::handle_session() {
                       int(input.pressed_or_repeat(kRight)) - int(input.pressed_or_repeat(kLeft)));
   const auto key = session_grid_.slot_key(session_row_, session_column_);
   const auto slot = session_grid_.slot(key);
-  if (!slot) return;
+  if (!slot) {
+    if (input.pressed(kX)) open_session_cell_menu();  // Song is not tied to a bound track.
+    return;
+  }
   const int track = session_grid_.track_index(project_, session_column_);
   if (input.pressed(kY) && !engine_->playing()) {
     const Clip* clip = project_.find_clip(slot->clip);
@@ -119,7 +126,7 @@ void App::move_session_cursor(int rows, int columns) {
 }
 
 bool App::edit_session_cell_allowed() {
-  if (!engine_->playing() && Engine::reply_sequence(engine_->session_reply()) >= session_request_) return true;
+  if (!song_busy() && !engine_->playing() && Engine::reply_sequence(engine_->session_reply()) >= session_request_) return true;
   message("Stop before editing Session clips", 3);
   return false;
 }
@@ -214,7 +221,12 @@ void App::duplicate_session_clip(SessionSlotKey key, bool in_place) {
 void App::open_session_cell_menu() {
   const auto key = session_grid_.slot_key(session_row_, session_column_);
   const auto slot = session_grid_.slot(key);
-  if (!slot) return;
+  const InspectorField song_item{"Song", [] { return std::string("Scene chain"); }, nullptr, [this] { open_song(); }};
+  if (song_busy() || !slot) {
+    open_inspector("Session", {song_item});
+    session_route_panel_ = true;
+    return;
+  }
   const auto back_to_arrangement = [this, key] {
     if (focus_session_slot(key) && send_session(Engine::SessionAction::ReturnTrack))
       close_inspector();  // keep this view and the current transport position
@@ -230,7 +242,8 @@ void App::open_session_cell_menu() {
     items.push_back({"Mute track (STOP)", [] { return std::string(); }, nullptr, [this, key] {
       if (focus_session_slot(key) && send_session(Engine::SessionAction::StopTrack)) close_inspector();
     }});
-    add_keyboard();
+    items.push_back(song_item);
+    add_keyboard();  // X, Up, A still wraps directly to the pads.
     open_inspector("Track " + std::to_string(session_column_ + 1) + " routing", std::move(items),
                    "Next bar while playing. Other tracks keep their source.");
     session_route_panel_ = true;
@@ -261,9 +274,11 @@ void App::open_session_cell_menu() {
       if (edit_session_cell_allowed() && history_.set_session_slot(key, {})) close_inspector();
     }});
   }
-  add_keyboard();  // keep Return all last for Browse's wrap-up shortcut
+  items.push_back(song_item);
+  add_keyboard();  // last while on clean Arrangement routes
   if (engine_->session_mode()) {
     items.push_back({"Return track to Arrangement", [] { return std::string(); }, nullptr, back_to_arrangement});
+    // Keep Return all last for the original stopped-Session wrap shortcut.
     items.push_back({"Return all to Arrangement", [] { return std::string(); }, nullptr,
                      [this] {
                        if (edit_session_cell_allowed() && send_session(Engine::SessionAction::Exit))
@@ -274,6 +289,21 @@ void App::open_session_cell_menu() {
 }
 
 void App::update_session_notice() {
+  const auto song = engine_->song_state();
+  if (song.result != song_last_result_) {
+    song_last_result_ = song.result;
+    if (song.result == Engine::SessionResult::Stale) message("Song stopped: its source or snapshot changed", 4);
+    if (song.result == Engine::SessionResult::Conflict) message("Song stopped: conflicting MIDI controllers", 4);
+    if (song.result == Engine::SessionResult::Unsupported)
+      message("Song unavailable: source or MIDI clock not supported", 4);
+  }
+  if (song.active != song_last_active_ || song.entry != song_last_entry_ || song.queued != song_last_queued_) {
+    song_last_active_ = song.active;
+    song_last_entry_ = song.entry;
+    song_last_queued_ = song.queued;
+    if (view_ == View::Session) invalidate(content_);
+    invalidate(hint_bar_);
+  }
   // A prior column can reach its boundary after a newer global reply, so the reply
   // sequence alone is not a reliable signal that the visible route badges changed.
   if (view_ == View::Session) {
@@ -294,6 +324,12 @@ void App::update_session_notice() {
   if (reply == session_seen_reply_) return;
   session_seen_reply_ = reply;
   using Result = Engine::SessionResult;
+  if (song_start_request_ && Engine::reply_sequence(reply) == song_start_request_) {
+    if (Engine::reply_result(reply) == Result::Busy) {
+      show_notice("Song not started", "Stop playback and use Return all to Arrangement in the Session menu before starting Song.");
+      return;
+    }
+  }
   switch (Engine::reply_result(reply)) {
     case Result::Queued: message("Queued", 2); break;
     case Result::Applied: message("Applied", 2); break;
@@ -303,6 +339,9 @@ void App::update_session_notice() {
     case Result::Invalid: message("Invalid binding or track", 3); break;
     case Result::Conflict: message("MIDI controllers conflict", 3); break;
     case Result::Unavailable: message("Session needs serial audio rendering", 4); break;
+    case Result::Unsupported:
+      show_notice("Song unavailable", "Song requires an internal transport and supported serial Session sources. External clock follow and unsupported track sources cannot be scheduled.");
+      break;
     case Result::Idle: break;
   }
   if (view_ == View::Session) invalidate(content_);
@@ -359,8 +398,10 @@ void App::draw_session(Canvas& c) {
   c.text(title, x, y + int(u(17)), control ? "PERFORMANCE / CONTROL" : "SESSION", th.text);
   c.text(body, x, y + int(u(30)), control ? "DPAD: SELECT   A: TARGET   X: STICKS   B: PADS" : "X: TRACK / CLIP MENU",
          th.text_secondary);
-  const char* mode = engine_->playing() ? "TRANSPORT: PLAYING" : "TRANSPORT: STOPPED";
-  c.text(body, content_.right() - u(8) - body.measure(mode), y + int(u(17)), mode, th.text);
+  const auto song = engine_->song_state();
+  const std::string mode = song.active ? (song.entry >= 0 ? "SONG: SECTION " + std::to_string(song.entry + 1) : "SONG: STARTING")
+                                       : engine_->playing() ? "TRANSPORT: PLAYING" : "TRANSPORT: STOPPED";
+  c.text(body, content_.right() - u(8) - body.measure(mode.c_str()), y + int(u(17)), mode.c_str(), th.text);
   const char* keys = control ? "L1+A: REC ARM   R2: LAUNCH" : "L1+Y: PLAY PADS   R1+START: STOP ALL";
   c.text(body, content_.right() - u(8) - body.measure(keys), y + int(u(30)), keys, th.text_secondary);
   c.text(status_font, x, y + int(u(47)), "SCENE", th.text_secondary);

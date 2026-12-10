@@ -11,6 +11,7 @@
 #include "model/Multisample.h"
 #include "model/Project.h"
 #include "model/Session.h"
+#include "model/SongPlan.h"
 #if TWILL_PLUGINS
 #include "platform/Plugins.h"
 #endif
@@ -73,6 +74,7 @@ struct LaneValue {
 };
 
 struct SnapClip {
+  ClipId id = 0;              // verify the Session projection still addresses this exact immutable Clip
   uint8_t cc = 0;             // CC A/B used by a playable note lock or nonempty lane
   Tick length = 0;
   std::vector<Note> notes;  // sorted by start
@@ -131,8 +133,11 @@ struct SnapSession {
   std::array<uint64_t, SessionGrid::kScenes> scenes{};
 };
 
+enum class SongAdmission : uint8_t { Empty, Ready, Invalid, Conflict, Unsupported };
 struct Snapshot {
   SnapSession session;
+  SongPlan song_plan;  // bounded; completely resolved and preflighted by project_session, off the callback
+  SongAdmission song_admission = SongAdmission::Empty;
   uint64_t revision = 0;  // the EditHistory revision it was built from
   float tempo = 120;
   float bar_beats = 4;  // a bar's length in beats (the delay's longest time)
@@ -157,6 +162,11 @@ std::unique_ptr<Snapshot> build_snapshot(const Project& p, int max_tracks, uint6
 #endif
 );
 
+// Both manual cues and whole-Song preflight use the same physical MIDI-wire admission rule.
+bool session_cc_conflict(const Snapshot& snapshot, const std::array<int, SessionGrid::kColumns>& rows);
+// Musical/routing inputs which determine queued entries and their timing. Bounded and RT-safe.
+// Edits inside the same compatible Clip may be adopted without restarting its run.
+bool compatible_song_snapshots(const Snapshot& before, const Snapshot& after);
 // Resolve the grid against freshly built immutable clips. Call on the UI thread.
 void project_session(Snapshot& snapshot, const Project& project, const SessionGrid& grid);
 

@@ -54,7 +54,7 @@ void App::pointer_view(const Gesture& g) {
     case View::PianoRoll: roll_->pointer(g); break;
     case View::Mixer: mixer_->pointer(g); break;
     case View::Instrument: instrument_->pointer(g); break;
-    case View::Session: pointer_session(g); break;
+    case View::Session: if (song_open_) pointer_song(g); else pointer_session(g); break;
   }
 }
 

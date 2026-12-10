@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <iterator>
 #include <set>
 
 #include "app/ArrangementView.h"
@@ -229,7 +230,8 @@ void App::toggle_screen_menu() {
   if (view_ == View::PianoRoll) {
     if (open_clip()) roll_->open_clip_settings();
     else roll_->open_scale_settings();  // harmonic context is available before the first note
-  } else if (view_ == View::Instrument) open_track_settings(track_);
+  } else if (view_ == View::Session && song_open_) open_song_actions();
+  else if (view_ == View::Instrument) open_track_settings(track_);
   else arrangement_->open_main_menu();
   menu_panel_ = true;
 }
@@ -244,6 +246,11 @@ void App::step_view(int by) {
 void App::show(View v) {
   if (v == view_ || (v == View::Session && !session_prototype_)) return;
   session_launch_press_ = {};
+  // Leaving Song is navigation only: the callback owns its chain and continues playing.
+  if (song_open_) {
+    song_open_ = false;
+    if (song_name_entry_ >= 0) { song_name_entry_ = -1; name_edit_ = false; }
+  }
   if (view_ == View::PianoRoll) {
     roll_->finish_edit();
     session_editor_ = {};
@@ -824,7 +831,8 @@ bool App::has_unsaved_changes() {
 #if TWILL_PLUGINS
   capture_plugin_states();
 #endif
-  return on_disk != song_bytes();
+  const auto bytes = song_bytes();
+  return bytes.empty() || on_disk != bytes;
 }
 
 bool App::confirm_discard(const char* what) {
@@ -855,7 +863,12 @@ bool App::save_project_file() {
   capture_plugin_states();
 #endif
   const std::string path = std::string(kProjectsFolder) + "/" + file_safe(project_.name) + ".twill";
-  if (!p_.write_file(path.c_str(), song_bytes())) {
+  const auto bytes = song_bytes();
+  if (bytes.empty()) {
+    show_notice("Project not saved", "Repair missing scenes in the Song chain before saving. The previous file was kept.");
+    return false;
+  }
+  if (!p_.write_file(path.c_str(), bytes)) {
     message("Couldn't save " + path);
     return false;
   }
@@ -880,6 +893,10 @@ void App::install_song_grid(const SessionFileLayout& saved) {
 }
 
 void App::replace_project(Project p, const SessionFileLayout& saved) {
+  song_open_ = false;
+  song_cursor_ = song_scroll_ = 0;
+  if (song_name_entry_ >= 0) { song_name_entry_ = -1; name_edit_ = false; }
+  song_start_request_ = 0;
   leave_performance(false);  // never write a pending gesture into a replacement project
   if (session_roll()) show(View::Session);
   release_midi_inputs(true);
@@ -1119,7 +1136,7 @@ void App::handle_midi() {
     } else if (held != live_inputs_.end()) {
       const LiveInput ended = *held;
       release_midi_input(size_t(held - live_inputs_.begin()));
-      if (ended.note_id == 0) continue;
+      if (ended.note_id == 0 || song_busy()) continue;  // never start an edit against the active chain
       const Clip* clip = project_.find_clip(ended.recorded_at.clip_id);
       const Note* note = clip ? clip->find(ended.note_id) : nullptr;
       const Tick ct = clip ? clip_time(ended.recorded_at, *clip) : -1;
@@ -1178,14 +1195,18 @@ void App::handle_name_edit() {
   while (idx < n && kNameChars[idx] != ch) ++idx;
   const int step = in.pressed_or_repeat(kUp) ? 1 : in.pressed_or_repeat(kDown) ? -1 : 0;
   if (step) ch = kNameChars[(idx + step * (in.held(kR) ? 10 : 1) + 10 * n) % n];
-  if (in.pressed_or_repeat(kRight) && name_cursor_ < 31) ++name_cursor_;
+  if (in.pressed_or_repeat(kRight) && name_cursor_ < (song_name_entry_ >= 0 ? kMaxSongCaptionBytes - 1 : 31)) ++name_cursor_;
   if (in.pressed_or_repeat(kLeft) && name_cursor_ > 0) --name_cursor_;
   if (in.pressed(kY)) name_draft_.erase(size_t(name_cursor_), 1);  // delete the character
   const bool track = name_track_ >= 0 && name_track_ < int(project_.tracks.size());
   if (in.pressed(kX)) {  // a song: a made-up name; a track: the next part name
     std::string draft = name_draft_;
     while (!draft.empty() && draft.back() == ' ') draft.pop_back();
-    name_draft_ = track ? next_role_name(draft, 1) : fresh_song_name();
+    if (song_name_entry_ >= 0) {
+      static const std::vector<std::string> parts{"Intro", "Verse", "Chorus", "Break", "Bridge", "Outro"};
+      const auto found = std::find(parts.begin(), parts.end(), draft);
+      name_draft_ = found == parts.end() || std::next(found) == parts.end() ? parts.front() : *std::next(found);
+    } else name_draft_ = track ? next_role_name(draft, 1) : fresh_song_name();
     name_cursor_ = int(name_draft_.size());
   }
   if (in.pressed(kA) || in.pressed(kB)) {
@@ -1193,7 +1214,14 @@ void App::handle_name_edit() {
       std::string name = name_draft_;
       while (!name.empty() && name.back() == ' ') name.pop_back();
       while (!name.empty() && name.front() == ' ') name.erase(name.begin());
-      if (!name.empty() && track && name_sound_) {
+      if (song_name_entry_ >= 0) {
+        if (song_selection_current(song_name_revision_, song_name_epoch_) &&
+            song_name_entry_ < int(session_grid_.song.size())) {
+          auto sections = session_grid_.song;
+          sections[size_t(song_name_entry_)].caption = std::move(name);
+          commit_song_sections(sections, song_name_entry_);
+        }
+      } else if (!name.empty() && track && name_sound_) {
         if (!write_sound_preset(name_track_, name)) {
           invalidate_all();
           return;  // asked before replacing one: the editor stays open
@@ -1212,6 +1240,7 @@ void App::handle_name_edit() {
       }
     }
     name_edit_ = false;
+    song_name_entry_ = -1;
     if (track && !name_sound_) arrangement_->open_track_settings(name_track_, 0);  // back to the panel, on the Name row
     name_sound_ = false;
   }
@@ -1261,7 +1290,7 @@ void App::draw_name_edit(Canvas& c) {
   const Rect r = inspector_rect_;
   const bool track = name_track_ >= 0;
   const bool kit = name_sound_ && name_track_ < int(project_.tracks.size()) && is_kit(project_.tracks[size_t(name_track_)]);
-  draw_panel_frame(c, name_sound_ ? (kit ? "SAVE THE KIT AS" : "SAVE THE SOUND PRESET AS") : track ? "TRACK NAME" : "PROJECT NAME");
+  draw_panel_frame(c, song_name_entry_ >= 0 ? "SECTION NAME" : name_sound_ ? (kit ? "SAVE THE KIT AS" : "SAVE THE SOUND PRESET AS") : track ? "TRACK NAME" : "PROJECT NAME");
   const Font& f = Font::get(FontFace::Regular, u(kPanelText));
   const Font& big = Font::get(FontFace::SemiBold, u(20));
   const Font& faint = Font::get(FontFace::Regular, u(14));
@@ -1311,7 +1340,7 @@ void App::draw_name_edit(Canvas& c) {
   c.set_clip(saved);
   int ty = y + int(u(56));
   for (const char* line : {"Up/Down: change letter", "Left/Right: move", "Y: delete letter",
-                           track ? "X: next part name" : "X: make up a name", "A: done   B: cancel"}) {
+                           song_name_entry_ >= 0 ? "X: next section name" : track ? "X: next part name" : "X: make up a name", "A: done   B: cancel"}) {
     c.text(f, r.x + u(12), ty, line, theme_.text_secondary);
     ty += int(u(20));
   }
@@ -1598,7 +1627,7 @@ void App::handle_global() {
     toggle_screen_menu();  // a second tap puts it away
     return;
   }
-  if (!in.held(kSelect) && !in.held(kMenu) && in.held(kR) && in.pressed(kX) &&
+  if (!song_open_ && !in.held(kSelect) && !in.held(kMenu) && in.held(kR) && in.pressed(kX) &&
       !name_edit_ && !notice_open() && !inspector_open()) {
     session_launch_press_ = {};
     input_.consume_held();
@@ -1606,12 +1635,14 @@ void App::handle_global() {
     return;
   }
   // L2 / R2: the previous / next view, in one press (Select + Left / Right does the same).
-  const bool live_now = view_ == View::Session && in.held(kR) && in.pressed(kR2) && !in.pressed(kL2);
+  const bool live_now = view_ == View::Session && !song_open_ && in.held(kR) && in.pressed(kR2) && !in.pressed(kL2);
   if (!name_edit_ && !live_now && (in.pressed(kL2) || in.pressed(kR2))) {
     step_view(in.pressed(kR2) ? 1 : -1);
     return;
   }
   if (view_ == View::Session && !in.held(kSelect)) return;
+  // Do not let Select+undo, tab changes or another inspector retarget an open Song rename.
+  if (song_name_entry_ >= 0) return;
   if (session_locked()) {
     if (in.held(kSelect) && (in.pressed(kLeft) || in.pressed(kRight)))
       step_view(in.pressed(kRight) ? 1 : -1);
@@ -1659,6 +1690,8 @@ void App::start_or_stop() {
   if (performance_open()) {
     if (engine_->playing() || session_locked()) stop_performance_transport();
     else launch_performance_target();
+  } else if (view_ == View::Session && song_open_) {
+    toggle_song_transport();
   } else if (view_ == View::Session) {
     send_session(Engine::SessionAction::LaunchScene);
   } else if (engine_->playing() || session_locked()) {
@@ -1732,19 +1765,28 @@ void App::sync_engine() {
 void App::autosave(bool force) {
 #if TWILL_PLUGINS
   if (history_.revision() == saved_revision_ && !plugin_dirty_) return;
-  if (!force && p_.micros() - last_edit_us_ < kAutosaveDelayUs) return;
-  capture_plugin_states();
-  if (p_.write_file(kAutosaveName, song_bytes())) {
-    saved_revision_ = history_.revision();
-    plugin_dirty_ = false;
-  } else {
-    p_.log("autosave failed");
-  }
 #else
-  if (history_.revision() == saved_revision_) return;  // (~0 forces a save after a rename)
+  if (history_.revision() == saved_revision_) return;
+#endif
   if (!force && p_.micros() - last_edit_us_ < kAutosaveDelayUs) return;
-  if (p_.write_file(kAutosaveName, song_bytes())) saved_revision_ = history_.revision();
-  else p_.log("autosave failed");
+#if TWILL_PLUGINS
+  capture_plugin_states();
+#endif
+  const auto bytes = song_bytes();
+  if (bytes.empty()) {
+    // In particular: a stale Scene cannot be serialized as the new occupant of its row.
+    // Keep the most recent playable autosave intact and back off; the user's next edit retries.
+    last_edit_us_ = p_.micros();
+    message("Autosave paused: repair missing Song scenes", 3);
+    return;
+  }
+  if (!p_.write_file(kAutosaveName, bytes)) {
+    p_.log("autosave failed");
+    return;
+  }
+  saved_revision_ = history_.revision();
+#if TWILL_PLUGINS
+  plugin_dirty_ = false;
 #endif
 }
 
@@ -1808,14 +1850,16 @@ bool App::frame(const InputState& state, Canvas& canvas) {
       }
     } else if (!input_.held(kSelect) && !input_.held(kMenu)) {
       if (view_ == View::Session) {
-        if (inspector_open() && input_.held(kR) && input_.pressed(kStart)) {
+        if (song_open_ && name_edit_) handle_name_edit();
+        else if (inspector_open() && input_.held(kR) && input_.pressed(kStart)) {
           close_inspector();
           engine_->stop();
         } else if (inspector_open()) {
           // Do not dispatch edit rows after playback starts. The routing panel has only commands.
           if (!session_route_panel_ && (engine_->playing() || session_locked())) close_inspector();
           else handle_inspector();
-        } else handle_session();
+        } else if (song_open_) handle_song();
+        else handle_session();
       } else if (!session_locked()) {
         if (name_edit_) handle_name_edit();
         else if (inspector_open()) handle_inspector();
@@ -2096,7 +2140,8 @@ void App::draw(Canvas& c) {
         else if (view_ == View::PianoRoll) roll_->draw(c);
         else if (view_ == View::Instrument) instrument_->draw(c);
         else if (view_ == View::Session) {
-          if (performance_open() && !performance_.control) draw_performance(c);
+          if (song_open_) draw_song(c);
+          else if (performance_open() && !performance_.control) draw_performance(c);
           else draw_session(c);
         }
         else mixer_->draw(c);
@@ -2272,6 +2317,8 @@ void App::draw_hint_bar(Canvas& c) {
   std::vector<Hint> hints;
   if (notice_open()) {
     hints = {{"A", "OK"}};
+  } else if (song_open_ && name_edit_) {
+    hints = {{"A", "save name"}, {"B", "cancel"}, {"X", "part names"}};
   } else if (performance_open()) {
     if (performance_.control && inspector_open())
       hints = {{"Up/Down", "axis"}, {"Left/Right", "assign"}, {"B", "back"}};
@@ -2299,6 +2346,8 @@ void App::draw_hint_bar(Canvas& c) {
     if (presses) hints.push_back({"A", "do"});
     if (adjusts) hints.push_back({"R+", "bigger steps"});
     hints.push_back({"X/B", "close"});
+  } else if (view_ == View::Session && song_open_) {
+    hints = {{"Start", song_busy() ? "stop song" : "play song"}, {"X", "actions"}, {"B", "session"}};
   } else if (view_ == View::Session) {
     if (input_.held(kR)) {
       hints = {{"L1", "mute next bar"}, {"Start", "stop transport"}, {"R2", "launch now"}};

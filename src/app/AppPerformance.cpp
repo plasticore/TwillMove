@@ -55,6 +55,10 @@ bool App::set_performance_focus(SessionSlotKey key) {
 }
 
 void App::open_performance(SessionSlotKey key) {
+  if (song_busy()) {
+    message("Stop Song before opening the performance keyboard", 3);
+    return;
+  }
   if (!set_performance_focus(key)) {
     message("Select a Session track to play", 2);
     return;

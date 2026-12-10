@@ -1,7 +1,6 @@
 #include "engine/Engine.h"
 
 #include <algorithm>
-#include <bitset>
 #include <cmath>
 #include <limits>
 
@@ -31,6 +30,107 @@ uint64_t Engine::request_session(SessionRequest request) {
   Command command{Command::Session, 0, 0, 0, nullptr, ++command_sequence_};
   command.session = request;
   return commands_.push(command) ? command.sequence : 0;
+}
+
+Engine::SongState Engine::song_state() const {
+  const auto word = song_status_.load(std::memory_order_acquire);
+  return {bool(word & (1u << 16)), int(word & 255u) - 1, int((word >> 8) & 255u) - 1,
+          SessionResult((word >> 17) & 255u)};
+}
+
+void Engine::publish_song(SessionResult result) {
+  static_assert(kMaxSongSections < 255, "Song cursor must fit its lock-free UI status");
+  song_status_.store(uint64_t(song_entry_ + 1) | (uint64_t(song_next_ + 1) << 8) |
+                     (uint64_t(song_sequence_ != 0) << 16) | (uint64_t(result) << 17),
+                     std::memory_order_release);
+}
+
+void Engine::clear_song_status(SessionResult result) {
+  const uint64_t sequence = song_sequence_;
+  song_sequence_ = 0;
+  song_entry_ = song_next_ = -1;
+  publish_song(result);
+  reply_session(sequence, result);
+}
+
+void Engine::cue_song_entry(int index) {
+  song_next_ = index;
+  const auto& entry = snap_->song_plan.entries[index];
+  const double edge = song_origin_ + entry.start;
+  for (int c = 0; c < kColumns; ++c) {
+    const auto& slot = snap_->session.columns[c].slots[entry.row];
+    if (slot.clip || slot.stop)
+      session_pending_[c] = {slot.clip ? entry.row : kMute, song_sequence_, edge, false, false, entry.row};
+    // EMPTY: deliberately not even a queued command. Keep the previous owner's note gates and phase.
+  }
+  publish_session();
+}
+
+void Engine::start_song(uint64_t sequence) {
+  const auto reject = [&](SessionResult why) {
+    if (!song_sequence_) publish_song(why);
+    reply_session(sequence, why);
+  };
+  if (sequence <= applied_song_stop_) { reject(SessionResult::Stale); return; }
+  if (playing_.load() || song_sequence_ ||
+      std::any_of(session_runs_.begin(), session_runs_.end(), [](const auto& r) { return r.scene >= 0; }) ||
+      std::any_of(session_pending_.begin(), session_pending_.end(), [](const auto& q) { return q.scene >= 0; })) {
+    reject(SessionResult::Busy);
+    return;
+  }
+  switch (snap_->song_admission) {
+    case SongAdmission::Empty: reject(SessionResult::Empty); return;
+    case SongAdmission::Invalid: reject(SessionResult::Invalid); return;
+    case SongAdmission::Conflict: reject(SessionResult::Conflict); return;
+    case SongAdmission::Unsupported: reject(SessionResult::Unsupported); return;
+    case SongAdmission::Ready: break;
+  }
+  const auto& plan = snap_->song_plan;
+  if (plan.epoch != snap_->session.epoch || plan.generation != snap_->session.generation ||
+      plan.bar_ticks != snap_->bar_ticks || plan.count < 1 || plan.count > kMaxSongSections ||
+      plan.total_ticks <= 0) { reject(SessionResult::Stale); return; }
+  const bool wraps = snap_->loop && tick_ < snap_->loop_end;
+  if (tempo_override_ > 0 || !std::isfinite(snap_->tempo) || snap_->tempo <= 0 ||
+      tick_ < 0 || (!wraps && tick_ + plan.total_ticks + 1 > std::numeric_limits<Tick>::max())) {
+    reject(SessionResult::Unsupported);
+    return;
+  }
+  song_previous_mode_ = session_mode_.load();
+  song_sequence_ = sequence;
+  song_entry_ = -1;
+  song_origin_ = tick_;  // launch the first Scene at phase zero, regardless of the Arrangement cursor
+  cue_song_entry(0);
+  session_mode_.store(true);
+  apply_command(Command{Command::Play, 0, 0, 0, nullptr});
+  // Starting in the remainder of a split audio grid must not advance one clock ahead of the other.
+  phase_clock_ = anchor_clock_ = clock_ + (kSubBlock - clock_ % kSubBlock) % kSubBlock;
+  publish_song(SessionResult::Queued);
+  reply_session(sequence, SessionResult::Queued);
+}
+
+void Engine::finish_song(SessionResult result) {
+  if (!song_sequence_) return;
+  // A Song owns the transport it explicitly started. Remove only sequenced gates; an external
+  // keyboard, a held performance pad and a timed audition have their own owners and releases.
+  // Plugins with an audible background arrangement were refused at UI-side preflight.
+  if (playing_.load() && snap_->midi_clock_out) midi_out(MidiMessage{0xFC, 0, 0}, clock_);
+  playing_.store(false);
+  clear_session();  // specifically releases the outgoing run, CC holds and per-track expression
+  for (auto& v : voices_)
+    if (v->sequenced && v->track >= 0 && v->gate > 0) release(*v);
+  for (auto& off : pending_offs_) {
+    if (off.samples <= 0 || off.track < 0) continue;  // timed audition is not Song content
+    release_midi(MidiEvent{MidiEvent::Message, clock_, 0, {off.status, off.pitch, 0}});
+    off.samples = 0;
+  }
+  // Unclaimed Arrangement tracks can have held automation too. Release its ownership, not an
+  // independent live axis on such a track; update_performance returns unowned wires to baseline.
+  std::fill(std::begin(lane_counts_), std::end(lane_counts_), 0);
+  reset_midi_cc();
+  session_mode_.store(song_previous_mode_);
+  publish_session_captures();
+  clear_song_status(result);
+  stop_generation_.fetch_add(1, std::memory_order_release);
 }
 
 Engine::SessionState Engine::session_state(int column) const {
@@ -129,16 +229,22 @@ void Engine::reply_session(uint64_t sequence, SessionResult result) {
 }
 
 void Engine::apply_session(const SessionRequest& request, uint64_t sequence) {
+  const bool start = request.action == SessionAction::StartSong;
   if (!snap_ || !snap_->session.epoch || !workers_.empty()) {
+    if (start && !song_sequence_) publish_song(SessionResult::Unavailable);
     reply_session(sequence, SessionResult::Unavailable);
     return;
   }
   const SnapSession& grid = snap_->session;
   if (sequence <= applied_stop_ || request.epoch != grid.epoch ||
       request.version != snap_->revision || request.generation != grid.generation) {
+    if (start && !song_sequence_) publish_song(SessionResult::Stale);
     reply_session(sequence, SessionResult::Stale);
     return;
   }
+  if (start) { start_song(sequence); return; }
+  // A different command cannot replace just part of the Song's preflighted scene group.
+  if (song_sequence_) { reply_session(sequence, SessionResult::Busy); return; }
   if (request.action == SessionAction::Enter || request.action == SessionAction::Exit) {
     if (playing_.load()) {
       reply_session(sequence, SessionResult::Busy);
@@ -248,7 +354,7 @@ void Engine::apply_session(const SessionRequest& request, uint64_t sequence) {
     for (auto& item : candidate)
       if (item.sequence == sequence) item.release_only = true;
   }
-  if (content && session_cc_conflict(rows)) {
+  if (content && session_cc_conflict(*snap_, rows)) {
     reply_session(sequence, SessionResult::Conflict);
     return;
   }
@@ -261,38 +367,6 @@ void Engine::apply_session(const SessionRequest& request, uint64_t sequence) {
   }
   publish_session();
   reply_session(sequence, SessionResult::Queued);
-}
-
-bool Engine::session_cc_conflict(const std::array<int, kColumns>& rows) const {
-  // Same channel + controller is one physical wire. Incoming Session locks/lanes
-  // cannot take that wire from another Session or from another track's Arrangement
-  // (which may be returned at any time). Arrangement-only collisions keep their legacy behavior.
-  const auto& grid = snap_->session;
-  std::bitset<16 * 128> sessions;
-  for (int col = 0; col < kColumns; ++col) {
-    const int row = rows[col];
-    const auto& column = grid.columns[col];
-    if (row < 0 || row >= kScenes || column.render_index < 0) continue;
-    const auto& track = snap_->tracks[column.render_index];
-    const uint8_t cc = column.slots[row].cc;
-    if (!cc || track.instrument != InstrumentType::MidiOut || !track.audible) continue;
-    const int channel = (track.midi_channel & 15) * 128;
-    for (int i = 0; i < 2; ++i) {
-      if (!(cc & (1 << i))) continue;
-      const int controller = track.midi_cc[i] & 127;
-      if (sessions.test(channel + controller)) return true;
-      for (const auto& other : snap_->tracks) {
-        if (&other == &track || !other.audible || other.instrument != InstrumentType::MidiOut ||
-            (other.midi_channel & 15) != (track.midi_channel & 15)) continue;
-        for (int j = 0; j < 2; ++j)
-          if ((other.arrangement_cc & (1 << j)) && (other.midi_cc[j] & 127) == controller) return true;
-      }
-    }
-    // CC A and B may intentionally target the same controller within one track.
-    for (int i = 0; i < 2; ++i)
-      if (cc & (1 << i)) sessions.set(channel + (track.midi_cc[i] & 127));
-  }
-  return false;
 }
 
 void Engine::release_session(int column) {
@@ -400,10 +474,17 @@ void Engine::reconcile_session_pending(const Snapshot& next, const std::array<in
 
 void Engine::reconcile_session_snapshot(const Snapshot& next) {
   const Snapshot& old = *snap_;
+  // Every read of outgoing sources (and their note-offs) occurs before the old Snapshot is retired.
+  // Compatible content/recording edits can ride the same runs; a changed Scene, route, clock or
+  // unplayable future section must stop the whole chain, never just drop a single pending column.
   const bool same_epoch = old.session.epoch == next.session.epoch;
   if (!same_epoch && session_mode_.load()) {
+    if (song_sequence_) clear_song_status(SessionResult::Stale);
+    // Preserve the existing project-replacement panic for physical pads and their old routes.
     apply_command(Command{Command::Stop, 0, 0, 0, nullptr});
     leave_session();
+  } else if (song_sequence_ && !compatible_song_snapshots(old, next)) {
+    finish_song(next.song_admission == SongAdmission::Conflict ? SessionResult::Conflict : SessionResult::Stale);
   }
   // Map old identities before handing the old snapshot to its retirement queue.
   // A sample or MIDI gate must never silently migrate to the new occupant of its index.
@@ -510,6 +591,29 @@ void Engine::session_trace(SessionEvent::Kind kind, uint64_t run, int id, float 
 }
 
 void Engine::session_grid(double tps, double now) {
+  if (song_sequence_ && song_next_ < 0) {
+    const double end = song_origin_ + snap_->song_plan.total_ticks;
+    if (end <= now + kTickTolerance) {
+      for (int c = 0; c < kColumns; ++c)
+        if (session_runs_[c].run)
+          schedule_session_notes(c, std::nextafter(end - session_runs_[c].origin, -INFINITY), tps);
+      // The callback evaluates the edge on its sample grid; report the exact musical end
+      // rather than the first fractional tick beyond it. Keep Arrangement's loop coordinate.
+      const double overshoot = std::max(0.0, now - end);
+      double final_tick = tick_ - overshoot;
+      if (snap_->loop && looped_ && final_tick < snap_->loop_start &&
+          tick_ >= snap_->loop_start && tick_ < snap_->loop_end)
+        final_tick += double(snap_->loop_end) - snap_->loop_start;
+      if (std::abs(final_tick - std::round(final_tick)) < kTickTolerance) final_tick = std::round(final_tick);
+      if (snap_->loop && looped_ && final_tick == snap_->loop_end) final_tick = snap_->loop_start;
+      tick_ = final_tick;
+      elapsed_ = snap_->song_plan.total_ticks;
+      finish_song(SessionResult::Applied);
+      return;
+    }
+  }
+  const bool song_edge = song_sequence_ && song_next_ >= 0 &&
+      song_origin_ + snap_->song_plan.entries[song_next_].start <= now + kTickTolerance;
   std::array<int, kColumns> rows{};
   bool check_launch = false;
   for (int col = 0; col < kColumns; ++col) {
@@ -519,7 +623,8 @@ void Engine::session_grid(double tps, double now) {
     rows[col] = due ? pending.scene : session_runs_[col].scene;
   }
   // A later launch or cancellation can change the plan after it was accepted.
-  const bool conflict = check_launch && session_cc_conflict(rows);
+  const bool conflict = check_launch && session_cc_conflict(*snap_, rows);
+  if (song_edge && conflict) { finish_song(SessionResult::Conflict); return; }
   uint64_t applied = 0;
   SessionResult result = SessionResult::Applied;
   bool returned = false;
@@ -576,6 +681,16 @@ void Engine::session_grid(double tps, double now) {
       session_mode_.store(false);
     publish_session();
     reply_session(applied, result);
+  }
+
+  // A rest-only section has no pending columns but is still one real Song entry. Install the
+  // next entry here, BEFORE Arrangement looks ahead for onsets in the current grid block.
+  if (song_edge) {
+    song_entry_ = song_next_;
+    song_next_ = -1;
+    if (song_entry_ + 1 < snap_->song_plan.count) cue_song_entry(song_entry_ + 1);
+    publish_song(SessionResult::Applied);
+    reply_session(song_sequence_, SessionResult::Applied);
   }
 
   // The view of the active source is shared by the lane and note consumers.

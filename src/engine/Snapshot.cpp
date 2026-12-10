@@ -1,6 +1,7 @@
 #include "engine/Snapshot.h"
 
 #include <algorithm>
+#include <bitset>
 #include <cmath>
 
 #include "engine/Sample.h"
@@ -40,8 +41,12 @@ std::unique_ptr<Snapshot> build_snapshot(const Project& p, int max_tracks, uint6
   s->revision = revision;
   s->tempo = p.tempo;
   s->swing_unit = swing_unit(p.swing_grid);
-  s->bar_beats = float(p.bar_ticks()) / float(kTicksPerQuarter);
-  s->bar_ticks = p.bar_ticks();
+  // An invalid in-memory/imported meter cannot divide by zero before Song admission gets
+  // a chance to reject it. Never rewrite the project; ordinary render projection gets 4/4.
+  const bool valid_meter = p.time_sig_num >= 1 && p.time_sig_num <= kTimeSigNumMax &&
+      std::find(std::begin(kTimeSigDens), std::end(kTimeSigDens), p.time_sig_den) != std::end(kTimeSigDens);
+  s->bar_ticks = valid_meter ? p.bar_ticks() : 4 * kTicksPerQuarter;
+  s->bar_beats = float(s->bar_ticks) / float(kTicksPerQuarter);
   s->midi_clock_out = p.midi_clock == MidiClock::Send;
   s->loop = p.loop && p.loop_end > p.loop_start;
   s->loop_start = p.loop_start;
@@ -51,10 +56,12 @@ std::unique_ptr<Snapshot> build_snapshot(const Project& p, int max_tracks, uint6
   s->clips.reserve(p.clips.size());  // placements keep pointers into this vector
   for (const Clip& c : p.clips) {
     SnapClip sc;
+    sc.id = c.id;
     sc.length = std::max<Tick>(1, c.loopLengthTicks());
     for (const Note& n : c.notes)
       // A disabled step is still an editable Note, but schedules neither sound nor locks.
-      if (n.enabled && n.start >= 0 && n.start < c.length && n.length > 0) sc.notes.push_back(n);
+      if (n.enabled && n.start >= 0 && n.start < c.length && n.length > 0 &&
+          n.num_locks <= kMaxLocksPerNote) sc.notes.push_back(n);
     std::stable_sort(sc.notes.begin(), sc.notes.end(),
                      [](const Note& a, const Note& b) { return a.start < b.start; });
     for (const Lane& l : c.lanes)
@@ -183,6 +190,113 @@ std::unique_ptr<Snapshot> build_snapshot(const Project& p, int max_tracks, uint6
   return s;
 }
 
+bool session_cc_conflict(const Snapshot& snapshot, const std::array<int, SessionGrid::kColumns>& rows) {
+  // Same channel + controller is one physical wire. Incoming Session locks/lanes
+  // cannot take that wire from another Session or from another track's Arrangement
+  // (which may be returned at any time). Arrangement-only collisions keep their legacy behavior.
+  const auto& grid = snapshot.session;
+  std::bitset<16 * 128> sessions;
+  for (int col = 0; col < SessionGrid::kColumns; ++col) {
+    const int row = rows[col];
+    const auto& column = grid.columns[col];
+    if (row < 0 || row >= SessionGrid::kScenes || column.render_index < 0) continue;
+    const auto& track = snapshot.tracks[column.render_index];
+    const uint8_t cc = column.slots[row].cc;
+    if (!cc || track.instrument != InstrumentType::MidiOut || !track.audible) continue;
+    const int channel = (track.midi_channel & 15) * 128;
+    for (int i = 0; i < 2; ++i) {
+      if (!(cc & (1 << i))) continue;
+      const int controller = track.midi_cc[i] & 127;
+      if (sessions.test(channel + controller)) return true;
+      for (const auto& other : snapshot.tracks) {
+        if (&other == &track || !other.audible || other.instrument != InstrumentType::MidiOut ||
+            (other.midi_channel & 15) != (track.midi_channel & 15)) continue;
+        for (int j = 0; j < 2; ++j)
+          if ((other.arrangement_cc & (1 << j)) && (other.midi_cc[j] & 127) == controller) return true;
+      }
+    }
+    // CC A and B may intentionally target the same controller within one track.
+    for (int i = 0; i < 2; ++i)
+      if (cc & (1 << i)) sessions.set(channel + (track.midi_cc[i] & 127));
+  }
+  return false;
+}
+
+bool compatible_song_snapshots(const Snapshot& a, const Snapshot& b) {
+  const auto& p = a.song_plan;
+  const auto& q = b.song_plan;
+  if (a.song_admission != SongAdmission::Ready || b.song_admission != SongAdmission::Ready ||
+      a.session.epoch != b.session.epoch || a.session.generation != b.session.generation ||
+      p.count != q.count || p.epoch != q.epoch || p.generation != q.generation ||
+      p.bar_ticks != q.bar_ticks || p.total_ticks != q.total_ticks ||
+      a.tempo != b.tempo || a.bar_ticks != b.bar_ticks || a.loop != b.loop ||
+      a.loop_start != b.loop_start || a.loop_end != b.loop_end || a.swing_unit != b.swing_unit ||
+      a.midi_clock_out != b.midi_clock_out || a.tracks.size() != b.tracks.size()) return false;
+  for (int i = 0; i < p.count; ++i) {
+    const auto& x = p.entries[i];
+    const auto& y = q.entries[i];
+    if (x.scene != y.scene || x.row != y.row || x.start != y.start || x.duration != y.duration) return false;
+  }
+  for (size_t i = 0; i < a.tracks.size(); ++i) {
+    const auto& x = a.tracks[i];
+    const auto& y = b.tracks[i];
+    if (x.track_id != y.track_id || x.instrument != y.instrument ||
+        x.session_column != y.session_column || x.audible != y.audible ||
+        x.timing_ms != y.timing_ms || x.swing != y.swing) return false;
+    if (x.instrument == InstrumentType::MidiOut &&
+        (x.midi_channel != y.midi_channel || x.midi_cc[0] != y.midi_cc[0] ||
+         x.midi_cc[1] != y.midi_cc[1] || x.arrangement_cc != y.arrangement_cc ||
+         x.expression_channel_isolated != y.expression_channel_isolated)) return false;
+  }
+  if (a.session.scenes != b.session.scenes) return false;
+  for (int i = 0; i < SessionGrid::kColumns; ++i) {
+    const auto& x = a.session.columns[i];
+    const auto& y = b.session.columns[i];
+    if (x.track != y.track || x.render_index != y.render_index) return false;
+    for (int r = 0; r < SessionGrid::kScenes; ++r) {
+      const auto& old = x.slots[r];
+      const auto& fresh = y.slots[r];
+      if (old.id != fresh.id || old.stop != fresh.stop || old.cc != fresh.cc ||
+          bool(old.clip) != bool(fresh.clip) || (old.clip && old.clip->length != fresh.clip->length))
+        return false;
+    }
+  }
+  return true;
+}
+
+static SongAdmission project_song(Snapshot& s, const Project& project, const SessionGrid& grid) {
+  s.song_plan = {};
+  if (grid.song.empty()) return SongAdmission::Empty;
+  // Bound the deltas visited by the grid; use the same supported range as the tempo editor.
+  if (!std::isfinite(project.tempo) || project.tempo < 20 || project.tempo > 300) return SongAdmission::Invalid;
+  // This project can keep following MIDI in ordinary Session. Song explicitly owns its transport.
+  if (project.midi_clock == MidiClock::Follow) return SongAdmission::Unsupported;
+#if TWILL_PLUGINS
+  // Plugin timed gates do not distinguish background Arrangement vs live/audition ownership.
+  // Do not promise an isolated Song stop if a background plugin arrangement would run.
+  for (const auto& track : s.tracks)
+    if (track.audible && track.instrument == InstrumentType::Plugin && !track.placements.empty())
+      return SongAdmission::Unsupported;
+#endif
+  std::string error;  // UI thread only
+  if (!plan_song(project, grid, s.song_plan, error)) return SongAdmission::Invalid;
+  std::array<int, SessionGrid::kColumns> owners;
+  owners.fill(-1);  // clean start, uncovered columns continue Arrangement
+  for (int i = 0; i < s.song_plan.count; ++i) {
+    const int row = s.song_plan.entries[i].row;
+    for (int c = 0; c < SessionGrid::kColumns; ++c) {
+      const auto& col = s.session.columns[c];
+      const auto& slot = col.slots[row];
+      if (!slot.id && !grid.columns[c].stops[row]) continue;
+      if (col.render_index < 0) return SongAdmission::Unsupported;  // current device's track limit
+      if (slot.id && (!slot.clip || slot.clip->length <= 0)) return SongAdmission::Invalid;
+      owners[c] = slot.id ? row : SessionGrid::kScenes;  // STOP or new run; EMPTY leaves owner untouched
+    }
+    if (session_cc_conflict(s, owners)) return SongAdmission::Conflict;
+  }
+  return SongAdmission::Ready;
+}
+
 void project_session(Snapshot& snapshot, const Project& project, const SessionGrid& grid) {
   auto& session = snapshot.session;
   session = {};
@@ -194,7 +308,7 @@ void project_session(Snapshot& snapshot, const Project& project, const SessionGr
     auto& projected = session.columns[column];
     projected.track = grid.columns[column].track;
     const int index = grid.track_index(project, column);
-    if (index >= 0 && index < int(snapshot.tracks.size())) {
+    if (index >= 0 && index < int(snapshot.tracks.size()) && snapshot.tracks[index].track_id == projected.track) {
 #if TWILL_PLUGINS
       if (snapshot.tracks[index].instrument != InstrumentType::Plugin)
 #endif
@@ -215,11 +329,14 @@ void project_session(Snapshot& snapshot, const Project& project, const SessionGr
         }
         found = i;
       }
-      if (found == project.clips.size() || project.clips[found].length <= 0) continue;
+      if (found == project.clips.size() || found >= snapshot.clips.size() ||
+          snapshot.clips[found].id != slot.id || project.clips[found].length <= 0 ||
+          snapshot.clips[found].length != project.clips[found].loopLengthTicks()) continue;
       slot.clip = &snapshot.clips[found];
       slot.cc = slot.clip->cc;
     }
   }
+  snapshot.song_admission = project_song(snapshot, project, grid);
 }
 
 }  // namespace twill

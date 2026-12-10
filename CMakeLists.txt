@@ -73,6 +73,8 @@ add_library(twill_core STATIC
   src/model/Edit.cpp
   src/model/Project.cpp
   src/model/Session.cpp
+  src/model/SongPlan.cpp
+  src/model/SongExport.cpp
   src/model/ProjectFile.cpp
   src/model/Scale.cpp
   src/model/DsPreset.cpp
@@ -81,6 +83,7 @@ add_library(twill_core STATIC
   src/platform/Midi.cpp
   src/app/App.cpp
   src/app/AppSession.cpp
+  src/app/AppSong.cpp
   src/app/AppPerformance.cpp
   src/app/AppPerformanceAxes.cpp
   src/app/PerformanceAutomation.cpp

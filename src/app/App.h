@@ -511,6 +511,38 @@ class App {
   void release_performance_axes(bool commit, const Engine::SessionCaptureStamp& end);
   std::string performance_axes_status() const;
   void draw_performance(Canvas& canvas);
+  // Nested Song screen. The chain belongs to the model; only selection and a display cache live here.
+  bool song_open_ = false;
+  int song_cursor_ = 0, song_scroll_ = 0;
+  uint64_t song_start_request_ = 0, song_view_revision_ = ~0ull, song_view_generation_ = 0;
+  uint64_t song_view_epoch_ = 0;
+  Tick song_view_bar_ = 0;
+  int song_total_bars_ = 0;
+  std::vector<int> song_entry_bars_;
+  std::string song_plan_error_;
+  int song_last_entry_ = -1, song_last_queued_ = -1;
+  bool song_last_active_ = false;
+  Engine::SessionResult song_last_result_ = Engine::SessionResult::Idle;
+  bool song_busy() const;
+  bool song_editable();
+  bool song_selection_current(uint64_t revision, uint64_t epoch);
+  bool commit_song_sections(const std::vector<SongSection>& sections, int selection);
+  void open_song();
+  void handle_song();
+  void draw_song(Canvas& canvas);
+  void pointer_song(const Gesture& g);
+  Rect song_list_rect() const;
+  int song_row_height() const;
+  void refresh_song_view();
+  void toggle_song_transport();
+  void open_song_actions();
+  void open_song_entry();
+  void choose_song_scene(bool replace);
+  void preview_song_append();
+  void change_song_repeats(int delta);
+  void rename_song_entry();
+  uint64_t song_name_revision_ = 0, song_name_epoch_ = 0;
+  int song_name_entry_ = -1;
   uint64_t session_request_ = 0, session_seen_reply_ = 0;
   bool session_route_panel_ = false;  // the only Session inspector accepting input while playing
   std::array<uint16_t, SessionGrid::kColumns> session_seen_routes_{};

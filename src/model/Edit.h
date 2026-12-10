@@ -3,12 +3,31 @@
 // the app to build a new snapshot for the engine.
 #pragma once
 #include <cstdint>
+#include <memory>
 #include <vector>
 
 #include "model/Project.h"
 #include "model/Session.h"
 
 namespace twill {
+
+// Confirmed Scene -> Arrangement export, built OFF the audio thread. Each content is
+// independent; its final Clip ID is assigned here and installed in all its geometries.
+// All coordinates are absolute. No caller may nominate/overwrite an existing Clip ID.
+struct SongExportClip {
+  uint64_t track = 0;  // stable Session track, never a UI index
+  Clip content;
+  std::vector<Placement> placements;
+};
+struct SongExportBatch {
+  uint64_t epoch = 0, generation = 0;
+  Tick append_start = 0;
+  std::vector<std::vector<Placement>> expected_arrangements;
+  std::vector<SongExportClip> clips;
+  std::optional<uint64_t> expected_revision;
+};
+struct SongAppendRecord;
+struct SongChange;
 
 struct Edit {
   enum class Kind : uint8_t {
@@ -25,6 +44,7 @@ struct Edit {
     SetTimeSig,                       // before/after = top number + 100 * bottom
     SetScaleLock,                     // before/after = input lock off/on; no clip notes changed
     SetPerformanceAxis,               // a whole reversible mapping, including the axis swapped out
+    SetSong, AppendSong,              // one immutable record shared by both Undo directions
   };
   static Edit of(Kind k) {
     Edit e;
@@ -42,6 +62,8 @@ struct Edit {
   Clip clip, clip_after;
   SessionSlotKey slot_key;
   SessionSlot slot_before, slot_after;
+  std::shared_ptr<const SongChange> song_change;
+  std::shared_ptr<const SongAppendRecord> song_append;
   std::vector<Placement> placements, placements_after;
   Track track_before, track_after;
 };
@@ -82,6 +104,8 @@ class EditHistory {
   ClipId write_arrangement_clip(int track, Placement geometry,
                                 const std::optional<Placement>& expected, Clip content);
   bool set_session_slot(SessionSlotKey key, SessionSlot slot);
+  bool set_song(uint64_t expected_epoch, const std::vector<SongSection>& sections);
+  bool append_song_arrangement(const SongExportBatch& batch, std::string& reason);
   bool set_clip_loop_length(ClipId id, Tick length);
   bool change_clip(const Clip& updated);                      // replaces the clip with the same id
   void set_arrangement(int track, std::vector<Placement> placements);
@@ -127,6 +151,7 @@ class EditHistory {
  private:
   using Group = std::vector<Edit>;
   bool apply(const Edit& e);
+  bool apply_song_append(const SongAppendRecord& record, bool forward);
   static Edit inverse(const Edit& e);
   bool replay(const Group& group, bool reverse);
   ClipId reserve_clip_id();

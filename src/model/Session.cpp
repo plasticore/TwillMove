@@ -4,10 +4,58 @@
 
 namespace twill {
 
+// A bounded, displayable UTF-8 caption; do not serialize control characters, broken
+// multibyte strings, overlong encodings, UTF-16 surrogates, or code points above U+10FFFF.
+bool valid_song_caption(const std::string& caption) {
+  if (caption.size() > kMaxSongCaptionBytes) return false;
+  for (size_t i = 0; i < caption.size();) {
+    const uint8_t lead = uint8_t(caption[i++]);
+    if (lead < 0x80) {
+      if (lead < 0x20 || lead == 0x7f) return false;
+      continue;
+    }
+    if (lead < 0xc2 || lead > 0xf4) return false;
+    const int tail = lead < 0xe0 ? 1 : lead < 0xf0 ? 2 : 3;
+    if (i + size_t(tail) > caption.size()) return false;
+    uint32_t cp = lead & (0x7f >> (tail + 1));
+    for (int j = 0; j < tail; ++j) {
+      const uint8_t b = uint8_t(caption[i++]);
+      if ((b & 0xc0) != 0x80) return false;
+      cp = (cp << 6) | (b & 0x3f);
+    }
+    if (cp < 0xa0 || (tail == 2 && cp < 0x800) || (tail == 3 && cp < 0x10000) ||
+        (cp >= 0xd800 && cp <= 0xdfff) || cp > 0x10ffff) return false;
+  }
+  return true;
+}
+
+bool SongFileSection::valid() const {
+  return row >= 0 && row < SessionFileLayout::kRows && repeats >= 1 && repeats <= kMaxSongRepeats &&
+         valid_song_caption(caption);
+}
+
+bool SessionFileLayout::valid_song(const Project& project) const {
+  if (song.empty()) return true;
+  if (!present || project.tracks.size() > tracks.size() || song.size() > kMaxSongSections ||
+      !std::all_of(song.begin(), song.end(), [](const SongFileSection& s) { return s.valid(); }))
+    return false;
+  // A valid row index that points to a missing Clip would pass the structural checks
+  // but produce an unloadable file. Reject before writing to an existing project.
+  for (size_t i = 0; i < project.tracks.size(); ++i) for (const SessionSlot& slot : tracks[i]) {
+    if (!slot.clip) continue;
+    const Clip* cl = project.find_clip(slot.clip);
+    if (slot.stop || !cl || cl->loopLengthTicks() <= 0 ||
+        std::count_if(project.clips.begin(), project.clips.end(),
+                      [&](const Clip& c) { return c.id == slot.clip; }) != 1) return false;
+  }
+  return true;
+}
+
 void SessionGrid::install(Project& project) {
   ++epoch;
   ++generation;
   columns = {};
+  song.clear();
   removed_tracks_.clear();
   for (int row = 0; row < kScenes; ++row) scenes[row] = uint64_t(row + 1);
   next_scene_ = kScenes;
@@ -183,6 +231,15 @@ void SessionGrid::seed(const Project& project) {
 
 SessionFileLayout SessionGrid::file_layout(const Project& project) const {
   SessionFileLayout saved;
+  if (!song.empty()) {
+    saved.present = true;  // never reconstruct a chained scene from Arrangement seed order
+    saved.song.reserve(song.size());
+    for (const auto& section : song) {
+      const int row = epoch && std::count(scenes.begin(), scenes.end(), section.scene) == 1
+          ? row_for_scene(section.scene) : -1;
+      saved.song.push_back({row, section.repeats, section.caption});
+    }
+  }
   for (size_t i = 0; i < project.tracks.size() && i < saved.tracks.size(); ++i) {
     const Track& track = project.tracks[i];
     const Column* c = find_column(track.session_id);
@@ -200,8 +257,11 @@ SessionFileLayout SessionGrid::file_layout(const Project& project) const {
   return saved;
 }
 
-void SessionGrid::restore_layout(const Project& project, const SessionFileLayout& saved) {
-  if (!saved.present) { seed(project); return; }
+bool SessionGrid::restore_layout(const Project& project, const SessionFileLayout& saved) {
+  if ((!epoch && !saved.song.empty()) || !saved.valid_song(project)) return false;
+  if (!song.empty()) ++generation;
+  song.clear();
+  if (!saved.present) { seed(project); return true; }
   // install/refresh have already given this song fresh live identities. Track order is only
   // consulted here; moves and undo after load still follow the runtime track IDs.
   for (size_t i = 0; i < project.tracks.size() && i < saved.tracks.size(); ++i) {
@@ -219,7 +279,10 @@ void SessionGrid::restore_layout(const Project& project, const SessionFileLayout
       column.stops[row] = saved.tracks[i][row].stop;
     }
   }
+  song.reserve(saved.song.size());
+  for (const auto& s : saved.song) song.push_back({scenes[size_t(s.row)], s.repeats, s.caption});
   ++generation;
+  return true;
 }
 
 }  // namespace twill
