@@ -734,12 +734,16 @@ void ui_and_pressure() {
   tap(kDown); tap(kUp);
   CHECK(!app.engine().playing() && !app.engine().session_mode());
 
-  // A seeded clip runs with one L1 press. The next L1 queues and then cancels.
+  // L1 must still be available for L1+Y while held. A plain tap launches on release.
   const int block = Engine::kSubBlock;
+  frame(kL);
+  frame(kL);
+  CHECK(!app.engine().playing() && !app.engine().session_mode());
+  CHECK(app.engine().session_state(0).active == -1 && app.engine().session_state(0).queued == -1);
   const int first_grid = (samples + block - 1) / block * block;
   const int bar_frames = int(std::lround(double(app.project().bar_ticks()) * 60 * Engine::kSampleRate /
                                          (app.project().tempo * Q)));
-  tap(kL);
+  frame(0);
   CHECK(app.engine().session_mode() && app.engine().session_state(0).active == 0);
   tap(kDown);
   tap(kL);
