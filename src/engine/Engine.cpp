@@ -511,6 +511,8 @@ void Engine::apply_command(const Command& c) {
       finish_song(SessionResult::Applied);
       break;
     case Command::Stop:
+      macro_dsp_.set({}, snap_);
+      publish_performance_macro();
       music_capture_->refuse_loop(MusicCaptureState::LoopChanged);
       arp_transport_change(false);
       clear_performance_axes();
@@ -1874,9 +1876,49 @@ MusicLoopTarget loop_target(const Engine::SessionCaptureStamp& s) {
 }  // namespace
 
 uint64_t Engine::start_session_loop_capture(uint64_t project, const SessionCaptureStamp& source) {
-  if (!project || !source.epoch || !source.scene || !source.track || !source.run ||
+  if (performance_macro_busy() || !project || !source.epoch || !source.scene || !source.track || !source.run ||
       !source.clip || source.length <= 0) return 0;
   return music_capture_->request_start(project, loop_target(source));
+}
+
+
+void Engine::set_performance_macro(const PerformanceMacroRequest& request) {
+  // Single writer. The consumer never waits for an in-flight publication.
+  auto& m = macro_mailbox_;
+  const uint64_t version = m.version.load(std::memory_order_relaxed) + 2;
+  m.version.store(version - 1);
+  m.project.store(request.project);
+  m.stop.store(request.stop);
+  m.solo.store(request.solo);
+  m.flags.store(uint32_t(request.muted_groups & 3u) | (uint32_t(request.filter) << 2) |
+                (request.releasing ? 16u : 0u));
+  m.version.store(version);
+}
+
+void Engine::read_performance_macro() {
+  const auto& m = macro_mailbox_;
+  const uint64_t version = m.version.load();
+  if (version == macro_seen_ || (version & 1)) return;
+  PerformanceMacroRequest request;
+  request.project = m.project.load();
+  request.stop = m.stop.load();
+  request.solo = m.solo.load();
+  const uint32_t flags = m.flags.load();
+  if (m.version.load() != version) return;
+  macro_seen_ = version;
+  request.muted_groups = uint8_t(flags & 3u);
+  request.filter = PerformanceFilter((flags >> 2) & 3u);
+  request.releasing = (flags & 16u) != 0;
+  if (request.stop != stop_generation_.load(std::memory_order_relaxed) || music_capture_->audio_loop_active())
+    request = {};  // a held command from the old transport or a running bounce is never replayed
+  macro_dsp_.set(request, snap_);
+  publish_performance_macro();
+}
+
+void Engine::publish_performance_macro() {
+  const bool active = macro_dsp_.active();
+  if (macro_audible_.load(std::memory_order_relaxed) != active)
+    macro_audible_.store(active, std::memory_order_release);
 }
 
 void Engine::loop_capture_clock(bool scheduled, double tps) {
@@ -1916,6 +1958,7 @@ void Engine::capture_boundary(bool frames) {
   music_capture_->audio_boundary(clock_, snapshot != nullptr, frames,
       snapshot ? snapshot->mix_project_generation : 0, snapshot ? snapshot->session.epoch : 0,
       [this] { return audition_blocks_capture(); });
+  if (macro_dsp_.active()) music_capture_->refuse_loop(MusicCaptureState::PerformanceBusy);
 }
 
 bool Engine::audition_blocks_capture() {
@@ -2004,6 +2047,8 @@ void Engine::render_block(float* out, int frames) {
     adopt_inserts(old, *s, matches);  // last old-plan reads precede publishing it to outgoing_
     music_capture_->audio_scope(s->mix_project_generation, s->session.epoch);
     snap_ = s;
+    macro_dsp_.adopt(old, *s);
+    publish_performance_macro();
     // Sampler voices on a sample the new snapshot doesn't use stop here, so it can be freed.
     for (auto& v : voices_) {
       if (v->track < 0 || v->instrument != InstrumentType::Sampler || !v->sample) continue;
@@ -2033,6 +2078,7 @@ void Engine::render_block(float* out, int frames) {
   // Commands after the snapshot, so an audition plays the newest settings when not capturing.
   retry_midi_offs();
   drain_commands();
+  read_performance_macro();
   collect_session_note_owners();
   if (snap_) read_performance_axes(true);
   // A snapshot may move, mute or remove a track even in a split callback with no new grid tick.
@@ -2066,6 +2112,7 @@ void Engine::render_block(float* out, int frames) {
     const int n = std::min(int(kSubBlock - clock_ % kSubBlock), frames - pos);
     const bool grid_start = clock_ % kSubBlock == 0;
     const bool grid_end = (clock_ + uint64_t(n)) % kSubBlock == 0;
+    if (pos && grid_start) read_performance_macro();
 #if TWILL_PLUGINS
     // A plugin block ends here: each plugin plays it, and it sounds over the one starting.
     if (clock_ % kPluginBlock == 0) run_plugins();
@@ -2195,6 +2242,8 @@ void Engine::render_block(float* out, int frames) {
     } else {
       for (int k = 0; k < n_jobs_; ++k) render_voice(*voices_[size_t(jobs_[k])], n, grid_start, grid_end, glide_step, job_out_[k]);
     }
+    decltype(macro_dsp_)::Gates performance_gates;
+    macro_dsp_.mix_gates(performance_gates, n);
     const bool group_mix = group_mixer_.active();
     const GroupMixer<kSubBlock>::Buses buses{out + 2 * pos, bus_chorus, bus_delay, bus_reverb};
     if (group_mix) group_mixer_.begin();
@@ -2215,25 +2264,28 @@ void Engine::render_block(float* out, int frames) {
         if (group_mix) group_mixer_.mark_audition_for_route(vo.tl, group_inserts_);
       }
       const unsigned track_bit = 1u << vo.tl;
+      const float* solo = performance_gates.track(vo.tl);
       if (inserted_tracks & track_bit) {
         // Inserted dry is added once below. Every send stays here in its original
         // voice order, retaining its individual gain, including per-pad Kit sends.
-        if (group_mix) group_mixer_.add_voice_sends(vo, buses, n);
+        if (group_mix) group_mixer_.add_voice_sends(vo, buses, n, solo);
         else if (vo.sends) {
           for (int i = 0; i < n; ++i) {
-            const float l = vo.l[i], r = vo.r[i];
+            float l = vo.l[i], r = vo.r[i];
+            if (solo) { l *= solo[i]; r *= solo[i]; }
             bus_chorus[2 * i] += l * vo.send_c, bus_chorus[2 * i + 1] += r * vo.send_c;
             bus_delay[2 * i] += l * vo.send_d, bus_delay[2 * i + 1] += r * vo.send_d;
             bus_reverb[2 * i] += l * vo.send_r, bus_reverb[2 * i + 1] += r * vo.send_r;
           }
         }
       } else if (group_mix) {
-        group_mixer_.add_voice(vo, buses, n);
+        group_mixer_.add_voice(vo, buses, n, solo);
       } else {
         // Compatibility path: no group or solo gate; retain the old voice sums and wet sends exactly.
         float* o = out + 2 * pos;
         for (int i = 0; i < n; ++i) {
-          const float l = vo.l[i], r = vo.r[i];
+          float l = vo.l[i], r = vo.r[i];
+          if (solo) { l *= solo[i]; r *= solo[i]; }
           o[2 * i] += l;
           o[2 * i + 1] += r;
           if (vo.sends) {  // after the track's level and pan
@@ -2252,7 +2304,9 @@ void Engine::render_block(float* out, int frames) {
       for (int t = 0; t < kMaxTracks; ++t) {
         if (!(inserted_tracks & (1u << t))) continue;
         const float* dry = track_insert_dry_[t].data();
-        if (group_mix) group_mixer_.add_track_dry(t, dry, buses, n);
+        const float* solo = performance_gates.track(t);
+        if (group_mix) group_mixer_.add_track_dry(t, dry, buses, n, solo);
+        else if (solo) for (int j = 0; j < 2 * n; ++j) buses.dry[j] += dry[j] * solo[j / 2];
         else for (int j = 0; j < 2 * n; ++j) buses.dry[j] += dry[j];
       }
     }
@@ -2283,6 +2337,7 @@ void Engine::render_block(float* out, int frames) {
       const int at = int(clock_ % kPluginBlock);
       float* o = out + 2 * pos;
       float& meter = peaks[ti];
+      const float* solo = performance_gates.track(ti);
       for (int i = 0; i < n; ++i) {
         float l = pt.out[0][at + i] * gl, r = pt.out[1][at + i] * gr;
         meter = std::max(meter, std::max(std::fabs(l), std::fabs(r)));  // track meter is pre-group
@@ -2290,6 +2345,7 @@ void Engine::render_block(float* out, int frames) {
           const float gate = group_mixer_.direct_weight(ti, i);
           l *= gate; r *= gate;
         }
+        if (solo) { l *= solo[i]; r *= solo[i]; }
         o[2 * i] += l;
         o[2 * i + 1] += r;
         bus_chorus[2 * i] += l * send_c, bus_chorus[2 * i + 1] += r * send_c;
@@ -2300,7 +2356,10 @@ void Engine::render_block(float* out, int frames) {
 #endif
 
     if (group_mix) {
-      group_mixer_.finish(buses, n, group_peaks, group_inserts_);
+      std::array<const float*, kMixGroupCount> mutes{};
+      for (int g = 0; g < kMixGroupCount; ++g)
+        if (performance_gates.group_mask & (1u << g)) mutes[g] = performance_gates.groups[g].data();
+      group_mixer_.finish(buses, n, group_peaks, group_inserts_, mutes);
       if (!group_mixer_.active())
         for (auto& insert : group_inserts_) insert.clear();  // disconnected group cannot leak a prior tail
     }
@@ -2321,6 +2380,9 @@ void Engine::render_block(float* out, int frames) {
       master_audition |= master_insert_.audition_history();
       master_insert_.process(block, n);
     }
+
+    macro_dsp_.process_filter(block, n);  // the saved insert remains intact; device/preview audio is not filtered
+    publish_performance_macro();
 
     // The sample browser's preview skips the Music insert, as well as its shared sends.
     if (preview_) {

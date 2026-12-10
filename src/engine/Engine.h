@@ -24,6 +24,7 @@
 #include "engine/Sample.h"
 #include "engine/Snapshot.h"
 #include "engine/VoiceDsp.h"
+#include "engine/PerformanceMacro.h"
 #include "model/PerformanceArp.h"
 #include "platform/Midi.h"
 #if TWILL_PLUGINS
@@ -200,6 +201,9 @@ class Engine {
   // Exact, next full cycle of this already-playing Session source; self-completes at
   // the scheduler's second loop edge, through the creative master but before device monitoring.
   uint64_t start_session_loop_capture(uint64_t project_generation, const SessionCaptureStamp& source);
+  // One UI producer; latest-state mailbox. Clearing is independent of the command queue.
+  void set_performance_macro(const PerformanceMacroRequest& request);
+  bool performance_macro_busy() const { return macro_audible_.load(std::memory_order_acquire); }
   bool stop_music_capture(uint64_t take) { return music_capture_->request_end(take, false); }
   bool cancel_music_capture(uint64_t take) { return music_capture_->request_end(take, true); }
   MusicCaptureInfo music_capture_info(uint64_t take) const { return music_capture_->info(take); }
@@ -564,6 +568,17 @@ class Engine {
   static_assert(std::atomic<float>::is_always_lock_free, "Group meters may not lock the audio callback");
   std::array<std::atomic<float>, kMixGroupCount> group_peak_{};
   GroupMixer<kSubBlock> group_mixer_;
+  PerformanceMacroDsp<kSubBlock, kSampleRate> macro_dsp_;
+  struct MacroMailbox {
+    std::atomic<uint64_t> version{0}, project{0}, stop{0}, solo{0};
+    std::atomic<uint32_t> flags{0};
+  } macro_mailbox_;
+  static_assert(std::atomic<uint64_t>::is_always_lock_free && std::atomic<uint32_t>::is_always_lock_free,
+                "Performance control must not take an audio-thread lock");
+  uint64_t macro_seen_ = 0;  // audio thread only
+  std::atomic<bool> macro_audible_{false};
+  void read_performance_macro();
+  void publish_performance_macro();
   std::array<InsertProcessor, kMaxTracks> track_inserts_{};
   std::array<InsertProcessor, kMixGroupCount> group_inserts_{};
   InsertProcessor master_insert_{};

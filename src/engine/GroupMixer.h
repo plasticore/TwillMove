@@ -57,26 +57,27 @@ class GroupMixer {
   float direct_weight(int track, int frame) const { return routes_[track].send.value(0, frame); }
 
   template<class VoiceBlock>
-  void add_voice(const VoiceBlock& voice, Buses direct, int n) {
-    add_routed<true, true>(voice, direct, n);
+  void add_voice(const VoiceBlock& voice, Buses direct, int n, const float* solo = nullptr) {
+    add_routed<true, true>(voice, direct, n, solo);
   }
 
   template<class VoiceBlock>
-  void add_voice_sends(const VoiceBlock& voice, Buses direct, int n) {
+  void add_voice_sends(const VoiceBlock& voice, Buses direct, int n, const float* solo = nullptr) {
     // The track insert consumes *only* dry. Preserve individual kit/voice sends and order.
-    if (voice.sends) add_routed<false, true>(voice, direct, n);
+    if (voice.sends) add_routed<false, true>(voice, direct, n, solo);
   }
 
-  void add_track_dry(int track, const float* dry, Buses direct, int n) {
+  void add_track_dry(int track, const float* dry, Buses direct, int n, const float* solo = nullptr) {
     const auto& route = routes_[track];
     for (int path = 0; path <= kMixGroupCount; ++path) {
       if (!route_can_feed(route, path)) continue;
       float* dest = routed_buses(path, direct, n).dry;
-      if (route.send.settled()) {
+      if (route.send.settled() && !solo) {
         for (int j = 0; j < 2 * n; ++j) dest[j] += dry[j];
       } else {
         for (int i = 0; i < n; ++i) {
-          const float weight = route.send.value(path, i);
+          float weight = route.send.value(path, i);
+          if (solo) weight *= solo[i];
           dest[2 * i] += dry[2 * i] * weight;
           dest[2 * i + 1] += dry[2 * i + 1] * weight;
         }
@@ -99,7 +100,8 @@ class GroupMixer {
   }
 
   void finish(Buses out, int n, std::array<float, kMixGroupCount>& peaks,
-              std::array<InsertProcessor, kMixGroupCount>& inserts) {
+              std::array<InsertProcessor, kMixGroupCount>& inserts,
+              const std::array<const float*, kMixGroupCount>& performance_mute = {}) {
     for (int g = 0; g < kMixGroupCount; ++g) {
       auto& insert = inserts[g];
       if (!touched_[g] && insert.active()) groups_[g].clear(n);
@@ -116,7 +118,8 @@ class GroupMixer {
         for (int i = 0; i < n; ++i) {
           for (int c = 0; c < 2; ++c) {
             const int j = 2 * i + c;
-            const float gain = gains_[g].value(c, i);  // same coefficient for dry and every send
+            float gain = gains_[g].value(c, i);  // same coefficient for dry and every send
+            if (performance_mute[g]) gain *= performance_mute[g][i];
             const float dry = in.dry[j] * gain;
             peaks[g] = std::max(peaks[g], std::fabs(dry));
             out.dry[j] += dry;
@@ -214,21 +217,22 @@ class GroupMixer {
   }
 
   template<bool Dry, bool Sends, class VoiceBlock>
-  void add_routed(const VoiceBlock& v, Buses direct, int n) {
+  void add_routed(const VoiceBlock& v, Buses direct, int n, const float* solo) {
     const auto& route = routes_[v.tl];
     if (route.send.settled()) {
-      if (route.target >= 0) add<false, Dry, Sends>(v, routed_buses(route.target, direct, n), n, route, route.target);
+      if (route.target >= 0) add<false, Dry, Sends>(v, routed_buses(route.target, direct, n), n, route, route.target, solo);
       return;
     }
     for (int path = 0; path <= kMixGroupCount; ++path)
-      if (route_can_feed(route, path)) add<true, Dry, Sends>(v, routed_buses(path, direct, n), n, route, path);
+      if (route_can_feed(route, path)) add<true, Dry, Sends>(v, routed_buses(path, direct, n), n, route, path, solo);
   }
 
   template<bool Fading, bool Dry, bool Sends, class VoiceBlock>
-  static void add(const VoiceBlock& v, Buses dest, int n, const TrackPath& route, int path) {
+  static void add(const VoiceBlock& v, Buses dest, int n, const TrackPath& route, int path, const float* solo) {
     for (int i = 0; i < n; ++i) {
       float l = v.l[i], r = v.r[i];
       if constexpr (Fading) { const float w = route.send.value(path, i); l *= w; r *= w; }
+      if (solo) { l *= solo[i]; r *= solo[i]; }
       const int j = 2 * i;
       if constexpr (Dry) {
         dest.dry[j] += l; dest.dry[j + 1] += r;

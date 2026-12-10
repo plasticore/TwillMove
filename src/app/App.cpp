@@ -163,6 +163,7 @@ std::string App::audio_buffer_text() const {
 }
 
 void App::stop() {
+  close_performance_macro();
   shutdown_capture();
   cancel_portable_open();
   finish_portable();  // a requested save isn't abandoned on shutdown
@@ -279,6 +280,7 @@ void App::show(View v) { switch_view(v, false); }
 
 void App::switch_view(View v, bool transfer_arp) {
   if (v == view_ || (v == View::Session && !session_prototype_)) return;
+  close_performance_macro();
   session_launch_press_ = {};
   // Leaving Song is navigation only: the callback owns its chain and continues playing.
   if (song_open_) {
@@ -1119,6 +1121,7 @@ void App::install_song_grid(const SessionFileLayout& saved) {
 }
 
 void App::replace_project(Project p, const SessionFileLayout& saved, const AppPortableJob* verified) {
+  close_performance_macro();
   cancel_capture_for_project();
   if (mixer_) mixer_->forget_project();
   clear_arp();
@@ -2208,6 +2211,7 @@ bool App::frame(const InputState& state, Canvas& canvas) {
   pump_capture();
   pump_loads();
   if (exit_pressed) {
+    close_performance_macro();
     menu_used_ = true;
     session_launch_press_ = {};
     roll_->finish_edit();
@@ -2261,9 +2265,12 @@ bool App::frame(const InputState& state, Canvas& canvas) {
     app_has_buttons = true;
   }
   const bool was_performing = performance_open();
+  const bool macro_owns_input = handle_performance_macro_input(state, app_has_buttons && !exit_owns_input);
   if (!app_has_buttons || inspector_open() || notice_open() || input_.held(kSelect) || input_.held(kMenu))
     session_launch_press_ = {};
-  if (!exit_owns_input && was_performing && (state.quit_requested || !app_has_buttons)) {
+  if (macro_owns_input) {
+    // The overlay has already handled this frame; no track editor may consume its buttons.
+  } else if (!exit_owns_input && was_performing && (state.quit_requested || !app_has_buttons)) {
     leave_performance(true);  // system panels/quit must not strand a pad or lose a recorded note
   } else if (app_has_buttons && was_performing) {
     handle_performance(state, now);
@@ -2324,10 +2331,10 @@ bool App::frame(const InputState& state, Canvas& canvas) {
 
   // The pointer, where there is one: the quit menu's, or the app's (a plugin's screen takes none).
   pointer_.update(state.pointer, now, u(4));  // consume physical releases even while input is reserved
-  if (exit_owns_input) pointer_.cancel();
+  if (exit_owns_input || macro_owns_input) pointer_.cancel();
   if (!exit_owns_input && quit_menu_) {
     for (const Gesture& g : pointer_.gestures()) pointer_quit_menu(g);
-  } else if (app_has_buttons && (was_performing || performance_open())) {
+  } else if (!macro_owns_input && app_has_buttons && (was_performing || performance_open())) {
     // Desktop tabs and transport remain reachable. Only Control's visible grid gets cell taps.
     for (const auto& g : pointer_.gestures()) {
       if (!performance_open()) break;
@@ -2335,7 +2342,7 @@ bool App::frame(const InputState& state, Canvas& canvas) {
       if (inspector_open()) pointer_inspector(g);
       else pointer_session(g);
     }
-  } else if (app_has_buttons) {
+  } else if (!macro_owns_input && app_has_buttons) {
     handle_pointer();
   }
 
@@ -2616,7 +2623,8 @@ void App::draw(Canvas& c) {
       c.set_clip(strip);
       if (!strip.intersect(top_bar_).empty()) draw_top_bar(c);
       if (!strip.intersect(content_).empty()) {
-        if (performance_open()) {
+        if (perf_macro_.open) draw_performance_macro(c);
+        else if (performance_open()) {
           if (performance_.control) draw_session(c);
           else draw_performance(c);
         } else if (view_ == View::Arrangement) arrangement_->draw(c);
@@ -2806,6 +2814,8 @@ void App::draw_hint_bar(Canvas& c) {
     hints = {{"A", "save name"}, {"B", "cancel"}, {"X", "part names"}};
   } else if (name_edit_ && name_portable_) {
     hints = {{"A", "save copy"}, {"B", "cancel"}, {"Up/Down", "character"}, {"Y", "delete"}};
+  } else if (perf_macro_.open) {
+    hints = {{"R2+Y", "exit"}, {"L1", "tap launch"}, {"Start", "scene"}, {"R1+Start", "stop"}};
   } else if (performance_open()) {
     const char* back = view_ == View::Arrangement ? "back to arrange" : "browse";
     if (performance_.control && inspector_open())
@@ -2816,7 +2826,7 @@ void App::draw_hint_bar(Canvas& c) {
       hints.push_back({"B", "pads"});
       hints.push_back({"L1+Y", back});
     } else
-      hints = {{"L1", "tap to launch"}, {"L1+A", "rec arm"}, {"L1+B", "control"}, {"L1+Y", back}};
+      hints = {{"R2+Y", "macros"}, {"L1", "tap to launch"}, {"L1+A", "rec arm"}, {"L1+B", "control"}, {"L1+Y", back}};
   } else if (input_.held(kSelect)) {
     // Most important first: the bar drops what doesn't fit (a 640-pixel screen shows about four).
     hints = {{"Left/Right", "view"}, {"X", "settings"}, {"B", "undo"}, {"A", "redo"}};
@@ -2849,7 +2859,7 @@ void App::draw_hint_bar(Canvas& c) {
     if (input_.held(kR)) {
       hints = {{"L1", "mute next bar"}, {"Start", "stop transport"}, {"R2", "launch now"}};
     } else {
-      hints = {{"A", "new / edit clip"}, {"L1", "tap to launch"}, {"L1+Y", "play pads"}, {"X", "cell menu"},
+      hints = {{"A", "new / edit clip"}, {"L1", "tap to launch"}, {"R2+Y", "macros"}, {"L1+Y", "play pads"}, {"X", "cell menu"},
                {"Start", "launch row"}, {"L2/R2", "pages"}};
     }
   } else if (session_locked()) {

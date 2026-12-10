@@ -32,6 +32,7 @@ const char* capture_failure(MusicCaptureState state) {
     case MusicCaptureState::Empty: return "No frames recorded";
     case MusicCaptureState::LoopChanged: return "Playing clip changed or stopped; no loop saved";
     case MusicCaptureState::LoopTooLong: return "Loop exceeds the 30 s WAV limit";
+    case MusicCaptureState::PerformanceBusy: return "Close the performance macro effects and retry";
     case MusicCaptureState::OutputBoost: return "Turn Output boost off. Restart if boost still affects the mix.";
     default: return "Capture did not finish";
   }
@@ -198,6 +199,8 @@ bool App::music_capture_panel() const { return inspector_open() && inspector_tit
 
 bool App::music_capture_claimed() const { return capture_ && capture_->work && !capture_->device; }
 
+bool App::session_loop_exporting() const { return capture_ && capture_->work && capture_->loop; }
+
 bool App::capture_saving() const { return capture_ && capture_->phase == Phase::Saving; }
 
 bool App::session_output_panel() const {
@@ -239,6 +242,10 @@ void App::open_session_outputs(SessionSlotKey key) {
 }
 
 void App::start_session_loop_export(SessionSlotKey key) {
+  if (perf_macro_.active() || engine_->performance_macro_busy()) {
+    message("Wait for performance macros to return to dry before exporting", 5);
+    return;
+  }
   if ((capture_ && capture_->work) || instrument_->recorder_open()) {
     message("Finish or cancel the other recording first", 4);
     return;

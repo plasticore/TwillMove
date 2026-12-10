@@ -101,6 +101,7 @@ add_library(twill_core STATIC
   src/app/AppSong.cpp
   src/app/AppPerformance.cpp
   src/app/AppPerformanceAxes.cpp
+  src/app/AppPerformanceMacro.cpp
   src/app/PerformanceAutomation.cpp
   src/app/AppClipClipboard.cpp
   src/app/PresetLoader.cpp

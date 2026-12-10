@@ -17,6 +17,8 @@ class InputTracker {
   bool released(uint32_t b) const { return (released_ & b) != 0; }
   // Pressed this frame, or auto-repeating while held (for the d-pad).
   bool pressed_or_repeat(uint32_t b) const { return ((pressed_ | repeat_) & b) != 0; }
+  // One global shortcut owns only these edges, not another chord or raw physical state.
+  void mask_edges(uint32_t buttons) { pressed_ &= ~buttons; released_ &= ~buttons; repeat_ &= ~buttons; }
   uint32_t held_mask() const { return held_; }
   uint32_t raw() const { return raw_; }  // every button down, chords and all
   // A modal ownership change (or a disconnected pad) must not turn already-held buttons

@@ -17,7 +17,7 @@ namespace twill {
 enum class MusicCaptureState : uint8_t {
   Idle, Pending, Recording, Complete, Limit, Cancelled, Overflow,
   InvalidSample, Discontinuity, ProjectChanged, AuditionBusy, Empty,
-  LoopChanged, LoopTooLong, OutputBoost
+  LoopChanged, LoopTooLong, OutputBoost, PerformanceBusy
 };
 
 struct MusicCaptureInfo {

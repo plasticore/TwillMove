@@ -1622,6 +1622,209 @@ void ui_edit_session_during_playback() {
   CHECK(!app.engine().playing() && !app.editor_session_capture().run);
   app.stop();
 }
+void performance_macro_audio() {
+  // Fixed internals PCM: synthesized pan isolates both groups without a dependency on a device.
+  Project p = project();
+  SessionGrid grid;
+  grid.install(p); grid.refresh(p, 8);
+  for (int i = 0; i < 2; ++i) {
+    p.tracks[i].mix_track_id = uint64_t(100+i);
+    p.tracks[i].mix_group = uint8_t(i+1);
+    p.tracks[i].pan = i ? 1.f : -1.f;
+    p.clips[i].notes = {note(0, uint8_t(55 + i * 8), 2*Q)};
+    p.clips[i].lanes.clear();
+  }
+  p.master_insert.type = InsertFxType::BusComp;
+  p.master_insert.bus_comp = 30;
+  constexpr uint64_t generation = 42;
+  Engine baseline(16), fx(16);
+  auto start = [&](Engine& e) {
+    auto s = build_snapshot(p, 8, 1);
+    s->mix_project_generation = generation;
+    project_session(*s, p, grid);
+    CHECK(e.submit(std::move(s)));
+    e.play();
+  };
+  auto audio = [&](Engine& e, int frames, int chunk = 257) {
+    std::vector<float> output(size_t(frames * 2));
+    for (int at = 0; at < frames;) {
+      const int n = std::min(chunk, frames - at);
+      HeapCalls heap;
+      callback_heap = &heap;
+      e.render(output.data() + 2 * at, n);
+      callback_heap = nullptr;
+      CHECK(!heap.allocated && !heap.freed);
+      at += n;
+    }
+    return output;
+  };
+  auto power = [](const std::vector<float>& x, int c) {
+    double sum = 0;
+    for (size_t i = c; i < x.size(); i += 2) sum += double(x[i])*x[i];
+    return sum;
+  };
+  start(baseline); start(fx);
+  const auto natural = audio(baseline, 4096), idle = audio(fx, 4096);
+  CHECK(natural == idle && !fx.performance_macro_busy());
+  CHECK(power(idle, 0) > .001 && power(idle, 1) > .001);
+  auto set = [&](uint64_t solo, uint8_t groups, PerformanceFilter filter) {
+    fx.set_performance_macro({generation, fx.stop_generation(), solo, groups, filter, false});
+  };
+  set(0, 1, PerformanceFilter::Off);
+  audio(fx, 512);
+  const auto muted = audio(fx, 1000);
+  std::printf("Macro group mute power L=%.9g R=%.9g\n", power(muted, 0), power(muted, 1));
+  CHECK(power(muted, 0) < 1.e-10 && power(muted, 1) > .001);
+  // A held SOLO bypasses only its overlay Group mute, leaving the other track's source alone.
+  set(grid.slot_key(0, 0).track, 1, PerformanceFilter::Off);
+  audio(fx, 512);
+  const auto solo = audio(fx, 1000);
+  CHECK(power(solo, 0) > .001 && power(solo, 1) == 0);
+  set(0, 1, PerformanceFilter::Off);
+  audio(fx, 512);
+  const auto restored = audio(fx, 1000);
+  std::printf("Macro post-solo power L=%.9g R=%.9g\n", power(restored, 0), power(restored, 1));
+  CHECK(power(restored, 0) < 1.e-10 && power(restored, 1) > .001);
+  set(0, 0, PerformanceFilter::HighPass);
+  audio(fx, 125);
+  CHECK(fx.performance_macro_busy());
+  set(0, 0, PerformanceFilter::Off);
+  audio(fx, 2879, 193);
+  CHECK(fx.performance_macro_busy());
+  audio(fx, 1);
+  CHECK(!fx.performance_macro_busy());
+
+  // Rebinding after replacement must not reinterpret an active request as a new project.
+  set(0, 0, PerformanceFilter::LowPass); audio(fx, 512);
+  const auto previous = fx.stop_generation();
+  for (int i = 0; i < 512; ++i) fx.audition(0, 60, .002f); // saturate commands
+  fx.stop();
+  audio(fx, 2880);
+  CHECK(fx.stop_generation() > previous && !fx.playing() && !fx.performance_macro_busy());
+  fx.set_performance_macro({generation, previous, 0, 1, PerformanceFilter::LowPass, false});
+  audio(fx, 256);
+  CHECK(!fx.performance_macro_busy());
+}
+
+
+void performance_macro_filters_and_wav() {
+  constexpr uint64_t generation = 42;
+  auto gain = [&](PerformanceFilter filter, double frequency) {
+    Snapshot s;
+    s.mix_project_generation = generation;
+    PerformanceMacroDsp<Engine::kSubBlock, Engine::kSampleRate> dsp;
+    dsp.adopt(nullptr, s);
+    dsp.set({generation, 0, 0, 0, filter, false}, &s);
+    double wet = 0, dry = 0;
+    for (int i = 0; i < 24000; i += Engine::kSubBlock) {
+      float buffer[2*Engine::kSubBlock];
+      for (int j = 0; j < Engine::kSubBlock; ++j)
+        buffer[2*j] = buffer[2*j+1] = float(std::sin((i+j) * (6.283185307179586 * frequency / Engine::kSampleRate)));
+      if (i >= 12000) for (float v : buffer) dry += double(v)*v;
+      dsp.process_filter(buffer, Engine::kSubBlock);
+      if (i >= 12000) for (float v : buffer) wet += double(v)*v;
+    }
+    return std::sqrt(wet/dry);
+  };
+  CHECK(gain(PerformanceFilter::HighPass, 100.) < .03);
+  CHECK(gain(PerformanceFilter::HighPass, 2500.) > .97);
+  CHECK(gain(PerformanceFilter::LowPass, 100.) > .97);
+  CHECK(gain(PerformanceFilter::LowPass, 2500.) < .05);
+
+  Rig r;
+  auto s = build_snapshot(r.p, 8, ++r.version);
+  s->mix_project_generation = generation;
+  project_session(*s, r.p, r.model);
+  CHECK(r.engine.submit(std::move(s)));
+  r.render(12);
+  r.send(Action::LaunchScene); r.render(12);
+  auto set = [&](PerformanceFilter filter) {
+    r.engine.set_performance_macro({generation, r.engine.stop_generation(), 0, 0, filter, false});
+  };
+  set(PerformanceFilter::HighPass); r.render(128);
+  const auto stamp = r.engine.session_capture(0);
+  CHECK(stamp.run && !r.engine.start_session_loop_capture(generation, stamp));
+  set(PerformanceFilter::Off); r.render(2879);
+  CHECK(!r.engine.start_session_loop_capture(generation, stamp));
+  r.render(1);
+  const auto take = r.engine.start_session_loop_capture(generation, stamp);
+  CHECK(take);
+  // Competing posted command loses to the already-accepted bounce, even before its first sample.
+  set(PerformanceFilter::LowPass); r.render(12);
+  CHECK(take && !r.engine.performance_macro_busy() && !r.engine.music_capture_info(take).terminal());
+  CHECK(r.engine.cancel_music_capture(take)); r.render(12);
+  CHECK(r.engine.release_music_capture(take, true));
+  r.render(2880);
+  CHECK(!r.engine.performance_macro_busy());  // rejected effect never springs back after export
+}
+
+void ui_performance_macro() {
+  auto p = project(true);
+  p.key = 0; p.scale = ScaleType::Major;
+  for (auto& clip : p.clips) { clip.notes.clear(); clip.lanes.clear(); }
+  SessionFileLayout board;
+  board.present = true;
+  board.tracks[0][0] = {p.clips[0].id, false};
+  board.tracks[1][0] = {p.clips[1].id, false};
+  SessionScreen ui(p, board, 640, 480, 1);
+  auto& app = ui.app;
+  auto& wire = ui.platform.fake_midi.sent;
+  const auto baseline = save_project(app.project());
+  ui.frame(); ui.tap(kR2);
+  CHECK(app.view() == App::View::Session);
+  ui.frame(kR2);
+  CHECK(app.view() == App::View::Session && !app.performance_macro_open());
+  ui.frame();
+  CHECK(app.view() != App::View::Session);  // only the R2 up transition can page here
+  app.show(App::View::Session); ui.frame();
+  ui.tap(kX);
+  const std::string inspector = app.inspector_title();
+  ui.frame(kR2); ui.frame(kR2 | kY); ui.frame();
+  CHECK(!app.performance_macro_open() && app.inspector_title() == inspector);
+  ui.tap(kB);
+  ui.tap(kL | kY);  // the original Play Mode
+  ui.frame(kY);
+  ui.frame(kY | kR2);
+  CHECK(!app.performance_macro_open());  // Y was a real immediate note before the modifier
+  ui.frame(); ui.frame();
+  CHECK(std::count_if(wire.begin(), wire.end(), [](const auto& m){ return m.is_note_on() && m.data1 == 67; }) == 1);
+  CHECK(std::count_if(wire.begin(), wire.end(), [](const auto& m){ return m.is_note_off() && m.data1 == 67; }) == 1);
+  wire.clear();
+  ui.frame(kDown); ui.frame(kDown | kR2); ui.frame(kDown | kR2 | kY);
+  CHECK(app.performance_macro_open());
+  const auto rect = app.content_rect();
+  CHECK(ui.at(rect.x + 2, rect.y) == Color::rgb(0xffb653).argb);
+  ui.frame(kDown); ui.frame(); ui.frame();
+  CHECK(std::count_if(wire.begin(), wire.end(), [](const auto& m){ return m.is_note_on() && m.data1 == 60; }) == 1);
+  CHECK(std::count_if(wire.begin(), wire.end(), [](const auto& m){ return m.is_note_off() && m.data1 == 60; }) == 1);
+  CHECK(std::none_of(wire.begin(), wire.end(), [](const auto& m){ return m.is_note_on() && m.data1 == 67; }));
+  wire.clear();
+
+  ui.frame(kY); CHECK(app.engine().performance_macro_busy());
+  ui.frame(kY | kR2); CHECK(app.performance_macro_open()); // not a new Y down
+  ui.frame(kR2); ui.frame(kY | kR2);
+  CHECK(!app.performance_macro_open());
+  ui.frame(kY); ui.frame(); ui.frame();
+  CHECK(wire.empty());  // the old HPF button cannot turn into a pad after exit
+  ui.tap(kR2 | kY | kA);
+  CHECK(!app.performance_macro_open());
+  ui.tap(kR2 | kY); CHECK(app.performance_macro_open());
+  ui.tap(kDown); CHECK(app.engine().performance_macro_busy());
+  InputState drop;
+  drop.held = kR2 | kY;
+  drop.input_discontinuity = true;
+  CHECK(app.frame(drop, ui.canvas));
+  CHECK(!app.performance_macro_open());
+  ui.frame(drop.held); ui.frame(); ui.frame();
+  CHECK(!app.engine().performance_macro_busy() && save_project(app.project()) == baseline);
+  ui.tap(kR2 | kY); CHECK(app.performance_macro_open());
+  ui.tap(kStart);
+  CHECK(app.engine().playing());  // bare Start launches the bound Scene without leaving the layer
+  ui.tap(kR | kStart);
+  CHECK(!app.engine().playing() && !app.performance_macro_open());
+  app.stop();
+}
+
 }
 
 int main() {
@@ -1649,6 +1852,9 @@ int main() {
   ui_save_exit_portable_checkpoint();
   staged_session_notes();
   ui_edit_session_during_playback();
+  performance_macro_audio();
+  performance_macro_filters_and_wav();
+  ui_performance_macro();
   std::printf("Session gates: %d failed checks\n", failures);
   return failures ? 1 : 0;
 }

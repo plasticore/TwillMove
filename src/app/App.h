@@ -247,6 +247,7 @@ class App {
   void ask_quit();  // the main menu's Quit Twill: on a second press
   void message(const std::string& text, int seconds = 2);  // shown briefly in the hint bar
   const std::string& message_text() const { return message_; }  // the last, for tests
+  bool performance_macro_open() const { return perf_macro_.open; }
   bool audio_ok() const { return audio_ok_; }
   static constexpr const char* kNoSoundMessage = "No sound: the audio device didn't open (see log.txt)";
   // Adds the project file actions (save, load, new, render) to a settings panel's fields.
@@ -578,6 +579,20 @@ class App {
       PerformanceAutomation take;
     } axes;
   } performance_;
+  struct PerformanceMacroUi {
+    bool open = false, r2 = false, bare_r2 = false, launch = false, solo = false;
+    uint32_t raw = 0, carried = 0, inhibited = 0;
+    uint8_t groups = 0;
+    PerformanceFilter filter = PerformanceFilter::Off;
+    SessionSlotKey target{};
+    uint64_t stop = 0;
+    bool active() const { return solo || groups || filter != PerformanceFilter::Off; }
+  } perf_macro_;
+  bool handle_performance_macro_input(const InputState& state, bool app_has_buttons);
+  void close_performance_macro();
+  void publish_performance_macro(bool releasing);
+  void draw_performance_macro(Canvas& canvas);
+  bool session_loop_exporting() const;
   bool performance_open() const { return performance_.focus.epoch != 0; }
   static bool same_performance_run(const Engine::SessionCaptureStamp& a, const Engine::SessionCaptureStamp& b) {
     return a.run && a.run == b.run && a.epoch == b.epoch && a.track == b.track &&
