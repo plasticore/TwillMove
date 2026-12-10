@@ -404,6 +404,9 @@ int App::multisample_missing(const std::string& path) const {
 }
 
 void App::free_unused_samples() {
+  // A rejected submit can leave the live snapshot borrowing the previous samples.
+  if (history_.revision() != synced_revision_ || transport_changes_ != synced_transport_ ||
+      loads_done_ != synced_loads_) return;
   const uint64_t now = p_.micros();
   if (now - unused_checked_us_ < 500000 && unused_checked_us_ != 0) return;
   unused_checked_us_ = now;
@@ -1581,16 +1584,22 @@ void App::play_from(Tick position) {
 void App::sync_engine() {
   if (history_.revision() == synced_revision_ && transport_changes_ == synced_transport_ && loads_done_ == synced_loads_)
     return;
-  synced_revision_ = history_.revision();
-  synced_transport_ = transport_changes_;
-  synced_loads_ = loads_done_;
-  engine_->submit(build_snapshot(project_, p_.max_tracks(), ++snapshot_counter_,
-                                 [this](const std::string& path) { return load_sample(path).get(); },
+  const uint64_t next = snapshot_counter_ + 1;
+  auto snapshot = build_snapshot(project_, p_.max_tracks(), next,
+                                 [this](const std::string& path) {
+                                   unused_samples_.erase(path);
+                                   return load_sample(path).get();
+                                 },
                                  [this](const std::string& path) { return load_multisample(path); }
 #if TWILL_PLUGINS
                                  , [this](const Track& t) { return plugin_instance(t); }
 #endif
-                                 ));
+                                 );
+  if (!engine_->submit(std::move(snapshot))) return;
+  snapshot_counter_ = next;
+  synced_revision_ = history_.revision();
+  synced_transport_ = transport_changes_;
+  synced_loads_ = loads_done_;
 }
 
 void App::autosave(bool force) {
@@ -2442,9 +2451,13 @@ void App::retire_plugins() {
 // is let go of once the engine has (the snapshot after it playing, two callbacks on): told so,
 // so it lets go of its notes, and freed when no track names its slot (or it was another song's).
 void App::tend_plugins() {
+  // Even while a submit is backpressured, give plugin UI callbacks their turn.
+  // Resource retirement requires a revision that actually entered the queue.
+  const bool submitted = history_.revision() == synced_revision_ &&
+      transport_changes_ == synced_transport_ && loads_done_ == synced_loads_;
   const uint64_t callbacks = engine_->callbacks();
   auto engine_done = [&](const LoadedPlugin& lp) {
-    return lp.idle && engine_->playing_revision() >= lp.idle_snapshot && callbacks >= lp.idle_callbacks + 2;
+    return submitted && lp.idle && engine_->playing_revision() >= lp.idle_snapshot && callbacks >= lp.idle_callbacks + 2;
   };
   // The SDK keeps one set of requests for every instance (a plugin's call on this thread, a new
   // routing of its buttons), taken by the first idle(): the plugin whose screen is open goes first.
@@ -2463,7 +2476,7 @@ void App::tend_plugins() {
       ++it;
       continue;
     }
-    if (!lp.idle) {
+    if (submitted && !lp.idle) {
       lp.idle = true;
       lp.idle_snapshot = snapshot_counter_;
       lp.idle_callbacks = callbacks;
@@ -2480,7 +2493,7 @@ void App::tend_plugins() {
     ++it;
   }
   for (auto it = retired_plugins_.begin(); it != retired_plugins_.end();) {
-    if (!it->idle) {
+    if (submitted && !it->idle) {
       it->idle = true;
       it->idle_snapshot = snapshot_counter_;
       it->idle_callbacks = callbacks;

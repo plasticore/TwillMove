@@ -62,7 +62,8 @@ class Engine {
   ~Engine();
 
   // UI thread.
-  void submit(std::unique_ptr<Snapshot> snapshot);  // the audio thread switches to it at once
+  // Returns whether the snapshot was queued. playing_revision() confirms adoption.
+  bool submit(std::unique_ptr<Snapshot> snapshot);
   void collect_garbage();                            // frees snapshots the audio thread let go of
   void play();
   void stop();                                       // stops and silences
@@ -264,8 +265,9 @@ class Engine {
   void reset_midi_cc();
 
   // Shared.
-  SpscQueue<Snapshot*, 16> incoming_;
-  SpscQueue<Snapshot*, 16> outgoing_;
+  static constexpr size_t kSnapshotQueueSize = 16;
+  SpscQueue<Snapshot*, kSnapshotQueueSize> incoming_;
+  SpscQueue<Snapshot*, kSnapshotQueueSize> outgoing_;
   SpscQueue<Command, 64> commands_;
   SpscQueue<MidiEvent, 1024> midi_out_;
   std::atomic<bool> playing_{false};
@@ -289,7 +291,6 @@ class Engine {
   Snapshot* snap_ = nullptr;
   float track_lfo_phase_[kMaxTracks][kModulators] = {};
   float track_lfo_random_[kMaxTracks][kModulators] = {};
-  Snapshot* pending_free_[8] = {};  // snapshots waiting for room in outgoing_
   std::vector<std::unique_ptr<Voice>> voices_;
   double tick_ = 0;            // transport position, in ticks
   double anchor_tick_ = 0;     // tick_ = anchor_tick_ + (clock_ - anchor_clock_) * ticks per sample

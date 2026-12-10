@@ -106,7 +106,6 @@ Engine::~Engine() {
   Snapshot* s;
   while (incoming_.pop(s)) delete s;
   collect_garbage();
-  for (Snapshot* p : pending_free_) delete p;
   delete snap_;
 }
 
@@ -118,10 +117,12 @@ void Engine::sounding_zones(int track, std::vector<int>& out) const {
   }
 }
 
-void Engine::submit(std::unique_ptr<Snapshot> snapshot) {
+bool Engine::submit(std::unique_ptr<Snapshot> snapshot) {
   collect_garbage();
-  Snapshot* s = snapshot.release();
-  if (!incoming_.push(s)) delete s;  // the audio thread is far behind; drop this one
+  Snapshot* submitted = snapshot.release();
+  if (incoming_.push(submitted)) return true;
+  delete submitted;
+  return false;
 }
 
 void Engine::collect_garbage() {
@@ -1249,23 +1250,12 @@ void Engine::render(float* out, int frames) {
 
 void Engine::render_block(float* out, int frames) {
   Command cmd;
-  Snapshot* s;
-  while (incoming_.pop(s)) {
-    if (snap_) {
-      // Hand the old snapshot back for the UI thread to free; hold it if the queue is full.
-      bool held = outgoing_.push(snap_);
-      for (Snapshot*& slot : pending_free_)
-        if (!held && !slot) {
-          slot = snap_;
-          held = true;
-        }
-      if (!held) {
-        // Only if the UI thread stopped collecting garbage: skip this snapshot rather than free
-        // the playing one here (freeing memory on the audio thread can stall it).
-        delete s;
-        continue;
-      }
-    }
+  // Leave the incoming snapshot queued until there is room to retire the old one.
+  // The callback is the only producer of outgoing_, so this reserves its next slot.
+  for (size_t adopted = 0; adopted < kSnapshotQueueSize; ++adopted) {
+    Snapshot* s;
+    if ((snap_ && !outgoing_.has_space()) || !incoming_.pop(s)) break;
+    Snapshot* old = snap_;
     // A tempo change takes effect from here: re-anchor the tick position.
     if (!snap_ || (tempo_override_ <= 0 && snap_->tempo != s->tempo)) {
       anchor_tick_ = tick_;
@@ -1287,10 +1277,11 @@ void Engine::render_block(float* out, int frames) {
 #if TWILL_PLUGINS
     sync_plugins();
 #endif
+    // All reads of old are complete, including the tempo comparison. Voice
+    // jobs from the previous render block have joined before adoption starts.
+    if (old) outgoing_.push(old);
     revision_.store(snap_->revision);
   }
-  for (Snapshot*& slot : pending_free_)
-    if (slot && outgoing_.push(slot)) slot = nullptr;
   // Commands after the snapshot, so an audition plays the newest settings.
   while (commands_.pop(cmd)) apply_command(cmd);
   callbacks_.fetch_add(1);
