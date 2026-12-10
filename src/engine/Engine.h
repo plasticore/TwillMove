@@ -56,6 +56,7 @@ class Engine {
 #endif
 
   enum class SessionAction : uint8_t { Enter, Exit, LaunchSlot, LaunchScene, StopTrack, ReturnTrack, StartSong };
+  enum class SessionQuantization : uint8_t { OneBar = 1, TwoBars = 2, FourBars = 4 };
   enum class SessionResult : uint8_t { Idle, Queued, Applied, Empty, Stale, Busy, Invalid, Conflict, Unavailable, Unsupported };
   struct SessionRequest {
     SessionAction action = SessionAction::Enter;
@@ -66,6 +67,8 @@ class Engine {
     uint64_t scene = 0;
     bool immediate = false;
     bool cancel_cue = false;
+    // Only ordinary manual Clip/Scene launches. STOP/return and Song keep their own timing.
+    SessionQuantization launch_quantization = SessionQuantization::OneBar;
   };
   struct SessionState {
     int active = -1;

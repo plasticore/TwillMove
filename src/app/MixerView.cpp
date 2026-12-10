@@ -129,6 +129,7 @@ bool MixerView::insert_open() const {
 void MixerView::forget_project() {
   if (routing_open() || insert_open()) app_.close_inspector();
   routing_track_id_ = 0;
+  groups_focused_ = false;
   insert_ = {};
   bus_id_ = 1;
   bus_peaks_.fill(0);
@@ -505,6 +506,40 @@ void MixerView::tick_inspectors() {
   app_.invalidate(app_.inspector_rect());  // meters and queue/adoption status while playing or stopped
 }
 
+bool MixerView::handle_group_focus(bool update_active_track) {
+  const InputTracker& in = app_.input();
+  if (!groups_focused_) {
+    if (in.held(kA)) return false;
+    const bool left = in.pressed_or_repeat(kLeft), right = in.pressed_or_repeat(kRight);
+    if (strip_ == 0 && left) {
+      groups_focused_ = true;
+      app_.invalidate(app_.content_rect());
+      return true;
+    }
+    if (!update_active_track && (left || right)) {
+      // Live Session/Song allows browse-only focus. Don't change the active
+      // performance target (App::set_track can release held arpeggiator notes).
+      strip_ = std::clamp(strip_ + (right ? 1 : -1), 0, strips() - 1);
+      if (is_master(strip_)) row_ = std::min(row_, int(kDelay));
+      app_.invalidate(app_.content_rect());
+      return true;
+    }
+    return false;
+  }
+
+  if (in.pressed(kA)) {
+    open_routing();
+  } else if (in.pressed_or_repeat(kRight) || in.pressed(kB)) {
+    groups_focused_ = false;
+    strip_ = 0;  // Track 1, or Master when the project has no tracks.
+    if (is_master(strip_)) row_ = std::min(row_, int(kDelay));
+    else if (update_active_track && app_.track() != strip_) app_.set_track(strip_);
+    show_value();
+    app_.invalidate(app_.content_rect());
+  }
+  return true;  // the button owns focus: no reset, audition or slider edit here
+}
+
 void MixerView::handle_input() {
   const InputTracker& in = app_.input();
   Project& p = app_.project();
@@ -516,9 +551,10 @@ void MixerView::handle_input() {
   if (in.held(kL) && in.pressed(kY)) { app_.open_music_capture(); return; }
   if (in.pressed(kX)) {
     if (in.held(kL)) open_routing();
-    else open_effects();
+    else if (!groups_focused_) open_effects();
     return;
   }
+  if (handle_group_focus()) return;
   // Y: hear the track (as in the sound view).
   if (in.pressed(kY) && !in.held(kA) && !is_master(strip_)) app_.listen(strip_);
   if (in.pressed(kA)) {
@@ -541,8 +577,8 @@ void MixerView::handle_input() {
       a_used_ = changed = true;
     }
   } else {
-    if (in.pressed_or_repeat(kLeft)) strip_ = (strip_ + n - 1) % n, changed = true;
-    if (in.pressed_or_repeat(kRight)) strip_ = (strip_ + 1) % n, changed = true;
+    if (in.pressed_or_repeat(kLeft) && strip_ > 0) --strip_, changed = true;
+    if (in.pressed_or_repeat(kRight) && strip_ < n - 1) ++strip_, changed = true;
     const int rows = is_master(strip_) ? 4 : kNumRows;
     if (in.pressed_or_repeat(kUp)) row_ = (row_ + rows - 1) % rows, changed = true;
     if (in.pressed_or_repeat(kDown)) row_ = (row_ + 1) % rows, changed = true;
@@ -646,6 +682,7 @@ void MixerView::pointer(const Gesture& g) {
       sliding_ = false;
       int s, r;
       if (!content.contains(g.x, g.y) || !cell_at(l, g.x, g.y, s, r)) return;
+      groups_focused_ = false;
       strip_ = s;
       row_ = r;
       if (!is_master(s) && s != app_.track()) app_.set_track(s);
@@ -689,6 +726,7 @@ void MixerView::pointer(const Gesture& g) {
       const int steps = int(wheel_acc_);
       wheel_acc_ -= float(steps);
       if (!steps) return;
+      groups_focused_ = false;
       strip_ = s;
       row_ = r;
       if (!is_master(s) && s != app_.track()) app_.set_track(s);
@@ -743,10 +781,18 @@ void MixerView::tick() {
 std::vector<Hint> MixerView::hints() const {
   const InputTracker& in = app_.input();
   if (in.held(kL)) return {{"X", "group routing"}, {"Y", "Music capture"}};
+  if (groups_focused_) return {{"A", "group routing"}, {"Right", "first strip"}, {"B", "back"}};
   if (in.held(kA)) return {{"D-pad", "change"}, {"R+", "bigger steps"}};
-  if (!is_master(strip_) && (row_ == kMute || row_ == kSolo)) return {{"A", "switch"}, {"L1+Y", "capture"}, {"X", "fx / insert"}, {"Y", "listen"}};
-  if (is_master(strip_)) return {{"A+D-pad", "change"}, {"L1+Y", "capture"}, {"X", "fx / insert"}, {"B", "reset"}, {"Start", "play"}};
-  return {{"A+D-pad", "change"}, {"L1+Y", "capture"}, {"X", "fx / insert"}, {"B", "reset"}, {"Y", "listen"}, {"Start", "play"}};
+  std::vector<Hint> result;
+  if (strip_ == 0) result.push_back({"Left", "groups"});
+  if (!is_master(strip_) && (row_ == kMute || row_ == kSolo)) result.push_back({"A", "switch"});
+  else result.push_back({"A+D-pad", "change"});
+  result.push_back({"L1+Y", "capture"});
+  result.push_back({"X", "fx / insert"});
+  if (param_at(strip_, row_) != kParamNone) result.push_back({"B", "reset"});
+  if (!is_master(strip_)) result.push_back({"Y", "listen"});
+  if (is_master(strip_) || (row_ != kMute && row_ != kSolo)) result.push_back({"Start", "play"});
+  return result;
 }
 
 void MixerView::draw(Canvas& c) {
@@ -767,10 +813,11 @@ void MixerView::draw(Canvas& c) {
   c.fill(l.labels, th.panel);
   const int inset = std::max(1, int(app_.u(3)));
   const Rect groups{l.labels.x + inset, l.top + inset, l.labels.w - 2 * inset, l.name_h - 2 * inset};
-  c.stroke_rect(groups, line, th.grid_bar);
+  if (groups_focused_) c.fill(groups, th.chip_active);
+  else c.stroke_rect(groups, line, th.grid_bar);
   const std::string groups_label = fit_text(label_f, "GROUPS", groups.w - 2 * inset);
   c.text(label_f, groups.x + (groups.w - label_f.measure(groups_label.c_str())) / 2,
-         label_f.baseline_in(groups.y, groups.h), groups_label.c_str(), th.text);
+         label_f.baseline_in(groups.y, groups.h), groups_label.c_str(), groups_focused_ ? th.chip_active_text : th.text);
   auto row_y = [&](int row) { return this->row_y(l, row); };
   auto row_h = [&](int row) { return row_height(l, row); };
   for (int row = 0; row < kNumRows; ++row) {
@@ -885,7 +932,7 @@ void MixerView::draw(Canvas& c) {
   draw_shadow(c, l.labels.right(), content.y, content.h, int(app_.u(6)), false, th.shadow_strength * 3 / 4);
 
   // Cursor: viewfinder corners around the selected control.
-  {
+  if (!groups_focused_) {
     const Rect sr = strip_rect(l, strip_);
     const int inset = int(app_.u(3));
     const Rect cur{sr.x + inset, row_y(row_) + int(app_.u(2)), sr.w - 2 * inset, row_h(row_) - int(app_.u(4))};

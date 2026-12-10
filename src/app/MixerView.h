@@ -3,6 +3,7 @@
 //
 //   D-pad              move between strips and rows
 //   A held + d-pad     change the value under the cursor (R held: bigger steps)
+//   Left from strip 1  focus GROUPS; A opens routing, Right returns to strip 1
 //   A                  on Mute or Solo: switch it
 //   B                  reset the value to its default
 //   X                  effect settings; first row opens the selected strip's insert
@@ -23,6 +24,7 @@ class MixerView {
   explicit MixerView(App& app) : app_(app) {}
 
   void handle_input();
+  bool handle_group_focus(bool update_active_track = true);  // no strip edits
   void tick();  // per frame: meters
   void draw(Canvas& c);
   std::vector<Hint> hints() const;
@@ -37,6 +39,7 @@ class MixerView {
   bool pointer_routing_button(const Gesture& g);
   void forget_project();  // close stale routing editors when the Project is replaced
   Rect cell_rect(int strip, int row) const;  // for the pointer's tests
+  bool groups_focused() const { return groups_focused_; }
   int strip() const { return strip_; }
   int row() const { return row_; }
   static constexpr int kLevelRow = 0, kPanRow = 1, kMuteRow = 5, kSoloRow = 6;
@@ -87,6 +90,7 @@ class MixerView {
   App& app_;
   int strip_ = 0, row_ = kLevel;
   bool a_used_ = false;
+  bool groups_focused_ = false;  // separate button, never a sentinel track index
   // Routing and insert editors use the independent mixer ID, also present outside Session mode.
   uint64_t routing_track_id_ = 0;
   int bus_id_ = 1;

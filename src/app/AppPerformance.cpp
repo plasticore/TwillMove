@@ -1,14 +1,18 @@
-// Session's performance keyboard: UI owns physical presses and commits notes to the shared Clip.
+// Performance keyboard: UI owns physical presses and commits notes to the playing Session Clip.
 // No second transport. Only the audio scheduler knows which slot is actually playing and its phase.
 #include "app/App.h"
+#include "app/ArrangementView.h"
 
 #include <algorithm>
 #include <array>
 
 namespace twill {
 namespace {
-constexpr std::array<Button, 8> kPads{kLeft, kDown, kUp, kRight, kY, kB, kX, kA};
-constexpr std::array<const char*, 8> kPadNames{"LEFT", "DOWN", "UP", "RIGHT", "Y", "B", "X", "A"};
+struct PadKey { Button button; const char* name; };
+constexpr std::array<PadKey, 8> kPads{{
+  {kDown, "DOWN"}, {kB, "B"}, {kLeft, "LEFT"}, {kRight, "RIGHT"},
+  {kY, "Y"}, {kA, "A"}, {kUp, "UP"}, {kX, "X"},
+}};
 constexpr uint32_t kPadMask = kLeft | kDown | kUp | kRight | kY | kB | kX | kA;
 constexpr uint32_t kPerformanceChordButtons = kY | kB | kA;
 constexpr uint8_t kPadVelocity = 100;
@@ -25,6 +29,10 @@ Tick grid_onset(Tick local, Tick length, Tick grid) {
 
 std::string pitch_name(int pitch) {
   return std::string(key_name(pitch)) + std::to_string(pitch / 12 - 1);
+}
+
+bool same_slot(SessionSlotKey a, SessionSlotKey b) {
+  return a.epoch == b.epoch && a.scene == b.scene && a.track == b.track;
 }
 }  // namespace
 
@@ -50,8 +58,11 @@ bool App::set_performance_focus(SessionSlotKey key) {
   if (performance_open()) {
     const auto old = performance_.focus;
     if (old.track != key.track) release_performance(true);
-    if ((old.epoch != key.epoch || old.track != key.track || old.scene != key.scene) && arp_matches_input(old))
-      engine_->reset_arp_input();  // even an Arrangement-bound route cannot carry its old chord to another row
+    if (!same_slot(old, key)) {
+      performance_.launch_press = {};
+      if (arp_matches_input(old))
+        engine_->reset_arp_input();  // even an Arrangement-bound route cannot carry its old chord to another row
+    }
   }
   if (arp_.key.epoch && (key.epoch != arp_.key.epoch || key.track != arp_.key.track ||
                          (arp_.key.scene && key.scene != arp_.key.scene)))
@@ -60,6 +71,39 @@ bool App::set_performance_focus(SessionSlotKey key) {
   performance_.track_reset = project_.tracks[size_t(track)].session_reset;
   invalidate_all();
   return true;
+}
+
+void App::open_arrangement_performance() {
+  session_grid_.refresh(project_, p_.max_tracks());
+  if (track_ < 0 || track_ >= int(project_.tracks.size())) return;
+  const uint64_t track = project_.tracks[size_t(track_)].session_id;
+  const int col = session_grid_.column_for_track(track);
+  if (col < 0) {
+    message("This track has no Session column", 3);
+    return;
+  }
+  // Stay on Arrangement. Prefer this track's sounding slot, then an existing Session
+  // reference to the arrangement clip under the cursor. Never bind or launch on entry.
+  const auto stamp = engine_->session_capture(col);
+  const auto active = SessionSlotKey{stamp.epoch, stamp.scene, stamp.track};
+  const auto active_slot = session_grid_.slot(active);
+  if (stamp.run && stamp.track == track && active_slot && active_slot->clip == stamp.clip) {
+    open_performance(active);
+    return;
+  }
+  const auto placement = arrangement_->placement_at_cursor(track_);
+  const auto selected = session_grid_.slot_key(session_row_, col);
+  SessionSlotKey first_clip{}, first_empty{};
+  for (int offset = 0; offset < SessionGrid::kScenes; ++offset) {
+    const auto key = session_grid_.slot_key((session_row_ + offset) % SessionGrid::kScenes, col);
+    const auto slot = session_grid_.slot(key);
+    if (!slot || slot->stop) continue;
+    if (slot->clip) {
+      if (placement && slot->clip == placement->clip_id) { open_performance(key); return; }
+      if (!first_clip.epoch) first_clip = key;
+    } else if (!first_empty.epoch) first_empty = key;
+  }
+  open_performance(first_clip.epoch ? first_clip : first_empty.epoch ? first_empty : selected);
 }
 
 void App::open_performance(SessionSlotKey key) {
@@ -73,9 +117,14 @@ void App::open_performance(SessionSlotKey key) {
   }
   session_launch_press_ = {};
   close_inspector();
+  if (view_ == View::Arrangement) {
+    arrangement_->pointer({Gesture::Cancel});
+    pointer_.cancel();
+  }
   history_.end_gesture();
   performance_.control = false;
-  performance_.inhibited_buttons = performance_.octave_taps = 0;
+  performance_.inhibited_buttons = 0;
+  performance_.launch_press = {};
   performance_.stop_generation = engine_->stop_generation();
   performance_.was_playing = engine_->playing();
   input_.wait_for_neutral();  // the menu's A and the shortcut's Y are not new pad notes
@@ -87,7 +136,7 @@ void App::set_performance_control(bool control) {
   release_performance(true);
   if (inspector_open()) close_inspector();
   performance_.control = control;
-  performance_.octave_taps = 0;
+  performance_.launch_press = {};
   // Existing presses cannot acquire a different action in the new layer. Keep L1 itself down:
   // the player can use another L1 shortcut without releasing the modifier between chords.
   performance_.inhibited_buttons |= input_.raw() & kPadMask;
@@ -95,15 +144,16 @@ void App::set_performance_control(bool control) {
   invalidate_all();
 }
 
-void App::launch_performance_target() {
+void App::launch_performance_target(bool cancel_queued) {
   const auto key = performance_.focus;
   if (performance_track() < 0) return;
   const auto slot = session_grid_.slot(key);
   if (slot && !slot->clip && !slot->stop && performance_.armed && !engine_->playing() && !session_locked())
     history_.create_session_clip(key, project_.bar_ticks());
   const auto launch = session_grid_.slot(key);
-  if (launch && (launch->clip || launch->stop)) send_session_at(key, Engine::SessionAction::LaunchSlot);
-  else message("Set a clip as target, or arm + R2 in an empty stopped cell", 3);
+  if (launch && (launch->clip || launch->stop))
+    send_session_at(key, Engine::SessionAction::LaunchSlot, false, cancel_queued);
+  else message("Choose a Session clip, or arm + L1 on an empty stopped cell", 3);
 }
 
 void App::stop_performance_transport() {
@@ -111,7 +161,8 @@ void App::stop_performance_transport() {
   // If Stop wins the audio race, finalization falls back to the last confirmed capture stamp.
   engine_->stop();
   release_performance(true);
-  performance_.octave_taps = performance_.inhibited_buttons = 0;
+  performance_.launch_press = {};
+  performance_.inhibited_buttons = 0;
   input_.wait_for_neutral();
   invalidate_all();
 }
@@ -165,7 +216,8 @@ void App::leave_performance(bool finish_notes) {
   if (inspector_open()) close_inspector();
   performance_.focus = {};
   performance_.armed = performance_.control = false;
-  performance_.inhibited_buttons = performance_.octave_taps = 0;
+  performance_.inhibited_buttons = 0;
+  performance_.launch_press = {};
   input_.wait_for_neutral();  // in particular: held Select must not become a Browse chord
   invalidate_all();
 }
@@ -181,7 +233,8 @@ void App::handle_performance(const InputState& state, uint64_t now) {
     release_performance(true);
     performance_.axes.source = state.stick_source;
     performance_.axes.present = state.stick_source ? uint8_t(state.stick_axis_mask & 15) : 0;
-    performance_.inhibited_buttons = performance_.octave_taps = 0;
+    performance_.inhibited_buttons = 0;
+    performance_.launch_press = {};
     input_.wait_for_neutral();
     return;
   }
@@ -223,16 +276,26 @@ void App::handle_performance(const InputState& state, uint64_t now) {
       if (same_performance_run(pad.onset, stamp)) pad.last = stamp;
       else end_performance_note(pad, stamp);  // this physical voice may still be held across a switch
     }
-    if (in.raw() & kPads[i]) continue;
+    if (in.raw() & kPads[i].button) continue;
     engine_->live_input(Engine::kPerformanceInputStart + i, pad.track, pad.pitch, 0);
     end_performance_note(pad, stamp);
     pad = {};
     invalidate(content_);
   }
-  if (modifiers) {
-    performance_.octave_taps = 0;
-    return;
+  // A launch requires the entire L1 gesture to be bare. A held/new pad, any chord,
+  // overlay, controller loss or retarget cancels it. Test raw keys so an inhibited
+  // but still physically held key cannot turn a shortcut into a stray launch.
+  if ((in.raw() & ~uint32_t(kL)) || inspector_open() || notice_open()) performance_.launch_press = {};
+  else if (in.pressed(kL)) performance_.launch_press = performance_.focus;
+  if (in.released(kL)) {
+    const auto target = performance_.launch_press;
+    performance_.launch_press = {};
+    if (target.epoch && same_slot(target, performance_.focus)) {
+      launch_performance_target(true);  // repeated taps cancel queued launches, like Session
+      return;
+    }
   }
+  if (modifiers) return;
   const auto pressed = [&](uint32_t keys) { return in.pressed(keys & ~performance_.inhibited_buttons); };
   const auto repeat = [&](uint32_t keys) { return in.pressed_or_repeat(keys & ~performance_.inhibited_buttons); };
   if (in.held(kL) && pressed(kPerformanceChordButtons)) {
@@ -241,7 +304,6 @@ void App::handle_performance(const InputState& state, uint64_t now) {
     const bool exit = pressed(kY);
     const bool layer = pressed(kB);
     performance_.inhibited_buttons |= in.raw() & kPerformanceChordButtons;
-    performance_.octave_taps &= ~uint32_t(kL);
     if (exit) { leave_performance(true); return; }
     if (layer) { set_performance_control(!performance_.control); return; }
     if (performance_.armed) {
@@ -276,22 +338,12 @@ void App::handle_performance(const InputState& state, uint64_t now) {
     if (pressed(kB)) { set_performance_control(false); return; }
     if (pressed(kA) && !set_performance_focus(session_grid_.slot_key(session_row_, session_column_)))
       message("No track in that column", 2);
-    if (in.pressed(kR2)) launch_performance_target();
     return;
   }
 
-  if (in.pressed(kL)) performance_.octave_taps |= kL;
-  if (in.pressed(kR)) performance_.octave_taps |= kR;
-  int octaves = 0;
-  if (in.released(kL)) {
-    if (performance_.octave_taps & kL) --octaves;
-    performance_.octave_taps &= ~uint32_t(kL);
-  }
-  if (in.released(kR)) {
-    if (performance_.octave_taps & kR) ++octaves;
-    performance_.octave_taps &= ~uint32_t(kR);
-  }
-  if (octaves) {
+  if (in.held(kR) && pressed(kUp | kDown)) {
+    const int octaves = int(pressed(kUp)) - int(pressed(kDown));
+    performance_.inhibited_buttons |= in.raw() & (kUp | kDown);
     if (is_kit(project_.tracks[size_t(track)]))
       performance_.kit_bank = std::clamp(performance_.kit_bank + octaves, 0, 1);
     else
@@ -299,7 +351,6 @@ void App::handle_performance(const InputState& state, uint64_t now) {
       performance_.octave_reference = std::clamp(performance_.octave_reference + octaves * 12, 0, 96);
     invalidate(content_);
   }
-  if (in.pressed(kR2)) launch_performance_target();
   if (!pressed(kPadMask)) return;
   if (!audio_ok_ || synced_session_ != session_grid_.generation ||
       engine_->playing_revision() < session_layout_snapshot_) {
@@ -309,7 +360,7 @@ void App::handle_performance(const InputState& state, uint64_t now) {
   const auto mix_target = mix_input_target(track);
   for (size_t i = 0; i < kPads.size(); ++i) {
     auto& pad = performance_.pads[i];
-    if (pad.down || !pressed(kPads[i])) continue;
+    if (pad.down || !pressed(kPads[i].button)) continue;
     const uint8_t pitch = performance_pitch(track, i);
     const bool arp_input = arp_matches_input(performance_.focus);
     if (!engine_->live_input(Engine::kPerformanceInputStart + i, track, pitch, kPadVelocity,
@@ -338,16 +389,21 @@ void App::draw_performance(Canvas& c) {
   const int margin = int(u(9)), x = content_.x + margin, y = content_.y;
   c.fill(content_, th.header);
   c.text(title, x, y + u(20), "PERFORMANCE KEYBOARD", th.text);
-  const auto stamp = engine_->session_capture(session_grid_.column_for_track(performance_.focus.track));
+  const int column = session_grid_.column_for_track(performance_.focus.track);
+  const auto stamp = engine_->session_capture(column);
   const int sounding_row = stamp.run && stamp.epoch == performance_.focus.epoch &&
       stamp.track == performance_.focus.track ? session_grid_.row_for_scene(stamp.scene) : -1;
   std::string target = "TR " + std::to_string(track + 1);
   if (sounding_row >= 0) target += " / ACTIVE SCENE " + std::to_string(sounding_row + 1);
-  else target += " / NO ACTIVE CLIP";
+  else if (engine_->playing()) target += engine_->session_state(column).muted ? " / MUTED" : " / ARRANGEMENT";
+  else target += " / NO ACTIVE SESSION CLIP";
   if (performance_.armed) target += sounding_row >= 0 ? " / REC" : " / ARMED";
   const int target_row = session_grid_.row_for_scene(performance_.focus.scene);
-  if (target_row >= 0 && sounding_row != target_row)
+  if (target_row >= 0 && sounding_row != target_row) {
     target += " / TARGET SCENE " + std::to_string(target_row + 1);
+    if (const auto slot = session_grid_.slot(performance_.focus))
+      target += slot->stop ? " STOP" : !slot->clip ? " EMPTY" : "";
+  }
   c.text(body, x, y + u(37), target.c_str(), performance_.armed ? th.cursor : th.text);
   const std::string layout = kit ? (performance_.kit_bank ? "KIT: PADS 9-16" : "KIT: PADS 1-8")
       : std::string(key_name(project_.key)) + " " + scale_name(project_.scale) +
@@ -371,15 +427,16 @@ void App::draw_performance(Canvas& c) {
     const int pitch = held.down ? held.pitch : performance_pitch(track, i);
     const Color ink = held.down ? th.chip_active_text : th.text;
     c.fill(cell, held.down ? th.chip_active : th.chip);
-    const std::string key = std::to_string(i + 1) + "  " + kPadNames[i];
+    const std::string key = std::to_string(i + 1) + "  " + kPads[i].name;
     const std::string note = kit ? std::string("PAD ") + std::to_string(pitch - kKitFirstNote + 1) : pitch_name(pitch);
     c.text(body, cell.x + gap, body.baseline_in(cell.y, cell.h / 2), key.c_str(), ink);
     c.text(padtext, cell.x + gap, padtext.baseline_in(cell.y + cell.h / 2, cell.h / 2), note.c_str(), ink);
   }
-  c.text(body, x, bottom + u(15), kit ? "L1 / R1 TAP: KIT BANK     L1+A: REC ARM"
-                      : arp_matches_input(performance_.focus) ? "L1 / R1 TAP: OCTAVE     L1+A: ARM ARP TAKE"
-                      : "L1 / R1 TAP: OCTAVE     L1+A: REC ARM", th.text);
-  c.text(body, x, bottom + u(31), "L1+B: CONTROL     L1+Y: BROWSE", th.text);
-  c.text(body, x, bottom + u(47), "R2: LAUNCH TARGET     R1+START: STOP ALL", th.text_secondary);
+  c.text(body, x, bottom + u(15), kit ? "R1+UP/DOWN: KIT BANK     L1+A: REC ARM"
+                      : arp_matches_input(performance_.focus) ? "R1+UP/DOWN: OCTAVE     L1+A: ARM ARP TAKE"
+                      : "R1+UP/DOWN: OCTAVE     L1+A: REC ARM", th.text);
+  c.text(body, x, bottom + u(31), view_ == View::Arrangement ? "L1+B: CONTROL     L1+Y: BACK TO ARRANGE"
+                                                           : "L1+B: CONTROL     L1+Y: BROWSE", th.text);
+  c.text(body, x, bottom + u(47), "L1 TAP: LAUNCH TARGET     R1+START: STOP ALL", th.text_secondary);
 }
 }  // namespace twill

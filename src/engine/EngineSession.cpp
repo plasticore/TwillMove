@@ -306,11 +306,25 @@ void Engine::apply_session(const SessionRequest& request, uint64_t sequence) {
     reply_session(sequence, SessionResult::Applied);
     return;
   }
-  const double bar = snap_->bar_ticks;
+  const bool quantized_launch = !stop && !give_back && !request.immediate;
+  const int bars = quantized_launch ? int(request.launch_quantization) : 1;
+  if ((bars != 1 && bars != 2 && bars != 4) || snap_->bar_ticks <= 0) {
+    reply_session(sequence, SessionResult::Invalid);
+    return;
+  }
+  const double quantum = double(snap_->bar_ticks) * bars;
   const double tps = tempo() * kTicksPerQuarter / (60.0 * kSampleRate);
+  // Global musical grid (tick zero), independent of the Arrangement loop or which Clip is active.
+  // This absolute unwrapped edge is stored with the request, never recalculated by later menu changes.
   const double now = running ? transport_phase(clock_, tps) : tick_;
-  const double boundary = running && !first_block_ && !request.immediate ?
-      (std::floor((now + kTickTolerance) / bar) + 1) * bar : now;
+  double boundary = now;
+  if (quantized_launch || (running && !first_block_ && !request.immediate)) {
+    const double current_edge = std::floor((now + kTickTolerance) / quantum) * quantum;
+    // A stopped/inaugural downbeat is still available. From a stopped mid-grid cursor, start
+    // advancing that same transport and leave the prior track source alone until the next edge.
+    boundary = (!running || first_block_) && std::abs(now - current_edge) <= kTickTolerance
+        ? current_edge : current_edge + quantum;
+  }
   auto candidate = session_pending_;
   bool content = false, changed = false;
   for (int col = 0; col < kColumns; ++col) {
@@ -351,7 +365,9 @@ void Engine::apply_session(const SessionRequest& request, uint64_t sequence) {
   std::array<int, kColumns> rows{};
   for (int col = 0; col < kColumns; ++col) {
     const auto& item = candidate[col];
-    rows[col] = item.scene >= 0 && item.tick == boundary ? item.scene : session_runs_[col].scene;
+    // A different column may already have an earlier cue at another quantization. Predict
+    // its owner at this edge; session_grid still rechecks the actual MIDI wire plan when due.
+    rows[col] = item.scene >= 0 && item.tick <= boundary + kTickTolerance ? item.scene : session_runs_[col].scene;
   }
   if (!content) {
     for (auto& item : candidate)

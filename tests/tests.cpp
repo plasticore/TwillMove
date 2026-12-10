@@ -5906,9 +5906,24 @@ void test_ui_mixer() {
   ui.tap(twill::kDown);
   ui.tap(twill::kA);  // mute
   CHECK(ui.app.project().tracks[0].mute);
-  // The master strip's EQ, then the effects panel.
-  ui.tap(twill::kLeft);  // wraps to the master strip; the cursor lands on its last row, EQ high
-  ui.tap(twill::kUp, twill::kA);
+  // The actual left-hand Groups button precedes track 1; it isn't another mixer strip.
+  auto& mixer = ui.app.mixer();
+  CHECK(!mixer.groups_focused() && mixer.strip() == 0);
+  ui.tap(twill::kLeft);
+  CHECK(mixer.groups_focused() && mixer.strip() == 0);
+  ui.tap(twill::kLeft);  // no wrap to Master at the new left edge
+  CHECK(mixer.groups_focused());
+  ui.tap(twill::kA);
+  CHECK(mixer.routing_open() && ui.app.project().tracks[0].mute);
+  ui.tap(twill::kB);
+  CHECK(!ui.app.inspector_open() && mixer.groups_focused());
+  ui.tap(twill::kRight);
+  CHECK(!mixer.groups_focused() && mixer.strip() == 0);
+
+  // The master strip's EQ, then the effects panel. Routing focus must not disturb ordinary editing.
+  for (size_t i = 0; i < ui.app.project().tracks.size(); ++i) ui.tap(twill::kRight);
+  CHECK(mixer.strip() == int(ui.app.project().tracks.size()));
+  ui.tap(twill::kUp, twill::kA);  // EQ high is the last row on the Master strip
   CHECK(ui.app.project().mix.eq_high > 0);
   ui.tap(twill::kX);
   CHECK(ui.app.inspector_open());

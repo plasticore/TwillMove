@@ -35,6 +35,7 @@ void operator delete[](void* ptr, size_t) noexcept { ::operator delete(ptr); }
 namespace {
 using namespace twill;
 using Action = Engine::SessionAction;
+using Quantization = Engine::SessionQuantization;
 using Result = Engine::SessionResult;
 using Event = Engine::SessionEvent;
 constexpr Tick Q = kTicksPerQuarter;
@@ -141,9 +142,11 @@ struct Rig {
       n -= chunk;
     }
   }
-  uint64_t send(Action action, int scene = 1, int col = 0) {
+  uint64_t send(Action action, int scene = 1, int col = 0,
+                Quantization quantization = Quantization::OneBar, bool immediate = false) {
     const auto seq = engine.request_session({action, model.epoch, version, model.generation,
-                                             model.columns[col].track, model.scenes[scene - 1]});
+                                             model.columns[col].track, model.scenes[scene - 1],
+                                             immediate, false, quantization});
     CHECK(seq != 0);
     return seq;
   }
@@ -236,6 +239,84 @@ void repeated_boundary_after_deadline() {
     }
   }
   CHECK(!r.trace.overflow);
+}
+
+void launch_quantization_choices() {
+  // 7/8 at a fractional tempo, cutoff on the first scheduler block at or beyond the exact
+  // musical grid. The 4-bar cue crosses an Arrangement loop wrap without resetting its phase.
+  for (auto value : {Quantization::OneBar, Quantization::TwoBars, Quantization::FourBars}) {
+    for (bool scene : {false, true}) {
+      Rig r(true, 317, 0, 123, 7, 8);
+      CHECK(r.model.set_stop(r.p, 1, 1));
+      r.publish();
+      r.enter();
+      const uint64_t start = r.samples;
+      r.send(Action::LaunchScene, 1, 0, value);
+      r.render(12);
+      CHECK(r.engine.session_state(0).active == 0 && r.engine.session_state(1).active == 0);
+      const auto sequence = r.send(scene ? Action::LaunchScene : Action::LaunchSlot, 2, 0, value);
+      const double bar_frames = double(r.p.bar_ticks()) * 60 * Engine::kSampleRate / (r.p.tempo * Q);
+      const double ideal = start + int(value) * bar_frames;
+      const uint64_t due = uint64_t(std::ceil(ideal / 12 - 1e-10)) * 12;
+      r.render(int(due - r.samples));
+      CHECK(r.engine.playing() && r.engine.session_state(0).active == 0);
+      CHECK(r.engine.session_state(0).queued == 1 && r.engine.session_state(1).active == 0);
+      CHECK(std::none_of(r.trace.begin(), r.trace.end(), [&](const Event& e) {
+        return e.kind == Event::Switch && e.sequence == sequence;
+      }));
+      r.render(12);
+      const auto event = std::find_if(r.trace.begin(), r.trace.end(), [&](const Event& e) {
+        return e.kind == Event::Switch && e.sequence == sequence;
+      });
+      CHECK(event != r.trace.end());
+      if (event != r.trace.end()) CHECK(event->sample == due && event->clip == r.p.clips[2].id);
+      CHECK(r.engine.session_state(0).active == 1);
+      CHECK(r.engine.session_state(1).muted == scene);
+      CHECK(!r.trace.overflow);
+    }
+  }
+
+  Rig before(true, 317);
+  const Tick half_bar = before.p.bar_ticks() / 2;
+  before.engine.locate(half_bar);
+  before.render(12);
+  const uint64_t origin = before.samples;
+  before.send(Action::LaunchSlot, 2, 0, Quantization::TwoBars);
+  const uint64_t edge = origin + 144000;  // (2 bars - 1/2 bar) at 120 BPM in 4/4
+  before.render(int(edge - before.samples));
+  CHECK(before.engine.playing() && before.engine.session_state(0).queued == 1);
+  CHECK(before.engine.session_state(0).active < 0);
+  before.render(12);
+  CHECK(before.engine.session_state(0).active == 1);
+  before.send(Action::LaunchSlot, 1, 0, Quantization::FourBars, true);
+  before.render(12);
+  CHECK(before.engine.session_state(0).active == 0);  // explicit immediate override
+
+  before.send(Action::StopTrack, 1, 0, Quantization::FourBars);
+  before.render(int(edge + 96000 - before.samples));
+  CHECK(before.engine.session_state(0).active == 0 && !before.engine.session_state(0).muted);
+  before.render(12);
+  CHECK(before.engine.playing() && before.engine.session_state(0).muted);
+  before.send(Action::ReturnTrack, 1, 0, Quantization::FourBars);
+  before.render(int(edge + 192000 - before.samples));
+  CHECK(before.engine.session_state(0).muted);
+  before.render(12);
+  CHECK(before.engine.playing() && !before.engine.session_state(0).muted && !before.engine.session_mode());
+  CHECK(!before.trace.overflow);
+
+  Rig song(true, 317);
+  song.model.song = {{song.model.scenes[0], 1, {}}, {song.model.scenes[1], 1, {}}};
+  ++song.model.generation;
+  song.publish();
+  song.enter();
+  song.send(Action::StartSong, 1, 0, Quantization::FourBars);
+  song.render(96000);
+  CHECK(song.engine.song_state().active && song.engine.song_state().entry == 0);
+  song.render(12);
+  CHECK(song.engine.song_state().active && song.engine.song_state().entry == 1);
+  song.render(96000);
+  CHECK(!song.engine.song_state().active && !song.engine.playing());
+  CHECK(!song.trace.overflow);  // explicit one-bar Song sections did not inherit manual four-bar quantization
 }
 
 void atomic_scenes() {
@@ -396,7 +477,9 @@ void layer_equivalence() {
           r.trace.on[i].sample - start == arrangement.on[i].sample);
   CHECK(!r.trace.overflow);
   r.stop();
-  r.send(Action::LaunchSlot, 2);
+  // This fixture compares timbre/automation at an immediate new source's local zero,
+  // not the manual quantizer (a stopped mid-bar cursor now queues the next edge).
+  r.send(Action::LaunchSlot, 2, 0, Quantization::OneBar, true);
   r.render(12);
   CHECK(projection(r.trace, Event::Parameter, kParamTimbre, r.p.clips[2].id, 0, 0.1f));
   CHECK(projection(r.trace, Event::Parameter, kParamMasterLevel, r.p.clips[2].id, 0, 1.0f));
@@ -697,6 +780,95 @@ void overdub_content() {
   CHECK(merge_clip_content(original, incoming, p.tracks[0], merged));
 }
 
+void ui_launch_quantization() {
+  NullPlatform platform;
+  const auto project_bytes = save_project(project());
+  platform.write_file(App::kAutosaveName, project_bytes);
+  {
+    App app(platform, true);
+    Canvas canvas;
+    canvas.resize(1024, 768);
+    CHECK(app.start());
+    int samples = 0;
+    const auto audio = [&](int frames) {
+      std::array<float, 512> scratch{};
+      while (frames > 0) {
+        const int chunk = std::min(frames, 256);
+        platform.audio_cb(platform.audio_user, scratch.data(), chunk);
+        samples += chunk;
+        frames -= chunk;
+      }
+    };
+    const auto frame = [&](uint32_t buttons) {
+      InputState input;
+      input.held = buttons;
+      platform.advance_ms(16);
+      CHECK(app.frame(input, canvas));
+      audio(256);
+    };
+    const auto tap = [&](uint32_t buttons) { frame(buttons); frame(0); };
+    const auto select_quantization = [&]() -> const InspectorField* {
+      tap(kX);
+      for (int i = 0; app.inspector_open() && i < int(app.inspector_fields().size()); ++i) {
+        const auto& field = app.inspector_fields()[size_t(app.inspector_selection())];
+        if (field.label == "Launch quantization") return &field;
+        tap(kDown);
+      }
+      CHECK(false);  // the real Session menu must contain the preference while stopped and playing
+      return nullptr;
+    };
+    frame(0);
+    tap(kR2);
+    CHECK(app.view() == App::View::Session);
+    if (const auto* field = select_quantization()) CHECK(field->value() == "1 bar");
+    tap(kRight);
+    tap(kRight);
+    if (app.inspector_open()) CHECK(app.inspector_fields()[size_t(app.inspector_selection())].value() == "4 bars");
+    tap(kB);
+
+    frame(kL);
+    const int start = ((samples + 11) / 12) * 12;
+    frame(0);
+    CHECK(app.engine().playing() && app.engine().session_state(0).active == 0);
+    tap(kDown);
+    tap(kL);
+    CHECK(app.engine().session_state(0).queued == 1);
+
+    if (const auto* field = select_quantization()) CHECK(field->value() == "4 bars");
+    tap(kLeft);  // next cues use two bars, the already armed cue must stay on its 4-bar sample
+    if (app.inspector_open()) CHECK(app.inspector_fields()[size_t(app.inspector_selection())].value() == "2 bars");
+    tap(kB);
+
+    const int bar = 96000;  // default 4/4, 120 BPM
+    CHECK(samples < start + 2 * bar);
+    audio(start + 2 * bar + 12 - samples);
+    CHECK(app.engine().session_state(0).active == 0 && app.engine().session_state(0).queued == 1);
+    audio(start + 4 * bar - samples);
+    CHECK(app.engine().session_state(0).active == 0);
+    audio(12);
+    CHECK(app.engine().session_state(0).active == 1);
+    CHECK(app.engine().session_state(1).active < 0);  // running Arrangement ownership kept
+
+    tap(kUp);
+    tap(kStart);  // ordinary Scene uses the same new 2-bar grid as the Clip
+    CHECK(app.engine().session_state(0).queued == 0 && app.engine().session_state(1).queued == 0);
+    audio(start + 5 * bar + 12 - samples);
+    CHECK(app.engine().session_state(0).active == 1 && app.engine().session_state(1).active < 0);
+    audio(start + 6 * bar - samples);
+    CHECK(app.engine().session_state(0).active == 1);
+    audio(12);
+    CHECK(app.engine().session_state(0).active == 0 && app.engine().session_state(1).active == 0);
+    tap(kR | kStart);
+    CHECK(!app.engine().playing());
+    CHECK(save_project(app.project()) == project_bytes);
+    app.stop();
+  }
+  App reopened(platform, true);
+  CHECK(reopened.start());
+  CHECK(reopened.setting("session.launch_bars") == "2" && !reopened.engine().playing());
+  reopened.stop();
+}
+
 void ui_and_pressure() {
   struct Host : NullPlatform {
     int audio_helper_threads() const override { return 3; }  // prototype overrides to zero
@@ -806,6 +978,122 @@ void ui_and_pressure() {
                                          pressure.version, pressure.model.generation, 0, 2}));
   pressure.stop();
 }
+
+void ui_performance_brick_keys() {
+  NullPlatform platform;
+  auto p = project(true);
+  p.key = 0;
+  p.scale = ScaleType::Major;
+  for (auto& clip : p.clips) {
+    clip.notes.clear();  // the wire trace below must contain only live pads
+    clip.lanes.clear();
+  }
+  platform.write_file(App::kAutosaveName, save_project(p));
+  App app(platform, true);
+  Canvas canvas;
+  canvas.resize(1024, 768);
+  CHECK(app.start());
+  const auto audio = [&](int frames) {
+    std::array<float, 512> out{};
+    while (frames > 0) {
+      const int n = std::min(frames, 256);
+      platform.audio_cb(platform.audio_user, out.data(), n);
+      frames -= n;
+    }
+  };
+  const auto frame = [&](uint32_t keys, bool disconnected = false) {
+    InputState input;
+    input.held = keys;
+    input.input_discontinuity = disconnected;
+    platform.advance_ms(16);
+    CHECK(app.frame(input, canvas));
+    audio(256);
+  };
+  const auto tap = [&](uint32_t keys) { frame(keys); frame(0); frame(0); };
+  const auto chord = [&](Button key) { frame(kL); frame(kL | key); frame(key); frame(0); };
+  const auto desired_note = [&](int channel, int pitch) {
+    std::vector<MidiMessage> notes;
+    for (const auto& m : platform.fake_midi.sent)
+      if (m.is_note_on() || m.is_note_off()) notes.push_back(m);
+    CHECK(notes.size() == 2);
+    if (notes.size() == 2) {
+      CHECK(notes[0].is_note_on() && notes[1].is_note_off());
+      CHECK(notes[0].channel() == channel && notes[1].channel() == channel);
+      CHECK(notes[0].data1 == pitch && notes[1].data1 == pitch);
+    }
+    platform.fake_midi.sent.clear();
+  };
+  frame(0);
+  tap(kDown);    // the second Arrangement track, not Session's last browsed column
+  CHECK(app.track() == 1);
+  const auto untouched = save_project(app.project());
+  chord(kY);
+  CHECK(app.view() == App::View::Arrangement && !app.engine().playing());
+  CHECK(save_project(app.project()) == untouched && platform.fake_midi.sent.empty());
+  const std::array<Button, 8> keys{kDown, kB, kLeft, kRight, kY, kA, kUp, kX};
+  const std::array<int, 8> pitch{60, 62, 64, 65, 67, 69, 71, 72};
+  for (size_t i = 0; i < keys.size(); ++i) { tap(keys[i]); desired_note(3, pitch[i]); }
+
+  // Change octave while a pad is sounding. It stays paired with its original Note Off;
+  // the octave chord itself cannot emit another note, and plain ↑/↓ remain pads.
+  frame(kDown); frame(kDown | kR); frame(kDown | kR | kUp); frame(0); frame(0);
+  desired_note(3, 60);
+  tap(kDown); desired_note(3, 72);
+  tap(kR | kDown);
+  CHECK(platform.fake_midi.sent.empty());
+  frame(kL); frame(kL | kX); frame(kL); frame(0); frame(0);
+  desired_note(3, 72);
+  frame(kL); frame(kL, true); frame(0);  // no launch at the end of a disconnected press
+  tap(kR2);
+  chord(kA);  // arm, not pad 6 or launch
+  chord(kB);  // Control, not pad 2 or launch
+  CHECK(!app.engine().playing() && platform.fake_midi.sent.empty());
+  tap(kLeft); tap(kA); tap(kR2);  // choose and confirm another track, no pad and no launch
+  CHECK(!app.engine().playing() && platform.fake_midi.sent.empty());
+  tap(kB);  // Control's bare B returns to pads; it cannot sound
+  frame(kDown); frame(kDown | kL | kY); frame(0); frame(0);
+  desired_note(2, 60);  // physical release after exit must not send a second Off
+  CHECK(app.view() == App::View::Arrangement && app.track() == 1);
+  CHECK(save_project(app.project()) == untouched && !app.engine().playing());
+
+  tap(kStart);  // start Arrangement normally
+  CHECK(app.engine().playing() && !app.engine().session_mode());
+  chord(kY);  // neither stop nor hand off the selected track just by opening
+  CHECK(app.engine().playing() && !app.engine().session_mode());
+  frame(kL);
+  CHECK(app.engine().session_state(1).queued == -1);
+  frame(0);
+  CHECK(app.engine().session_state(1).active == -1 && app.engine().session_state(1).queued == 0);
+  tap(kL);  // second tap cancels the same pending cue before it takes over
+  CHECK(app.engine().session_state(1).queued == -1);
+  chord(kB);  // launch works in Control too; R2 still does not queue a cue
+  tap(kR2);
+  CHECK(app.engine().session_state(1).queued == -1);
+  tap(kL);
+  CHECK(app.engine().session_state(1).queued == 0);
+  audio(96000);
+  const auto stamp = app.engine().session_capture(1);
+  CHECK(stamp.clip == p.tracks[1].arrangement.front().clip_id);
+  CHECK(app.engine().session_state(0).active == -1 && !app.engine().session_state(0).muted);
+  chord(kB); chord(kA);
+  tap(kY);  // record degree 5 into the *sounding* Session clip
+  const auto* recorded = app.project().find_clip(stamp.clip);
+  CHECK(recorded && recorded->notes.size() == 1 && recorded->notes.front().pitch == 67);
+  tap(kR | kStart);
+  CHECK(!app.engine().playing());
+  chord(kY);
+  CHECK(app.view() == App::View::Arrangement && app.track() == 1);
+
+  tap(kR2);  // Session maintains its original entrance as well
+  CHECK(app.view() == App::View::Session);
+  chord(kY); tap(kR2);
+  CHECK(!app.engine().playing());
+  chord(kY);
+  CHECK(app.view() == App::View::Session && !app.inspector_open());
+  app.show(App::View::PianoRoll); frame(0); chord(kY);
+  CHECK(app.inspector_title() == "Project scale");  // unchanged Roll shortcut
+  app.stop();
+}
 }
 
 int main() {
@@ -814,6 +1102,7 @@ int main() {
   quantization(256, 123, 7, 8);
   quantization(700, 123, 7, 8);
   repeated_boundary_after_deadline();
+  launch_quantization_choices();
   atomic_scenes();
   identity();
   layer_equivalence();
@@ -823,7 +1112,9 @@ int main() {
   clip_bridge();
   arrangement_clip_transaction();
   overdub_content();
+  ui_launch_quantization();
   ui_and_pressure();
+  ui_performance_brick_keys();
   std::printf("Session gates: %d failed checks\n", failures);
   return failures ? 1 : 0;
 }

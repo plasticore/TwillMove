@@ -283,7 +283,7 @@ void App::switch_view(View v, bool transfer_arp) {
   // Moving from the Arpeggiator directly to its own pads is an explicit handoff of the same
   // bound target (including an armed empty take). Ordinary tab navigation never holds its chord.
   if (!transfer_arp && !performance_open() && arp_.listening) engine_->reset_arp_input();
-  leave_performance(true);  // a sounding pad belongs to the old Session subview
+  leave_performance(true);  // a sounding pad belongs to the old overlay
   if (view_ == View::Instrument) instrument_->leave();  // the sample recorder closes
   view_ = v;
   close_inspector();
@@ -774,6 +774,7 @@ void App::open_controls() {
       {"Y", "duplicate clip"},
       {"X", "open clip / panel"},
       {"L1 or R1 + D-pad", "zoom / page"},
+      {"L1 + Y", "open performance pads"},
       {"PIANO ROLL", ""},
       {"A", "add / select note"},
       {"A + Left / Right", "length"},
@@ -795,6 +796,12 @@ void App::open_controls() {
       {"Y", "listen"},
       {"X", "track settings"},
       {"Sel + Up / Down", "track"},
+      {"PERFORMANCE", ""},
+      {"L1 (tap)", "launch Session target"},
+      {"L1 + A", "arm / disarm record"},
+      {"L1 + B", "pads / control"},
+      {"L1 + Y", "return to the originating view"},
+      {"R1 + Up / Down", "octave / kit bank in pads"},
       {"MIXER", ""},
       {"A + D-pad", "change"},
       {"B", "reset"},
@@ -1562,7 +1569,8 @@ void App::load_settings() {
     if (line == "audio=low") audio_pref_ = 0;
     if (line.rfind("boost=", 0) == 0) boost_db_ = std::max(0, std::min(12, std::atoi(line.c_str() + 6) / 3 * 3));
     const size_t eq = line.find('=');
-    if (line.rfind("rec.", 0) == 0 && eq != std::string::npos) settings_more_[line.substr(0, eq)] = line.substr(eq + 1);
+    if (eq != std::string::npos && (line.rfind("rec.", 0) == 0 || line.rfind("session.launch_bars=", 0) == 0))
+      settings_more_[line.substr(0, eq)] = line.substr(eq + 1);
     at = end + 1;
   }
 }
@@ -2106,7 +2114,10 @@ bool App::frame(const InputState& state, Canvas& canvas) {
         invalidate_all();
       }
     } else if (!input_.held(kSelect) && !input_.held(kMenu)) {
-      if (view_ == View::Session) {
+      if (view_ == View::Arrangement && session_prototype_ && !name_edit_ && !inspector_open() &&
+          input_.raw() == (kL | kY) && input_.pressed(kY)) {
+        open_arrangement_performance();
+      } else if (view_ == View::Session) {
         if (song_open_ && name_edit_) handle_name_edit();
         else if (inspector_open() && input_.held(kR) && input_.pressed(kStart)) {
           close_inspector();
@@ -2133,7 +2144,7 @@ bool App::frame(const InputState& state, Canvas& canvas) {
         else if (!inspector_open() && input_.pressed(kX)) {
           if (input_.held(kL)) mixer_->open_routing();
           else mixer_->open_strip_insert();
-        }
+        } else if (!inspector_open()) mixer_->handle_group_focus(false);
       }
     }
   }
@@ -2142,7 +2153,7 @@ bool App::frame(const InputState& state, Canvas& canvas) {
   pointer_.update(state.pointer, now, u(4));
   if (quit_menu_) {
     for (const Gesture& g : pointer_.gestures()) pointer_quit_menu(g);
-  } else if (app_has_buttons && was_performing) {
+  } else if (app_has_buttons && (was_performing || performance_open())) {
     // Desktop tabs and transport remain reachable. Only Control's visible grid gets cell taps.
     for (const auto& g : pointer_.gestures()) {
       if (!performance_open()) break;
@@ -2203,8 +2214,9 @@ bool App::frame(const InputState& state, Canvas& canvas) {
 #endif
 
   if (session_prototype_) update_session_notice();
-  if (view_ == View::Arrangement) arrangement_->tick();
-  else if (view_ == View::PianoRoll) roll_->tick();
+  if (view_ == View::Arrangement) {
+    if (!performance_open()) arrangement_->tick();
+  } else if (view_ == View::PianoRoll) roll_->tick();
   else if (view_ == View::Instrument) instrument_->tick();
   else mixer_->tick();
   if (!message_.empty() && now > message_until_us_) {
@@ -2426,12 +2438,14 @@ void App::draw(Canvas& c) {
       c.set_clip(strip);
       if (!strip.intersect(top_bar_).empty()) draw_top_bar(c);
       if (!strip.intersect(content_).empty()) {
-        if (view_ == View::Arrangement) arrangement_->draw(c);
+        if (performance_open()) {
+          if (performance_.control) draw_session(c);
+          else draw_performance(c);
+        } else if (view_ == View::Arrangement) arrangement_->draw(c);
         else if (view_ == View::PianoRoll) roll_->draw(c);
         else if (view_ == View::Instrument) instrument_->draw(c);
         else if (view_ == View::Session) {
           if (song_open_) draw_song(c);
-          else if (performance_open() && !performance_.control) draw_performance(c);
           else draw_session(c);
         }
         else mixer_->draw(c);
@@ -2613,15 +2627,16 @@ void App::draw_hint_bar(Canvas& c) {
   } else if (song_open_ && name_edit_) {
     hints = {{"A", "save name"}, {"B", "cancel"}, {"X", "part names"}};
   } else if (performance_open()) {
+    const char* back = view_ == View::Arrangement ? "back to arrange" : "browse";
     if (performance_.control && inspector_open())
       hints = {{"Up/Down", "axis"}, {"Left/Right", "assign"}, {"B", "back"}};
     else if (performance_.control) {
-      hints = {{"A", "set target"}, {"X", "stick map"}};
+      hints = {{"A", "set target"}, {"L1", "tap to launch"}, {"X", "stick map"}};
       if (arp_matches_input(performance_.focus)) hints.push_back({"Y", arp_.latch ? "latch off" : "latch on"});
       hints.push_back({"B", "pads"});
-      hints.push_back({"L1+Y", "browse"});
+      hints.push_back({"L1+Y", back});
     } else
-      hints = {{"L1+A", "rec arm"}, {"L1+B", "control"}, {"L1+Y", "browse"}, {"R2", "launch"}};
+      hints = {{"L1", "tap to launch"}, {"L1+A", "rec arm"}, {"L1+B", "control"}, {"L1+Y", back}};
   } else if (input_.held(kSelect)) {
     // Most important first: the bar drops what doesn't fit (a 640-pixel screen shows about four).
     hints = {{"Left/Right", "view"}, {"X", "settings"}, {"B", "undo"}, {"A", "redo"}};
@@ -2657,6 +2672,7 @@ void App::draw_hint_bar(Canvas& c) {
     }
   } else if (session_locked()) {
     hints = {{"Start", "stop all"}, {"Sel+Left/Right", "view"}};
+    if (view_ == View::Arrangement) hints.insert(hints.begin(), {"L1+Y", "play pads"});
     if (view_ == View::Mixer) {
       hints.insert(hints.begin(), {"X", "insert"});
       hints.insert(hints.begin(), {"L1+X", "groups"});
@@ -2670,6 +2686,7 @@ void App::draw_hint_bar(Canvas& c) {
     // With no button held, say where the settings are, second so that small screens show it too:
     // the panel is where to find everything else.
     if (!input_.any_held()) hints.insert(hints.begin() + std::min<size_t>(1, hints.size()), {"Sel+X", "settings"});
+    if (session_prototype_ && view_ == View::Arrangement) hints.push_back({"L1+Y", "play pads"});
   }
   // A message takes the right end; hints fill from the left, most important first, and stop
   // before they would run into it or off the screen. Each hint is its buttons as a keycap, then

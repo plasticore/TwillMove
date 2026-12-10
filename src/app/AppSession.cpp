@@ -2,10 +2,29 @@
 #include "app/PianoRollView.h"
 
 #include <algorithm>
+#include <array>
 
 namespace twill {
 
 namespace {
+constexpr const char* kLaunchBarsSetting = "session.launch_bars";
+using Quantization = Engine::SessionQuantization;
+constexpr std::array<Quantization, 3> kLaunchQuantizations{Quantization::OneBar, Quantization::TwoBars, Quantization::FourBars};
+
+int launch_quantization_index(const App& app) {
+  const auto value = app.setting(kLaunchBarsSetting);
+  return value == "4" ? 2 : value == "2" ? 1 : 0;
+}
+
+const char* launch_quantization_text(const App& app) {
+  constexpr const char* labels[] = {"1 bar", "2 bars", "4 bars"};
+  return labels[launch_quantization_index(app)];
+}
+
+void set_launch_quantization(App& app, int index) {
+  app.set_setting(kLaunchBarsSetting, std::to_string(int(kLaunchQuantizations[size_t(index)])));
+}
+
 const char* route_name(const Engine::SessionState& state) {
   return state.muted ? "MUTE" : state.active >= 0 ? "CLIP" : "ARR";
 }
@@ -43,7 +62,8 @@ bool App::send_session_at(SessionSlotKey target, Engine::SessionAction action, b
     return false;
   }
   const uint64_t sequence = engine_->request_session({action, target.epoch, snapshot_counter_,
-      session_grid_.generation, target.track, target.scene, immediate, cancel_cue});
+      session_grid_.generation, target.track, target.scene, immediate, cancel_cue,
+      kLaunchQuantizations[size_t(launch_quantization_index(*this))]});
   if (sequence) session_request_ = sequence;
   else {
     if (arp_matches_input(target)) engine_->reset_arp_input();
@@ -234,8 +254,12 @@ void App::open_session_cell_menu() {
   const auto key = session_grid_.slot_key(session_row_, session_column_);
   const auto slot = session_grid_.slot(key);
   const InspectorField song_item{"Song", [] { return std::string("Scene chain"); }, nullptr, [this] { open_song(); }};
+  const InspectorField quantization{
+      "Launch quantization", [this] { return std::string(launch_quantization_text(*this)); },
+      [this](int step, bool) { set_launch_quantization(*this, std::clamp(launch_quantization_index(*this) + step, 0, 2)); },
+      [this] { set_launch_quantization(*this, (launch_quantization_index(*this) + 1) % int(kLaunchQuantizations.size())); }};
   if (song_busy() || !slot) {
-    open_inspector("Session", {song_item});
+    open_inspector("Session", {quantization, song_item}, "Clips and scenes use this grid. Song timing is unchanged.");
     session_route_panel_ = true;
     return;
   }
@@ -254,10 +278,11 @@ void App::open_session_cell_menu() {
     items.push_back({"Mute track (STOP)", [] { return std::string(); }, nullptr, [this, key] {
       if (focus_session_slot(key) && send_session(Engine::SessionAction::StopTrack)) close_inspector();
     }});
+    items.push_back(quantization);
     items.push_back(song_item);
     add_keyboard();  // X, Up, A still wraps directly to the pads.
     open_inspector("Track " + std::to_string(session_column_ + 1) + " routing", std::move(items),
-                   "Next bar while playing. Other tracks keep their source.");
+                   "Clips/scenes use the grid. Track STOP/return: next bar.");
     session_route_panel_ = true;
     return;
   }
@@ -289,6 +314,7 @@ void App::open_session_cell_menu() {
   if (arp_.key.epoch && (arp_.listening || arp_.take))
     items.push_back({"Return to ARP clip", [this] { return arp_take_text(); }, nullptr,
                      [this] { return_to_arp_clip(); }});
+  items.push_back(quantization);
   items.push_back(song_item);
   add_keyboard();  // last while on clean Arrangement routes
   if (engine_->session_mode()) {
@@ -300,7 +326,7 @@ void App::open_session_cell_menu() {
                          show(View::Arrangement);
                      }});
   }
-  open_inspector("Session cell", std::move(items));
+  open_inspector("Session cell", std::move(items), "Stopped mid-grid: clock starts; launch waits for the next edge.");
 }
 
 void App::update_session_notice() {
@@ -316,12 +342,12 @@ void App::update_session_notice() {
     song_last_active_ = song.active;
     song_last_entry_ = song.entry;
     song_last_queued_ = song.queued;
-    if (view_ == View::Session) invalidate(content_);
+    if (view_ == View::Session || performance_open()) invalidate(content_);
     invalidate(hint_bar_);
   }
   // A prior column can reach its boundary after a newer global reply, so the reply
   // sequence alone is not a reliable signal that the visible route badges changed.
-  if (view_ == View::Session) {
+  if (view_ == View::Session || performance_open()) {
     const auto states = engine_->session_states();
     std::array<uint16_t, SessionGrid::kColumns> routes{};
     for (size_t i = 0; i < states.size(); ++i) {
@@ -359,7 +385,7 @@ void App::update_session_notice() {
       break;
     case Result::Idle: break;
   }
-  if (view_ == View::Session) invalidate(content_);
+  if (view_ == View::Session || performance_open()) invalidate(content_);
 }
 
 Rect App::session_cell(int row, int column) const {
@@ -417,7 +443,7 @@ void App::draw_session(Canvas& c) {
   c.text(body, content_.right() - u(8) - body.measure(mode.c_str()), y + int(u(17)), mode.c_str(), th.text);
   const char* keys = control && arp_matches_input(performance_.focus)
       ? (arp_.latch ? (arp_.retained ? "Y: LATCH (HELD)" : "Y: LATCH (ON)") : "Y: LATCH (OFF)")
-      : control ? "L1+A: REC ARM   R2: LAUNCH" : "L1+Y: PLAY PADS   R1+START: STOP ALL";
+      : control ? "L1+A: REC ARM   L1 TAP: LAUNCH" : "L1+Y: PLAY PADS   R1+START: STOP ALL";
   c.text(body, content_.right() - u(8) - body.measure(keys), y + int(u(30)), keys, th.text_secondary);
   c.text(status_font, x, y + int(u(47)), "SCENE", th.text_secondary);
 

@@ -536,7 +536,7 @@ class App {
   SessionSlotKey session_launch_press_{};  // L1 tap: remember its cell while checking for L1+Y
   uint64_t synced_session_ = 0;
   uint64_t session_layout_snapshot_ = 0;  // first submitted revision of this generation
-  // An ephemeral Session subview, not a sixth tab, a second sequencer or a stored project mode.
+  // An ephemeral overlay on Session or Arrangement, not a new tab or stored project mode.
   struct PerformancePad {
     bool down = false;
     uint8_t pitch = 0;
@@ -544,11 +544,10 @@ class App {
     Engine::SessionCaptureStamp onset{}, last{};  // last confirmed reading from that same run
   };
   struct Performance {
-    SessionSlotKey focus{};  // selected Session track; focus.scene is only the R2 launch target
+    SessionSlotKey focus{}, launch_press{};  // the Scene is a launch target, not the current source
     uint64_t track_reset = 0, stop_generation = 0;
     bool armed = false, was_playing = false, control = false;
     uint32_t inhibited_buttons = 0;  // held pads must go up before use in a newly selected layer
-    uint32_t octave_taps = 0;        // shoulders alone change octave on release, never in a chord
     int octave_reference = 60, kit_bank = 0;
     std::array<PerformancePad, 8> pads{};
     struct Axes {
@@ -599,10 +598,11 @@ class App {
   void commit_arp_take(bool confirmed = false);
   void play_arp_pads();
   void return_to_arp_clip();
+  void open_arrangement_performance();
   void open_performance(SessionSlotKey focus);
   bool set_performance_focus(SessionSlotKey focus);
   void set_performance_control(bool control);
-  void launch_performance_target();
+  void launch_performance_target(bool cancel_queued = false);
   void stop_performance_transport();
   void leave_performance(bool finish_notes);
   void release_performance(bool finish_notes);
