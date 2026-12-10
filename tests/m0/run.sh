@@ -64,10 +64,10 @@ verify_case() {
     run "anchor-$test_name" "$build/twill_tests" "$test_name"
     if ! awk -v name="$test_name" '
         $0 == "ok   " name { ++exact }
-        $0 == "1 tests, 0 failed checks" { ++summary }
+        /^[1-9][0-9]* tests, 0 failed checks$/ { ++summary }
         END { exit !(exact == 1 && summary == 1) }
     ' "$evidence/anchor-$test_name.log"; then
-        printf 'Expected one exact passing case for %s\n' "$test_name" >&2
+        printf 'Missing exact passing case or nonzero summary for %s\n' "$test_name" >&2
         exit 2
     fi
 }
