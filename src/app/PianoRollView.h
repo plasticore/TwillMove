@@ -14,6 +14,7 @@
 // Zooming changes the grid step and keeps cells the same width, so the cursor always moves one
 // cell. In scale mode ("fold") only the scale's notes get rows (plus any notes already off-scale).
 #pragma once
+#include <bitset>
 #include <vector>
 
 #include "app/App.h"
@@ -40,6 +41,7 @@ class PianoRollView {
 
   // The open clip's panel: its loop length, the grid, key and scale... (Menu in the roll).
   void open_clip_settings();
+  void open_scale_settings();  // project-wide; also available before creating a clip
 
   // The pointer (App.h, "The pointer"): a tap on an empty cell adds a note, on a note selects it
   // (Shift: adds it to the selection); a double tap or a right-click deletes it; dragging a note
@@ -79,7 +81,12 @@ class PianoRollView {
   // The notes an A/B gesture acts on: the selection, if it includes the note under the cursor
   // (or there's no note under it); otherwise just the note under the cursor.
   std::vector<uint32_t> targets();
-  int shifted_pitch(int pitch, int rows, bool octave) const;
+  int shifted_pitch(int pitch, int rows, bool octave) const;  // a displayed row, not necessarily in scale
+  int input_pitch(int pitch) const;  // map an explicitly entered pitch; kit slots stay literal
+  int cursor_by(int pitch, int rows) const;  // still visits notes written outside the current scale
+  int edit_pitch(int pitch, int steps, bool octave) const;  // explicit transposition only
+  const Note* snap_empty_cell();  // collision at the mapped row? select rather than overwrite
+
   void keep_cursor_visible(const Layout& l);
   void open_settings();  // X: the note panel for the selection (or the note under the cursor), else the clip's
   void audition(int pitch) { app_.audition(app_.track(), pitch); }
@@ -123,6 +130,7 @@ class PianoRollView {
   Tick last_length_ = kTicksPerQuarter / 4;
   std::vector<uint32_t> selection_;
   std::vector<int> rows_;  // pitches, top row first
+  std::bitset<128> occupied_;  // lets a locked cursor reach existing out-of-scale notes
   bool a_used_ = false, b_used_ = false, y_used_ = false;
   bool y_selected_all_ = false;  // Y + A selected everything: releasing Y leaves it so
   Tick y_anchor_tick_ = 0;
@@ -136,6 +144,7 @@ class PianoRollView {
   // A drag going on: what it does, the notes as they were when it began, and what it last applied.
   enum class Drag { None, Move, Resize, Area, Scroll, Lane, Keys } drag_ = Drag::None;
   std::vector<Note> drag_notes_;
+  std::vector<int> drag_pitch_rows_;  // press-time projection: a borrowed row can disappear mid-drag
   uint32_t drag_note_ = 0;  // the note it took hold of
   Tick drag_dt_ = 0;
   int drag_rows_ = 0;

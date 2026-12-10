@@ -446,7 +446,9 @@ struct Project {
   bool loop = true;
   Tick loop_start = 0, loop_end = 4 * 4 * kTicksPerQuarter;
   int key = 0;                            // 0 = C ... 11 = B
-  ScaleType scale = ScaleType::Chromatic;  // for the piano roll's scale mode (file version 2)
+  ScaleType scale = ScaleType::Chromatic;  // project-wide key/mode (PROJ v2)
+  bool scale_lock = false;                 // editing policy only (optional PROJ v11)
+  ScaleContext scale_context() const { return {key, scale, scale_lock}; }
   MixSettings mix;                         // file version 3
   MidiClock midi_clock = MidiClock::Off;   // file version 4
   int swing = kSwingStraight;              // file version 10, with swing_grid

@@ -714,7 +714,8 @@ bool Track::operator==(const Track& o) const {
 bool Project::operator==(const Project& o) const {
   return name == o.name && tempo == o.tempo && time_sig_num == o.time_sig_num &&
          time_sig_den == o.time_sig_den && loop == o.loop && loop_start == o.loop_start &&
-         loop_end == o.loop_end && key == o.key && scale == o.scale && mix == o.mix && midi_clock == o.midi_clock && swing == o.swing && swing_grid == o.swing_grid &&
+         loop_end == o.loop_end && key == o.key && scale == o.scale && scale_lock == o.scale_lock &&
+         mix == o.mix && midi_clock == o.midi_clock && swing == o.swing && swing_grid == o.swing_grid &&
          tracks == o.tracks &&
          clips == o.clips && next_clip_id == o.next_clip_id;
 }

@@ -52,7 +52,10 @@ struct Theme {
   int shadow_strength = 56;  // darkest alpha of the soft shadows panels and headers cast
   Color selection_fill = Color::rgb(0xC8423A).with_alpha(36);
   Color clip_end_shade = Color::rgb(0x151412).with_alpha(14);
-  Color scale_root = Color::rgb(0x6F8ED6).with_alpha(30);
+  // Three distinct values, as well as key-column marks, keep scale rows legible on a small LCD.
+  Color scale_root = Color::rgb(0xBECFE7);
+  Color scale_member = Color::rgb(0xFAF6EB);
+  Color scale_outside = Color::rgb(0xDEDBD1);
   Color tint_base = Color::rgb(0xF5EFE1);  // track colours are mixed towards this for pale fills
 
   bool dark = false;
@@ -98,7 +101,9 @@ struct Theme {
     t.shadow_strength = 128;
     t.selection_fill = Color::rgb(0xF0726A).with_alpha(60);
     t.clip_end_shade = Color::rgb(0x000000).with_alpha(70);
-    t.scale_root = Color::rgb(0x6F8ED6).with_alpha(40);
+    t.scale_root = Color::rgb(0x394C69);
+    t.scale_member = Color::rgb(0x2A3038);
+    t.scale_outside = Color::rgb(0x18191B);
     t.tint_base = Color::rgb(0x1B1B1D);
     return t;
   }

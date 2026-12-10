@@ -85,6 +85,9 @@ bool EditHistory::apply(const Edit& e) {
       p_.set_time_signature(v % 100, v / 100);
       return true;
     }
+    case Edit::Kind::SetScaleLock:
+      p_.scale_lock = e.after != 0;
+      return true;
     case Edit::Kind::SetKeyScale: {
       int v = int(e.after);
       p_.key = v % 12;
@@ -137,6 +140,7 @@ Edit EditHistory::inverse(const Edit& e) {
     case Edit::Kind::SetTrackParam:
     case Edit::Kind::SetTempo:
     case Edit::Kind::SetKeyScale:
+    case Edit::Kind::SetScaleLock:
     case Edit::Kind::SetSwing:
     case Edit::Kind::SetTimeSig:
     case Edit::Kind::SetTrackFlags:
@@ -267,10 +271,20 @@ void EditHistory::set_project_param(ParamId id, float value) {
 }
 
 void EditHistory::set_key_scale(int key, ScaleType scale) {
+  if (int(scale) >= int(ScaleType::kCount)) scale = ScaleType::Chromatic;
   Edit e = Edit::of(Edit::Kind::SetKeyScale);
   e.before = float(p_.key + 12 * int(p_.scale));
   e.after = float(((key % 12) + 12) % 12 + 12 * int(scale));
   if (e.before == e.after) return;
+  apply(e);
+  record(e);
+}
+
+void EditHistory::set_scale_lock(bool locked) {
+  if (locked == p_.scale_lock) return;
+  Edit e = Edit::of(Edit::Kind::SetScaleLock);
+  e.before = float(p_.scale_lock);
+  e.after = float(locked);
   apply(e);
   record(e);
 }

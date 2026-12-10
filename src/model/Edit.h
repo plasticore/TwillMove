@@ -23,6 +23,7 @@ struct Edit {
     MoveTrack,                        // the track at `before` moves to `after`, the rest close up
     SetSwing,                         // before/after = swing + 100 * swing grid
     SetTimeSig,                       // before/after = top number + 100 * bottom
+    SetScaleLock,                     // before/after = input lock off/on; no clip notes changed
   };
   static Edit of(Kind k) {
     Edit e;
@@ -58,6 +59,7 @@ class EditHistory {
   // Master and effects settings; consecutive changes to one merge like set_track_param.
   void set_project_param(ParamId id, float value);
   void set_key_scale(int key, ScaleType scale);
+  void set_scale_lock(bool locked);
   // The song's swing (kSwingStraight to kSwingMax) and its grid; consecutive changes merge.
   void set_swing(int swing, SwingGrid grid);
   void set_time_signature(int num, int den);  // clamped as Project::set_time_signature

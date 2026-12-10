@@ -225,10 +225,9 @@ void App::toggle_screen_menu() {
   }
   // What the screen shows: the song in the arrangement (and the mixer), the open clip in the roll,
   // the track in the sound view.
-  if (view_ == View::PianoRoll && open_clip()) roll_->open_clip_settings();
-  else if (session_roll()) {
-    message("A creates a clip in this Session cell", 3);
-    return;
+  if (view_ == View::PianoRoll) {
+    if (open_clip()) roll_->open_clip_settings();
+    else roll_->open_scale_settings();  // harmonic context is available before the first note
   } else if (view_ == View::Instrument) open_track_settings(track_);
   else arrangement_->open_main_menu();
   menu_panel_ = true;

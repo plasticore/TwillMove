@@ -251,8 +251,7 @@ void ArrangementView::open_main_menu() {
                     [&app](int step, bool) { app.history().set_key_scale(app.project().key + step + 12, app.project().scale); }});
   fields.push_back({"Scale", [&app] { return std::string(scale_name(app.project().scale)); },
                     [&app](int step, bool) {
-                      const int n = int(ScaleType::kCount);
-                      app.history().set_key_scale(app.project().key, ScaleType((int(app.project().scale) + step + n) % n));
+                      app.history().set_key_scale(app.project().key, cycle_scale(app.project().scale, step));
                     }});
   heading("MIDI");
   app.add_midi_fields(fields);

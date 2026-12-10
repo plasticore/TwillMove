@@ -9,7 +9,8 @@ namespace twill {
 namespace {
 
 constexpr uint32_t kFormatVersion = 1;
-constexpr uint16_t kProjVersion = 10, kTrakVersion = 14, kClipVersion = 2, kClipVersionWithMutedNotes = 3;
+constexpr uint16_t kProjVersion = 10, kProjVersionWithScaleLock = 11;
+constexpr uint16_t kTrakVersion = 14, kClipVersion = 2, kClipVersionWithMutedNotes = 3;
 
 class Writer {
  public:
@@ -107,7 +108,8 @@ std::vector<uint8_t> save_project(const Project& p, const SessionFileLayout* ses
   w.u32(kFormatVersion);
 
   size_t c = w.begin_chunk("PROJ");
-  w.u16(kProjVersion);
+  // Do not change a legacy song's bytes just by opening and saving it with the lock off.
+  w.u16(p.scale_lock ? kProjVersionWithScaleLock : kProjVersion);
   w.str(p.name);
   w.f32(p.tempo);
   w.u8(uint8_t(p.time_sig_num));
@@ -131,6 +133,7 @@ std::vector<uint8_t> save_project(const Project& p, const SessionFileLayout* ses
   w.f32(p.mix.delay_width);  // version 8
   w.u8(uint8_t(p.swing));  // version 10
   w.u8(uint8_t(p.swing_grid));
+  if (p.scale_lock) w.u8(1);  // v11 tail; older readers skip it to the next chunk
   w.end_chunk(c);
 
   for (const Track& t : p.tracks) {
@@ -389,6 +392,7 @@ bool load_project(const uint8_t* data, size_t size, Project& out, std::string& e
         p.swing = std::max(kSwingStraight, std::min(kSwingMax, int(r.u8())));
         p.swing_grid = r.u8() == 1 ? SwingGrid::Eighths : SwingGrid::Sixteenths;
       }
+      p.scale_lock = version >= kProjVersionWithScaleLock && r.u8() != 0;
       have_proj = true;
     } else if (std::memcmp(tag, "TRAK", 4) == 0) {
       Track t;
