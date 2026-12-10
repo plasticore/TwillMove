@@ -66,9 +66,9 @@ void App::handle_session() {
   }
 
   const bool clear = input.held(kA | kB) && input.pressed(kA | kB);
-  if (clear || (shift && input.pressed(kX))) {
+  if (clear) {
     if (!edit_session_cell_allowed()) return;
-    history_.set_session_slot(key, clear || slot->stop ? SessionSlot{} : SessionSlot{0, true});
+    history_.set_session_slot(key, SessionSlot{});
     return;
   }
   if (input.pressed(kX)) {
@@ -195,7 +195,7 @@ void App::open_session_cell_menu() {
   }
   items.push_back({"Reference existing clip", [] { return std::string("Shared"); }, nullptr,
                    [this, key] { if (edit_session_cell_allowed()) open_session_reference_menu(key); }});
-  items.push_back({slot->stop ? "Clear STOP cell" : "Set STOP cell", {}, nullptr,
+  items.push_back({slot->stop ? "Clear STOP cell" : "Set STOP cell", [] { return std::string("On scene launch"); }, nullptr,
                    [this, key, stop = slot->stop] {
                      if (edit_session_cell_allowed() && history_.set_session_slot(key, {0, !stop})) close_inspector();
                    }});
@@ -203,6 +203,13 @@ void App::open_session_cell_menu() {
     items.push_back({"Remove reference", [] { return std::string("Keep clip"); }, nullptr, [this, key] {
       if (edit_session_cell_allowed() && history_.set_session_slot(key, {})) close_inspector();
     }});
+  }
+  if (engine_->session_mode()) {
+    items.push_back({"Return to Arrangement", [] { return std::string("Keep transport stopped"); }, nullptr,
+                     [this] {
+                       if (edit_session_cell_allowed() && send_session(Engine::SessionAction::Exit))
+                         show(View::Arrangement);
+                     }});
   }
   open_inspector("Session cell", std::move(items));
 }
@@ -269,7 +276,7 @@ void App::draw_session(Canvas& c) {
   c.text(body, x, y + int(u(30)), "Not saved with the project", th.text_secondary);
   const char* mode = engine_->session_mode() ? "PLAYBACK: SESSION" : "PLAYBACK: ARRANGEMENT";
   c.text(body, content_.right() - u(8) - body.measure(mode), y + int(u(17)), mode, th.text);
-  const char* keys = "L2/R2: PAGES   R1+START: STOP ALL";
+  const char* keys = "R1+X: CLIP   R1+START: STOP ALL";
   c.text(body, content_.right() - u(8) - body.measure(keys), y + int(u(30)), keys, th.text_secondary);
   c.text(status_font, x, y + int(u(47)), "SCENE", th.text_secondary);
 

@@ -2632,16 +2632,25 @@ void test_ui_copy_paste() {
   ui.tap(twill::kB, twill::kSelect);  // one undo takes the whole paste back
   CHECK(ui.clip().notes.size() == before);
 
-  // Arrangement: copy the Kick clip, paste it on the Snare track's empty first bar.
-  ui.tap(twill::kLeft, twill::kSelect);  // back to the arrangement
+  // Copy the Kick placement with its eight-bar playback range. Bar 1 on Snare is empty,
+  // but pasting there would overlap the existing placement that starts at bar 3.
+  ui.tap(twill::kLeft, twill::kSelect);
   ui.tap(twill::kY, twill::kSelect);
   ui.tap(twill::kDown);
   ui.tap(twill::kR, twill::kSelect);
   const twill::Project& p = ui.app.project();
-  CHECK(!p.tracks[1].arrangement.empty() && p.tracks[1].arrangement.front().start == 0);
-  if (!p.tracks[1].arrangement.empty()) {
-    const twill::Clip* pasted = p.find_clip(p.tracks[1].arrangement.front().clip_id);
-    const twill::Clip* kick = p.find_clip(p.tracks[0].arrangement.front().clip_id);
+  CHECK(p.tracks[1].arrangement.size() == 1 && ui.app.clip_clipboard_full());
+  ui.tap(twill::kUp);
+  ui.tap(twill::kRight);  // first bar after the Kick placement
+  ui.tap(twill::kDown);
+  ui.tap(twill::kR, twill::kSelect);
+  CHECK(p.tracks[1].arrangement.size() == 2 && !ui.app.clip_clipboard_full());
+  if (p.tracks[1].arrangement.size() == 2) {
+    const auto& source = p.tracks[0].arrangement.front();
+    const auto& destination = p.tracks[1].arrangement.back();
+    const twill::Clip* pasted = p.find_clip(destination.clip_id);
+    const twill::Clip* kick = p.find_clip(source.clip_id);
+    CHECK(destination.start == 8 * p.bar_ticks() && destination.offset == source.offset && destination.length == source.length);
     CHECK(pasted && kick && pasted != kick && pasted->notes.size() == kick->notes.size());
     CHECK(pasted && pasted->track == 1);
   }

@@ -28,6 +28,10 @@ constexpr float kTopBarH = 32, kHintBarH = 28, kTopText = 16, kHintText = 13;
 constexpr float kPanelW = 250, kPanelTitle = 18, kPanelText = 13, kPanelRowH = 24;
 constexpr uint64_t kAutosaveDelayUs = 3000000;  // save 3 s after the last edit
 constexpr int kStrip = 32;                      // see App::draw
+constexpr App::View kTabViews[] = {App::View::Arrangement, App::View::Session, App::View::Instrument,
+                                   App::View::Mixer, App::View::PianoRoll};
+constexpr App::View kLegacyTabViews[] = {App::View::Arrangement, App::View::PianoRoll,
+                                         App::View::Instrument, App::View::Mixer};
 }  // namespace
 
 namespace {
@@ -234,15 +238,10 @@ void App::toggle_screen_menu() {
 }
 
 void App::step_view(int by) {
-  if (by < 0 && session_roll()) {
-    show(View::Session);
-    return;
-  }
-  const View order[] = {View::Arrangement, View::PianoRoll, View::Instrument, View::Mixer, View::Session};
-  const int n = session_prototype_ ? 5 : 4;
-  int i = 0;
-  while (order[i] != view_) ++i;
-  show(order[(i + by % n + n) % n]);
+  const View* order = session_prototype_ ? kTabViews : kLegacyTabViews;
+  const int count = session_prototype_ ? int(std::size(kTabViews)) : int(std::size(kLegacyTabViews));
+  const int current = int(std::find(order, order + count, view_) - order);
+  show(order[(current + by % count + count) % count]);
 }
 
 void App::show(View v) {
@@ -671,7 +670,7 @@ void App::open_controls() {
       {"L2 / R2", "prev / next view"},
       {"Sel + Left / Right", "prev / next view"},
       {"Sel + B / A", "undo / redo"},
-      {"Sel + Y / R1", "copy / paste"},
+      {"R1 + X", "copy / paste clip"},
       {"Sel + X, or Menu", "settings"},
       {"Menu + Start", "quit"},
       {"ARRANGEMENT", ""},
@@ -873,6 +872,7 @@ void App::replace_project(Project p) {
   retire_plugins();  // its slots name other plugins in the new song
 #endif
   project_ = std::move(p);
+  clip_clipboard_.reset();
   if (session_prototype_) {
     session_grid_.install(project_);
     session_grid_.refresh(project_, p_.max_tracks());
@@ -1581,6 +1581,12 @@ void App::handle_global() {
     toggle_screen_menu();  // a second tap puts it away
     return;
   }
+  if (!in.held(kSelect) && !in.held(kMenu) && in.held(kR) && in.pressed(kX) &&
+      !name_edit_ && !notice_open() && !inspector_open()) {
+    input_.consume_held();
+    use_clip_clipboard();
+    return;
+  }
   // L2 / R2: the previous / next view, in one press (Select + Left / Right does the same).
   const bool live_now = view_ == View::Session && in.held(kR) && in.pressed(kR2) && !in.pressed(kL2);
   if (!name_edit_ && !live_now && (in.pressed(kL2) || in.pressed(kR2))) {
@@ -2056,7 +2062,7 @@ void App::draw(Canvas& c) {
 
 namespace {
 using View = App::View;
-constexpr View kTabViews[] = {View::Arrangement, View::PianoRoll, View::Instrument, View::Mixer, View::Session};
+
 const char* tab_name(View v) {
   return v == View::Arrangement ? "ARRANGE" : v == View::PianoRoll ? "ROLL" : v == View::Instrument ? "SOUND" : v == View::Session ? "SESSION" : "MIX";
 }
@@ -2133,6 +2139,7 @@ void App::draw_top_bar(Canvas& c) {
     float tabs_end = r.x + u(6);
     for (View v : kTabViews)
       if (v != View::Session || session_prototype_) tabs_end += fb.measure(tab_name(v)) + u(16);
+    if (clip_clipboard_full()) tabs_end += fb.measure("CLIP") + u(12);
     // While charging, a bolt just before the figure.
     const int bolt_h = fb.cap_height(), bolt_w = int(bolt_h * 0.65f + 0.5f);
     const float bolt = battery_.charging ? bolt_w + u(2) : 0;
@@ -2159,8 +2166,7 @@ void App::draw_top_bar(Canvas& c) {
 
   // View tabs: the current one an ink block.
   float x = r.x + u(6);
-  for (View v : kTabViews) {
-    if (v == View::Session && !session_prototype_) continue;
+  const auto draw_tab = [&](View v) {
     const char* name = tab_name(v);
     const float w = fb.measure(name) + u(14);
     tab_rects_[int(v)] = Rect{int(x), r.y, int(w + u(2)), r.h};
@@ -2171,6 +2177,16 @@ void App::draw_top_bar(Canvas& c) {
       c.text(fb, x + u(7), base, name, theme_.text_secondary);
     }
     x += w + u(2);
+  };
+  if (session_prototype_) {
+    for (View v : kTabViews) draw_tab(v);
+  } else {
+    for (View v : kLegacyTabViews) draw_tab(v);
+  }
+
+  if (clip_clipboard_full() && x + fb.measure("CLIP") + u(12) < x_right) {
+    c.text(fb, x + u(6), base, "CLIP", theme_.cursor);
+    x += fb.measure("CLIP") + u(6);
   }
 
   // Current track: colour swatch, name, and engine if there's room.

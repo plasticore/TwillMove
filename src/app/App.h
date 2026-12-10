@@ -25,6 +25,7 @@
 #include "engine/PlaitsVoice.h"
 #include "gfx/Canvas.h"
 #include "model/Edit.h"
+#include "model/ClipClipboard.h"
 #include "model/Multisample.h"
 #include "platform/Platform.h"
 
@@ -115,9 +116,11 @@ class App {
   float scale_value() const { return scale_; }
 
   int track() const { return track_; }
-  // Clipboards: notes (starts relative to the first) from the roll, and a clip from the arrangement.
+  // Piano Roll note selection uses a separate clipboard.
   std::vector<Note>& note_clipboard() { return note_clipboard_; }
-  Clip& clip_clipboard() { return clip_clipboard_; }  // empty (id 0) until something's copied
+  bool clip_clipboard_full() const { return clip_clipboard_.has_value(); }
+  void copy_arrangement_clip(int track, const Placement& placement);
+  void paste_arrangement_clip(int track, Tick position, std::optional<Placement> placement);
   void set_track(int t);
   // The clip the piano roll shows for the current track, and where it's placed (null if none).
   const Placement* open_placement() const;
@@ -127,7 +130,7 @@ class App {
   bool create_clip_in_session_roll();
   void open(int track, const Placement& pl);  // makes `pl` the track's open clip
   void show(View v);
-  // Moves through the views in order (arrangement, roll, sound, mixer), wrapping round.
+  // Moves through the displayed tabs, wrapping round.
   void step_view(int by);
   // The main menu (song files, the song's tempo and key, MIDI, the app's settings, help): Menu or
   // Select + X in the arrangement and mixer, and the last row of the clip's and the track's
@@ -517,7 +520,19 @@ class App {
   bool menu_used_ = false;
   bool menu_panel_ = false;  // the panel open came from tapping Menu: another tap closes it  // another button went with Menu (Menu + Start quits), so no panel
   std::vector<Note> note_clipboard_;
-  Clip clip_clipboard_;  // first row shown, when the fields don't all fit
+  std::optional<ClipClipboard> clip_clipboard_;
+  struct ClipTarget {
+    int track = -1;
+    Tick position = 0;
+    std::optional<Placement> placement;
+    std::optional<SessionSlotKey> slot;
+  };
+  ClipTarget selected_clip_target() const;
+  void use_clip_clipboard();
+  void copy_clip(const ClipTarget& target);
+  void paste_clip(const ClipTarget& target);
+  void commit_clip_paste(const ClipTarget& target, ClipId expected, bool overdub);
+  bool can_paste_clip();
 };
 
 }  // namespace twill

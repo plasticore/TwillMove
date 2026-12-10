@@ -186,7 +186,7 @@ int main(int argc, char** argv) {
     };
     if (!ready) return 1;
     step(0);
-    step(twill::kL2);
+    step(twill::kR2);
     step(0);
     const bool tab = app.view() == twill::App::View::Session;
     step(twill::kStart);
@@ -195,7 +195,7 @@ int main(int argc, char** argv) {
     step(twill::kR | twill::kStart);
     step(0);
     const bool stopped = !app.engine().playing();
-    step(twill::kR2);
+    step(twill::kL2);
     step(0);
     const bool returned = app.view() == twill::App::View::Arrangement;
     const bool serial = app.engine().workers() == 0;

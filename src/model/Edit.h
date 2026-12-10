@@ -73,6 +73,9 @@ class EditHistory {
   // Arrangement.
   uint32_t add_clip(int track, Tick length, Tick place_at);  // a new clip, placed; returns its id
   ClipId create_session_clip(SessionSlotKey key, Tick loop_length, ClipId duplicate = 0);
+  ClipId write_session_clip(SessionSlotKey key, SessionSlot expected, Clip content);
+  ClipId write_arrangement_clip(int track, Placement geometry,
+                                const std::optional<Placement>& expected, Clip content);
   bool set_session_slot(SessionSlotKey key, SessionSlot slot);
   bool set_clip_loop_length(ClipId id, Tick length);
   bool change_clip(const Clip& updated);                      // replaces the clip with the same id
@@ -122,6 +125,7 @@ class EditHistory {
   static Edit inverse(const Edit& e);
   bool replay(const Group& group, bool reverse);
   ClipId reserve_clip_id();
+  ClipId install_clip(Clip content, Edit bind, size_t placement_index = 0);
   void record(const Edit& e);
 
   Project& p_;

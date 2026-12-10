@@ -68,6 +68,7 @@ add_library(twill_core STATIC
   src/engine/PlaitsVoice.cpp
   src/engine/Resampler.cpp
   src/engine/Snapshot.cpp
+  src/model/ClipClipboard.cpp
   src/model/Edit.cpp
   src/model/Project.cpp
   src/model/Session.cpp
@@ -79,6 +80,7 @@ add_library(twill_core STATIC
   src/platform/Midi.cpp
   src/app/App.cpp
   src/app/AppSession.cpp
+  src/app/AppClipClipboard.cpp
   src/app/PresetLoader.cpp
   src/app/MidiSender.cpp
   src/app/ClockFollower.cpp

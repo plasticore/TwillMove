@@ -56,44 +56,26 @@ int ArrangementView::placement_at(int track, int bar) const {
   return -1;
 }
 
+std::optional<Placement> ArrangementView::placement_at_cursor(int track) const {
+  if (cursor_bar_ < 0 || track < 0 || track >= int(app_.project().tracks.size())) return std::nullopt;
+  const int index = placement_at(track, cursor_bar_);
+  if (index < 0) return std::nullopt;
+  return app_.project().tracks[size_t(track)].arrangement[size_t(index)];
+}
+
 void ArrangementView::copy() {
-  const int track = app_.track();
-  const int pi = cursor_bar_ >= 0 ? placement_at(track, cursor_bar_) : -1;
-  const Clip* c = pi >= 0 ? app_.project().find_clip(app_.project().tracks[size_t(track)].arrangement[size_t(pi)].clip_id)
-                          : nullptr;
-  if (!c) {
-    app_.message("Nothing to copy: put the cursor on a clip");
-    return;
-  }
-  app_.clip_clipboard() = *c;
-  app_.message("Copied the clip");
+  if (const auto placement = placement_at_cursor(app_.track()))
+    app_.copy_arrangement_clip(app_.track(), *placement);
+  else
+    app_.message("No clip selected");
 }
 
 void ArrangementView::paste() {
-  const Clip& board = app_.clip_clipboard();
-  if (board.id == 0) {
-    app_.message("Nothing to paste: copy a clip first (Select + Y)");
+  if (cursor_bar_ < 0) {
+    app_.message("Select a bar to paste into");
     return;
   }
-  const int track = app_.track();
-  if (cursor_bar_ < 0) return;
-  const Tick at = cursor_bar_ * bar_ticks();
-  for (const Placement& o : app_.project().tracks[size_t(track)].arrangement)
-    if (at < o.start + o.length && o.start < at + board.length) {
-      app_.message("No room here for the clip");
-      return;
-    }
-  EditHistory& h = app_.history();
-  h.begin_group();
-  const uint32_t id = h.add_clip(track, board.length, at);
-  if (id) {
-    Clip copy = board;  // its notes, lanes and name, as a new clip on this track
-    copy.id = id;
-    copy.track = track;
-    h.change_clip(copy);
-  }
-  h.end_group();
-  app_.message(id ? "Pasted the clip" : "Couldn't paste here");
+  app_.paste_arrangement_clip(app_.track(), cursor_song_position(), placement_at_cursor(app_.track()));
 }
 
 void ArrangementView::clamp_scroll(const Layout& l) {
@@ -828,11 +810,12 @@ void ArrangementView::open_clip_menu(int track, Tick start) {
                       app.close_inspector();
                       if (i >= 0 && duplicate(track, i)) follow_cursor();
                     }});
-  fields.push_back({"Copy", [] { return std::string("press A"); }, nullptr, [this, &app, track, start] {
+  fields.push_back({"Copy", [] { return std::string("press A"); }, nullptr, [this, &app, track, start, find] {
                       app.close_inspector();
                       app.set_track(track);
                       cursor_bar_ = int(start / bar_ticks());
-                      copy();
+                      if (const int i = find(start); i >= 0)
+                        app.copy_arrangement_clip(track, app.project().tracks[size_t(track)].arrangement[size_t(i)]);
                     }});
   fields.push_back({"Delete", [] { return std::string("press A"); }, nullptr, [this, &app, track, start, find] {
                       const int i = find(start);
@@ -853,10 +836,10 @@ void ArrangementView::open_bar_menu(int track, int bar) {
                       app.message("New clip");
                       follow_cursor();
                     }});
-  if (app.clip_clipboard().id != 0)
-    fields.push_back({"Paste clip", [] { return std::string("press A"); }, nullptr, [this, &app] {
+  if (app.clip_clipboard_full())
+    fields.push_back({"Paste clip", [] { return std::string("press A"); }, nullptr, [this, &app, track, bar] {
                         app.close_inspector();
-                        paste();
+                        app.paste_arrangement_clip(track, bar * bar_ticks(), std::nullopt);
                         follow_cursor();
                       }});
   fields.push_back({"Main menu", [] { return std::string("press A"); }, nullptr, [&app] { app.open_main_menu(); }});

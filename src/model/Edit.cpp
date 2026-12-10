@@ -362,28 +362,93 @@ ClipId EditHistory::create_session_clip(SessionSlotKey key, Tick loop_length, Cl
   if (duplicate && (!source || std::count_if(p_.clips.begin(), p_.clips.end(),
       [duplicate](const Clip& clip) { return clip.id == duplicate; }) != 1)) return 0;
 
-  Edit add = Edit::of(Edit::Kind::AddClip);
-  if (source) add.clip = *source;
-  else add.clip.length = std::max<Tick>(1, loop_length);
-  add.clip.id = reserve_clip_id();
-  if (!add.clip.id) return 0;
-  add.clip.track = track;
-  add.clip.session_only = true;
+  Clip content;
+  if (source) content = *source;
+  else content.length = std::max<Tick>(1, loop_length);
+  return write_session_clip(key, *before, std::move(content));
+}
 
+ClipId EditHistory::write_session_clip(SessionSlotKey key, SessionSlot expected, Clip content) {
+  const auto before = session_ ? session_->slot(key) : std::nullopt;
+  if (!before || !(*before == expected)) return 0;
+  const int track = session_->track_index(p_, session_->column_for_track(key.track));
+  if (track < 0 || content.loopLengthTicks() <= 0) return 0;
+  content.track = track;
+  content.session_only = true;
   Edit bind = Edit::of(Edit::Kind::SetSessionSlot);
   bind.slot_key = key;
   bind.slot_before = *before;
-  bind.slot_after = {add.clip.id, false};
-  if (!apply(add)) return 0;
-  if (!apply(bind)) {
-    apply(inverse(add));
-    return 0;
+  return install_clip(std::move(content), std::move(bind));
+}
+
+ClipId EditHistory::write_arrangement_clip(int track, Placement geometry,
+                                         const std::optional<Placement>& expected, Clip content) {
+  if (track < 0 || track >= int(p_.tracks.size()) || content.loopLengthTicks() <= 0 ||
+      geometry.start < 0 || geometry.offset < 0 || geometry.length <= 0 ||
+      int64_t(geometry.start) + geometry.length > INT32_MAX ||
+      int64_t(geometry.offset) + geometry.length > INT32_MAX) return 0;
+
+  Edit bind = Edit::of(Edit::Kind::SetArrangement);
+  bind.track = track;
+  bind.placements = p_.tracks[track].arrangement;
+  bind.placements_after = bind.placements;
+  auto& placements = bind.placements_after;
+  size_t placement_index;
+  if (expected) {
+    const auto original = std::find(placements.begin(), placements.end(), *expected);
+    if (original == placements.end() || geometry.start != original->start ||
+        geometry.offset != original->offset || geometry.length != original->length) return 0;
+    placement_index = size_t(original - placements.begin());
+  } else {
+    for (const Placement& other : placements)
+      if (geometry.start < int64_t(other.start) + other.length &&
+          other.start < int64_t(geometry.start) + geometry.length) return 0;
+    const auto it = std::lower_bound(placements.begin(), placements.end(), geometry.start,
+        [](const Placement& placement, Tick tick) { return placement.start < tick; });
+    placement_index = size_t(it - placements.begin());
+    placements.insert(it, geometry);
   }
-  begin_group();
-  record(add);
-  record(bind);
-  end_group();
-  return add.clip.id;
+  content.track = track;
+  content.session_only = false;
+  return install_clip(std::move(content), std::move(bind), placement_index);
+}
+
+ClipId EditHistory::install_clip(Clip content, Edit bind, size_t placement_index) {
+  const ClipId id = reserve_clip_id();
+  if (!id) return 0;
+  content.id = id;
+  Edit add = Edit::of(Edit::Kind::AddClip);
+  add.clip = content;
+  std::vector<Placement> placements;
+  const bool is_slot = bind.kind == Edit::Kind::SetSessionSlot;
+  if (is_slot) {
+    bind.slot_after = {id, false};
+  } else {
+    bind.placements_after[placement_index].clip_id = id;
+    placements = bind.placements_after;
+  }
+  Group group;
+  group.reserve(2);
+  group.push_back(std::move(add));
+  group.push_back(std::move(bind));
+  if (undo_.size() == undo_.capacity())
+    undo_.reserve(undo_.size() + std::max<size_t>(1, undo_.size()));
+  if (p_.clips.size() == p_.clips.capacity())
+    p_.clips.reserve(p_.clips.size() + std::max<size_t>(1, p_.clips.size()));
+
+  // Everything that can allocate is prepared before changing either reference or content.
+  const Edit& attach = group.back();
+  if (is_slot && !session_->set_slot(attach.slot_key, attach.slot_after)) return 0;
+  const bool persistent = !content.session_only;
+  p_.clips.push_back(std::move(content));
+  if (!is_slot) p_.tracks[attach.track].arrangement.swap(placements);
+  if (persistent) p_.next_clip_id = std::max(p_.next_clip_id, id + 1);
+  undo_.push_back(std::move(group));
+  redo_.clear();
+  group_depth_ = 0;
+  gesture_ = open_group_started_ = last_mergeable_ = false;
+  ++revision_;
+  return id;
 }
 
 bool EditHistory::set_session_slot(SessionSlotKey key, SessionSlot slot) {

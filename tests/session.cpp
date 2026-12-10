@@ -536,6 +536,133 @@ void independent_live_owner() {
   r.stop();
 }
 
+void clip_bridge() {
+  using View = App::View;
+  NullPlatform platform;
+  platform.write_file(App::kAutosaveName, save_project(project()));
+  App app(platform, true);
+  Canvas canvas;
+  canvas.resize(1024, 768);
+  CHECK(app.start());
+  const auto frame = [&](uint32_t buttons) {
+    platform.advance_ms(16);
+    InputState input;
+    input.held = buttons;
+    CHECK(app.frame(input, canvas));
+    std::array<float, 512> buffer{};
+    platform.audio_cb(platform.audio_user, buffer.data(), 256);
+  };
+  const auto tap = [&](uint32_t buttons) { frame(buttons); frame(0); };
+  const auto chord = [&] { frame(kR); frame(kR | kX); frame(kX); frame(0); };
+  frame(0);
+
+  // Session -> Session, then independently edit the source after copying.
+  tap(kR2);
+  CHECK(app.view() == View::Session);
+  chord();
+  CHECK(app.clip_clipboard_full());
+  const ClipId original = app.project().tracks[0].arrangement[0].clip_id;
+  const uint8_t velocity = app.project().find_clip(original)->notes.front().velocity;
+  Clip changed = *app.project().find_clip(original);
+  changed.notes.front().velocity = velocity - 1;
+  CHECK(app.history().change_clip(changed));
+  tap(kDown);
+  tap(kDown);
+  chord();
+  CHECK(!app.clip_clipboard_full());
+  tap(kA);
+  CHECK(app.view() == View::PianoRoll);
+  const Clip* roll_clip = app.open_clip();
+  CHECK(roll_clip && roll_clip->id != original && roll_clip->notes.front().velocity == velocity);
+
+  // Session (via Piano Roll) -> Arrangement, then Arrangement -> Arrangement.
+  chord();
+  tap(kR2);
+  CHECK(app.view() == View::Arrangement);
+  tap(kRight);
+  tap(kRight);
+  chord();
+  CHECK(!app.clip_clipboard_full());
+  CHECK(app.project().tracks[0].arrangement.size() == 3);
+  if (app.project().tracks[0].arrangement.size() != 3) return;
+  const Placement first_paste = app.project().tracks[0].arrangement.back();
+  CHECK(first_paste.start == 8 * Q && first_paste.offset == 0 && first_paste.length == 2 * Q);
+  chord();
+  tap(kRight);
+  chord();
+  CHECK(!app.clip_clipboard_full());
+  CHECK(app.project().tracks[0].arrangement.size() == 4);
+  if (app.project().tracks[0].arrangement.size() != 4) return;
+  const Placement second_paste = app.project().tracks[0].arrangement.back();
+  CHECK(second_paste.clip_id != first_paste.clip_id && second_paste.start == 12 * Q);
+
+  // Arrangement -> Session, cancel then overwrite, undo and redo without restoring the board.
+  chord();
+  tap(kR2);
+  chord();
+  CHECK(app.inspector_open() && app.clip_clipboard_full());
+  tap(kA);
+  CHECK(!app.inspector_open() && app.clip_clipboard_full());
+  chord();
+  tap(kDown);
+  tap(kA);
+  CHECK(!app.clip_clipboard_full());
+  CHECK(app.project().find_clip(second_paste.clip_id));
+  const size_t after_overwrite = app.project().clips.size();
+  tap(kSelect | kB);
+  CHECK(!app.clip_clipboard_full() && app.project().clips.size() + 1 == after_overwrite);
+  tap(kSelect | kA);
+  CHECK(!app.clip_clipboard_full() && app.project().clips.size() == after_overwrite);
+  app.stop();
+}
+
+void arrangement_clip_transaction() {
+  auto p = project();
+  auto& placements = p.tracks[0].arrangement;
+  placements[0].offset = Q / 4;
+  const Placement original = placements[0];
+  placements[1].clip_id = original.clip_id;
+  const Placement shared = placements[1];
+  const Clip content = *p.find_clip(original.clip_id);
+  EditHistory history(p);
+  const auto revision = history.revision();
+  CHECK(!history.write_arrangement_clip(0, {Q, 0, 0, Q}, std::nullopt, content));
+  CHECK(history.revision() == revision && !history.can_undo() && placements[0] == original);
+
+  const auto fresh = history.write_arrangement_clip(0, original, original, content);
+  CHECK(fresh && fresh != original.clip_id);
+  CHECK(placements[0] == (Placement{original.start, fresh, original.offset, original.length}));
+  CHECK(placements[1] == shared && p.find_clip(original.clip_id));
+  CHECK(history.undo());
+  CHECK(placements[0] == original && placements[1] == shared && !p.find_clip(fresh));
+  CHECK(history.redo());
+  CHECK(placements[0].clip_id == fresh && p.find_clip(fresh));
+}
+
+void overdub_content() {
+  auto p = project(true);
+  const Clip original = p.clips.front();
+  Clip incoming;
+  incoming.length = original.length;
+  incoming.notes.push_back(note(Q / 8 + 1, 67, Q / 3));
+  incoming.notes[0].velocity = 71;
+  incoming.notes[0].set_lock(kParamMidiCcA, 55);
+  incoming.lanes.push_back(original.lanes[0]);
+  Clip merged;
+  CHECK(!merge_clip_content(original, incoming, p.tracks[0], merged));
+  CHECK(merged.notes.size() == original.notes.size() + 1);
+  if (merged.notes.size() == original.notes.size() + 1) {
+    Note expected = incoming.notes[0];
+    expected.id = merged.notes[1].id;
+    CHECK(merged.notes[1] == expected);
+  }
+  CHECK(merged.lanes == original.lanes);
+  incoming.lanes[0].points[0].value += 1;
+  CHECK(merge_clip_content(original, incoming, p.tracks[0], merged));
+  incoming.length += Q;
+  CHECK(merge_clip_content(original, incoming, p.tracks[0], merged));
+}
+
 void ui_and_pressure() {
   struct Host : NullPlatform {
     int audio_helper_threads() const override { return 3; }  // prototype overrides to zero
@@ -559,7 +686,7 @@ void ui_and_pressure() {
   };
   const auto tap = [&](uint32_t button) { frame(button); frame(0); };
   frame(0);
-  tap(kL2);
+  tap(kR2);
   CHECK(app.view() == App::View::Session);
   tap(kDown); tap(kUp);
   CHECK(!app.engine().playing() && !app.engine().session_mode());
@@ -577,16 +704,21 @@ void ui_and_pressure() {
   tap(kR | kL);
   CHECK(app.engine().playing() && app.engine().session_state(0).active == -1);
 
-  tap(kR2);
-  CHECK(app.view() == App::View::Arrangement && app.engine().playing());
   tap(kL2);
+  CHECK(app.view() == App::View::Arrangement && app.engine().playing());
+  tap(kR2);
   tap(kUp);
   tap(kStart);
   CHECK(app.engine().session_state(0).queued == 0 && app.engine().session_state(1).queued == 0);
   tap(kR | kStart);
   CHECK(!app.engine().playing() && app.engine().session_state(0).queued == -1);
   CHECK(save_project(app.project()) == bytes);
-  tap(kR2);
+  CHECK(app.engine().session_mode());
+  tap(kX);
+  CHECK(app.inspector_open());
+  tap(kUp);  // the last row, Return to Arrangement
+  tap(kA);
+  CHECK(app.view() == App::View::Arrangement && !app.engine().session_mode() && !app.engine().playing());
   tap(kStart);
   CHECK(app.engine().playing() && !app.engine().session_mode());
   tap(kStart);
@@ -626,6 +758,9 @@ int main() {
   midi_layers();
   aligned_mode_comparison();
   independent_live_owner();
+  clip_bridge();
+  arrangement_clip_transaction();
+  overdub_content();
   ui_and_pressure();
   std::printf("Session gates: %d failed checks\n", failures);
   return failures ? 1 : 0;

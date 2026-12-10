@@ -37,7 +37,8 @@ class ArrangementView {
   std::vector<Hint> hints() const;
   Tick cursor_song_position() const;
   void copy();   // the clip under the cursor
-  void paste();  // an independent copy at the cursor, on any track (Y makes a linked one)
+  void paste();  // the shared clip clipboard at the cursor
+  std::optional<Placement> placement_at_cursor(int track) const;
   void open_main_menu();  // see App::kMainMenuTitle; call App::open_main_menu()
   void open_track_settings(int track, int select_row = 1);  // opens on Engine (row 1), under Name
 
