@@ -39,7 +39,7 @@ std::unique_ptr<Snapshot> build_snapshot(const Project& p, int max_tracks, uint6
   s->clips.reserve(p.clips.size());  // placements keep pointers into this vector
   for (const Clip& c : p.clips) {
     SnapClip sc;
-    sc.length = std::max<Tick>(1, c.length);
+    sc.length = std::max<Tick>(1, c.loopLengthTicks());
     for (const Note& n : c.notes)
       if (n.start >= 0 && n.start < c.length && n.length > 0) sc.notes.push_back(n);
     std::stable_sort(sc.notes.begin(), sc.notes.end(),

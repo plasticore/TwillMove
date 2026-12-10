@@ -163,6 +163,12 @@ void App::set_track(int t) {
 
 void App::validate_open_clips() {
   open_.resize(project_.tracks.size());
+  if (session_roll()) {
+    const int column = session_grid_.column_for_track(session_editor_.track);
+    const int track = session_grid_.track_index(project_, column);
+    if (track < 0 || !session_grid_.slot(session_editor_)) show(View::Session);
+    else set_track(track);
+  }
   for (size_t t = 0; t < project_.tracks.size(); ++t) {
     const auto& arr = project_.tracks[t].arrangement;
     bool still_there = std::find(arr.begin(), arr.end(), open_[t]) != arr.end();
@@ -176,17 +182,23 @@ void App::validate_open_clips() {
 }
 
 const Placement* App::open_placement() const {
+  if (session_roll()) return nullptr;
   if (track_ >= int(open_.size()) || open_[size_t(track_)].clip_id == 0) return nullptr;
   return &open_[size_t(track_)];
 }
 
 Clip* App::open_clip() {
+  if (session_roll()) {
+    const auto slot = session_grid_.slot(session_editor_);
+    return slot && slot->clip ? project_.find_clip(slot->clip) : nullptr;
+  }
   const Placement* pl = open_placement();
   return pl ? project_.find_clip(pl->clip_id) : nullptr;
 }
 
 void App::open(int track, const Placement& pl) {
   if (track < 0 || track >= int(open_.size())) return;
+  session_editor_ = {};
   open_[size_t(track)] = pl;
   set_track(track);
   invalidate_all();
@@ -213,12 +225,19 @@ void App::toggle_screen_menu() {
   // What the screen shows: the song in the arrangement (and the mixer), the open clip in the roll,
   // the track in the sound view.
   if (view_ == View::PianoRoll && open_clip()) roll_->open_clip_settings();
-  else if (view_ == View::Instrument) open_track_settings(track_);
+  else if (session_roll()) {
+    message("A creates a clip in this Session cell", 3);
+    return;
+  } else if (view_ == View::Instrument) open_track_settings(track_);
   else arrangement_->open_main_menu();
   menu_panel_ = true;
 }
 
 void App::step_view(int by) {
+  if (by < 0 && session_roll()) {
+    show(View::Session);
+    return;
+  }
   const View order[] = {View::Arrangement, View::PianoRoll, View::Instrument, View::Mixer, View::Session};
   const int n = session_prototype_ ? 5 : 4;
   int i = 0;
@@ -228,7 +247,10 @@ void App::step_view(int by) {
 
 void App::show(View v) {
   if (v == view_ || (v == View::Session && !session_prototype_)) return;
-  if (view_ == View::PianoRoll) roll_->let_go();  // a key held down with the pointer
+  if (view_ == View::PianoRoll) {
+    roll_->finish_edit();
+    session_editor_ = {};
+  }
   if (view_ == View::Instrument) instrument_->leave();  // the sample recorder closes
   view_ = v;
   close_inspector();
@@ -843,6 +865,7 @@ bool App::save_project_file() {
 }
 
 void App::replace_project(Project p) {
+  if (session_roll()) show(View::Session);
   release_midi_inputs(true);
   roll_->let_go();
   engine_->stop();
@@ -1575,12 +1598,15 @@ void App::handle_global() {
     // Select's shortcuts (undo, copy, paste, another view) end a held-button edit: what they do
     // is never part of it, and the view won't see that button's release while Select is down.
     if (in.pressed(~uint32_t(kSelect))) history_.end_gesture();
+    if (view_ == View::PianoRoll && in.pressed(kA | kB)) roll_->finish_edit();
     if (in.pressed(kB)) {
-      if (session_prototype_ && history_.undo_removes_session_clip(session_grid_))
-        message("Unbind the Session clip before undoing its creation", 3);
-      else message(history_.undo() ? "Undone" : "Nothing to undo");
+      if (!history_.can_undo()) message("Nothing to undo");
+      else message(history_.undo() ? "Undone" : "Undo blocked by a clip reference", 3);
     }
-    if (in.pressed(kA)) message(history_.redo() ? "Redone" : "Nothing to redo");
+    if (in.pressed(kA)) {
+      if (!history_.can_redo()) message("Nothing to redo");
+      else message(history_.redo() ? "Redone" : "Redo blocked by a clip reference", 3);
+    }
     if (in.pressed(kLeft) || in.pressed(kRight)) step_view(in.pressed(kRight) ? 1 : -1);
     if (view_ == View::PianoRoll && (in.pressed(kUp) || in.pressed(kDown))) roll_->set_lane_focus(in.pressed(kDown));
     // In the sound view, Up / Down choose the track (elsewhere the arrangement is where to pick one).
@@ -1612,6 +1638,8 @@ void App::start_or_stop() {
     engine_->stop();
   } else if (!audio_ok_) {
     message(kNoSoundMessage, 4);
+  } else if (session_roll()) {
+    play_session_editor();
   } else {
     // From the arrangement: the whole song. From the roll: the clip being edited.
     const Placement* pl = open_placement();
@@ -1621,6 +1649,10 @@ void App::start_or_stop() {
 }
 
 void App::play_from(Tick position) {
+  if (session_roll()) {
+    if (!engine_->playing()) play_session_editor();
+    return;
+  }
   if (session_locked()) {
     message("Stop and return to Arrangement to locate", 3);
     return;
@@ -1736,8 +1768,10 @@ bool App::frame(const InputState& state, Canvas& canvas) {
         invalidate_all();
       }
     } else if (!input_.held(kSelect) && !input_.held(kMenu)) {
-      if (view_ == View::Session) handle_session();
-      else if (!session_locked()) {
+      if (view_ == View::Session) {
+        if (inspector_open() && !session_locked()) handle_inspector();
+        else handle_session();
+      } else if (!session_locked()) {
         if (name_edit_) handle_name_edit();
         else if (inspector_open()) handle_inspector();
         else if (view_ == View::Arrangement) arrangement_->handle_input();
@@ -1759,6 +1793,7 @@ bool App::frame(const InputState& state, Canvas& canvas) {
   if (history_.revision() != last_revision_seen_) {
     last_revision_seen_ = history_.revision();
     last_edit_us_ = now;
+    if (session_prototype_) session_grid_.refresh(project_, p_.max_tracks());
     validate_open_clips();
     invalidate_all();
   }
@@ -2193,8 +2228,8 @@ void App::draw_hint_bar(Canvas& c) {
     if (input_.held(kR)) {
       hints = {{"L1", "stop track"}, {"Start", "stop all"}, {"R2", "launch now"}};
     } else {
-      hints = {{"L1", "launch / cancel"}, {"Start", "launch row"}, {"A", "bind"},
-               {"X", "STOP cell"}, {"L2/R2", "pages"}};
+      hints = {{"L1", "launch / cancel"}, {"Start", "launch row"}, {"A", "create / edit"},
+               {"X", "clip menu"}, {"L2/R2", "pages"}};
     }
   } else if (session_locked()) {
     hints = {{"Start", "stop all"}, {"Sel+Left/Right", "view"}};

@@ -1,4 +1,5 @@
 #include "app/App.h"
+#include "app/PianoRollView.h"
 
 #include <algorithm>
 
@@ -49,57 +50,161 @@ void App::handle_session() {
 
   const int row_step = int(input.pressed_or_repeat(kDown)) - int(input.pressed_or_repeat(kUp));
   const int col_step = int(input.pressed_or_repeat(kRight)) - int(input.pressed_or_repeat(kLeft));
-  if (!input.held(kA) && (row_step || col_step)) {
+  if (row_step || col_step) {
     session_row_ = std::clamp(session_row_ + row_step, 0, SessionGrid::kScenes - 1);
     session_column_ = std::clamp(session_column_ + col_step, 0, SessionGrid::kColumns - 1);
     invalidate(content_);
   }
 
+  const auto key = session_grid_.slot_key(session_row_, session_column_);
+  const auto slot = session_grid_.slot(key);
+  if (!slot) return;
   const int track = session_grid_.track_index(project_, session_column_);
-  if (track < 0) return;
-  const auto& column = session_grid_.columns[session_column_];
-  const uint32_t current = column.clips[session_row_];
-  const bool stopped_cell = column.stops[session_row_];
   if (input.pressed(kY) && !engine_->playing()) {
-    const Clip* clip = project_.find_clip(current);
+    const Clip* clip = project_.find_clip(slot->clip);
     if (clip && !clip->notes.empty()) engine_->audition(track, clip->notes.front().pitch, 0.25f);
   }
 
   const bool clear = input.held(kA | kB) && input.pressed(kA | kB);
-  const int edit_step = input.held(kA) && !clear ? col_step + row_step : 0;
-  const bool assign = input.pressed(kA) || edit_step;
-  const bool stop_cell = input.pressed(kX);
-  if (!assign && !clear && !stop_cell) return;
-  if (engine_->playing() || Engine::reply_sequence(engine_->session_reply()) < session_request_) {
-    message("Stop before changing a cell", 3);
+  if (clear || (shift && input.pressed(kX))) {
+    if (!edit_session_cell_allowed()) return;
+    history_.set_session_slot(key, clear || slot->stop ? SessionSlot{} : SessionSlot{0, true});
     return;
   }
-  if (clear || (stop_cell && stopped_cell)) {
-    session_grid_.bind(project_, session_row_, session_column_, 0);
-  } else if (stop_cell) {
-    session_grid_.set_stop(project_, session_row_, session_column_);
-  } else {
-    std::vector<uint32_t> clips;
-    for (const auto& placement : project_.tracks[track].arrangement) {
-      const uint32_t id = placement.clip_id;
-      if (id && std::find(clips.begin(), clips.end(), id) == clips.end()) clips.push_back(id);
+  if (input.pressed(kX)) {
+    open_session_cell_menu();
+  } else if (input.pressed(kA) && edit_session_cell_allowed()) {
+    if (slot->clip || history_.create_session_clip(key, project_.bar_ticks()))
+      open_session_editor(key);
+    else message("Could not create the Session clip", 3);
+  }
+}
+
+bool App::edit_session_cell_allowed() {
+  if (!engine_->playing() && Engine::reply_sequence(engine_->session_reply()) >= session_request_) return true;
+  message("Stop before editing Session clips", 3);
+  return false;
+}
+
+bool App::focus_session_slot(SessionSlotKey key) {
+  if (key.epoch != session_grid_.epoch) return false;
+  const int row = session_grid_.row_for_scene(key.scene);
+  const int column = session_grid_.column_for_track(key.track);
+  if (row < 0 || session_grid_.track_index(project_, column) < 0) return false;
+  session_row_ = row;
+  session_column_ = column;
+  return true;
+}
+
+void App::open_session_editor(SessionSlotKey key) {
+  if (!focus_session_slot(key)) return;
+  const auto slot = session_grid_.slot(key);
+  if (!slot || !slot->clip || !project_.find_clip(slot->clip)) {
+    message("Session clip is unavailable", 3);
+    return;
+  }
+  set_track(session_grid_.track_index(project_, session_column_));
+  show(View::PianoRoll);
+  session_editor_ = key;
+  invalidate_all();
+}
+
+bool App::create_clip_in_session_roll() {
+  if (!session_roll() || !edit_session_cell_allowed()) return false;
+  return history_.create_session_clip(session_editor_, project_.bar_ticks()) != 0;
+}
+
+void App::play_session_editor() {
+  if (!open_clip() || !focus_session_slot(session_editor_)) return;
+  roll_->finish_edit();
+  close_inspector();
+  send_session(Engine::SessionAction::LaunchSlot, true);
+}
+
+void App::open_session_reference_menu(SessionSlotKey key) {
+  std::vector<InspectorField> choices;
+  for (const Clip& clip : project_.clips) {
+    if (!clip.id || clip.loopLengthTicks() <= 0) continue;
+    const ClipId id = clip.id;
+    const std::string label = clip.name.empty() ? "Clip " + std::to_string(id)
+                                                  : clip.name + "  #" + std::to_string(id);
+    choices.push_back({label, [] { return std::string("Shared"); }, nullptr, [this, key, id] {
+      if (!edit_session_cell_allowed() || !focus_session_slot(key)) return;
+      if (!history_.set_session_slot(key, {id, false})) {
+        message("Clip unavailable or ambiguous", 3);
+        return;
+      }
+      close_inspector();
+      invalidate(content_);
+    }});
+  }
+  if (choices.empty()) {
+    message("No clips yet. Press A on an empty cell", 3);
+    return;
+  }
+  open_inspector("Reference clip", std::move(choices), "Edits affect all references");
+}
+
+void App::duplicate_session_clip(SessionSlotKey key, bool in_place) {
+  if (!edit_session_cell_allowed() || !focus_session_slot(key)) return;
+  const auto source = session_grid_.slot(key);
+  if (!source || !source->clip) return;
+  auto destination = key;
+  if (!in_place) {
+    bool found = false;
+    for (int offset = 1; offset < SessionGrid::kScenes; ++offset) {
+      const int row = (session_row_ + offset) % SessionGrid::kScenes;
+      const auto candidate = session_grid_.slot_key(row, session_column_);
+      const auto slot = session_grid_.slot(candidate);
+      if (!slot || slot->clip || slot->stop) continue;
+      destination = candidate;
+      found = true;
+      break;
     }
-    if (clips.empty()) {
-      message("This track has no Arrangement clips", 3);
-      return;
-    }
-    const auto found = std::find(clips.begin(), clips.end(), current);
-    const int count = int(clips.size());
-    const int step = edit_step < 0 ? -1 : 1;
-    const int index = found == clips.end() ? (step > 0 ? 0 : count - 1) :
-        (int(found - clips.begin()) + count + step) % count;
-    if (!session_grid_.bind(project_, session_row_, session_column_, clips[index])) {
-      message("Clip unavailable or ambiguous", 3);
+    if (!found) {
+      message("No empty cell on this track. Use Make independent", 3);
       return;
     }
   }
-  sync_engine();
-  invalidate(content_);
+  if (history_.create_session_clip(destination, project_.bar_ticks(), source->clip)) {
+    open_session_editor(destination);
+  } else {
+    message("Could not duplicate the Session clip", 3);
+  }
+}
+
+void App::open_session_cell_menu() {
+  if (!edit_session_cell_allowed()) return;
+  const auto key = session_grid_.slot_key(session_row_, session_column_);
+  const auto slot = session_grid_.slot(key);
+  if (!slot) return;
+  std::vector<InspectorField> items;
+  if (slot->clip) {
+    items.push_back({"Edit clip", [] { return std::string("Piano Roll"); }, nullptr,
+                     [this, key] { if (edit_session_cell_allowed()) open_session_editor(key); }});
+    items.push_back({"Duplicate", [] { return std::string("Next empty scene"); }, nullptr,
+                     [this, key] { duplicate_session_clip(key, false); }});
+    items.push_back({"Make independent", [] { return std::string("This cell"); }, nullptr,
+                     [this, key] { duplicate_session_clip(key, true); }});
+  } else {
+    items.push_back({"New clip", [] { return std::string("One bar"); }, nullptr, [this, key] {
+      if (!edit_session_cell_allowed()) return;
+      if (history_.create_session_clip(key, project_.bar_ticks())) open_session_editor(key);
+      else message("Could not create the Session clip", 3);
+    }});
+  }
+  items.push_back({"Reference existing clip", [] { return std::string("Shared"); }, nullptr,
+                   [this, key] { if (edit_session_cell_allowed()) open_session_reference_menu(key); }});
+  items.push_back({slot->stop ? "Clear STOP cell" : "Set STOP cell", {}, nullptr,
+                   [this, key, stop = slot->stop] {
+                     if (edit_session_cell_allowed() && history_.set_session_slot(key, {0, !stop})) close_inspector();
+                   }});
+  if (slot->clip) {
+    items.push_back({"Remove reference", [] { return std::string("Keep clip"); }, nullptr, [this, key] {
+      if (edit_session_cell_allowed() && history_.set_session_slot(key, {})) close_inspector();
+    }});
+  }
+  open_inspector("Session cell", std::move(items));
 }
 
 void App::update_session_notice() {
@@ -141,6 +246,12 @@ void App::pointer_session(const Gesture& g) {
         session_row_ = row;
         session_column_ = col;
         invalidate(content_);
+        if (g.taps >= 2 && edit_session_cell_allowed()) {
+          const auto key = session_grid_.slot_key(row, col);
+          const auto slot = session_grid_.slot(key);
+          if (slot && (slot->clip || history_.create_session_clip(key, project_.bar_ticks())))
+            open_session_editor(key);
+        }
         return;
       }
 }

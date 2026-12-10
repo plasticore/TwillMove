@@ -123,6 +123,8 @@ class App {
   const Placement* open_placement() const;
   Clip* open_clip();
   const Clip* open_clip() const { return const_cast<App*>(this)->open_clip(); }
+  bool session_roll() const { return view_ == View::PianoRoll && session_editor_.epoch != 0; }
+  bool create_clip_in_session_roll();
   void open(int track, const Placement& pl);  // makes `pl` the track's open clip
   void show(View v);
   // Moves through the views in order (arrangement, roll, sound, mixer), wrapping round.
@@ -390,7 +392,8 @@ class App {
   Platform& p_;
   Theme theme_;
   Project project_;
-  EditHistory history_{project_};
+  SessionGrid session_grid_;
+  EditHistory history_{project_, &session_grid_};
   std::unique_ptr<Engine> engine_;
   std::unique_ptr<MidiSender> midi_sender_;  // after engine_: it reads the engine
   std::unique_ptr<ArrangementView> arrangement_;
@@ -447,12 +450,19 @@ class App {
   InputTracker input_;
   float scale_ = 1;
   const bool session_prototype_;
-  SessionGrid session_grid_;
+  SessionSlotKey session_editor_;
   int session_row_ = 0, session_column_ = 0;
   uint64_t synced_session_ = 0;
   uint64_t session_request_ = 0, session_seen_reply_ = 0;
   bool session_locked() const;
   void handle_session();
+  void open_session_editor(SessionSlotKey key);
+  void open_session_cell_menu();
+  void open_session_reference_menu(SessionSlotKey key);
+  void duplicate_session_clip(SessionSlotKey key, bool in_place);
+  bool edit_session_cell_allowed();
+  bool focus_session_slot(SessionSlotKey key);
+  void play_session_editor();
   bool send_session(Engine::SessionAction action, bool immediate = false, bool cancel_cue = false);
   void draw_session(Canvas& canvas);
   void pointer_session(const Gesture& gesture);

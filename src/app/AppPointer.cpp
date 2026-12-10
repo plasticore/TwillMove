@@ -31,6 +31,8 @@ void App::handle_pointer() {
       }
       continue;
     }
+    if (inspector_open() && (view_ == View::Session || session_roll()) && session_locked())
+      close_inspector();
     if (inspector_open()) {
       pointer_inspector(g);
       // A drag a view began before the panel opened: it's let go of there too.

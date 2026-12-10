@@ -170,11 +170,15 @@ constexpr int kMaxLanesPerClip = 8;
 std::vector<ParamId> automatable_params(InstrumentType t);
 const std::vector<ParamId>& mix_automatable_params();
 
+using ClipId = uint32_t;  // stable within one project; zero denotes no clip
+
 struct Clip {
-  uint32_t id = 0;
+  ClipId id = 0;
   int track = 0;
   std::string name;
-  Tick length = 4 * kTicksPerQuarter;
+  Tick length = 4 * kTicksPerQuarter; // canonical loop length in ticks; also the legacy CLIP field
+  Tick loopLengthTicks() const { return length; }
+  bool session_only = false;  // transient library content unless placed in Arrangement
   std::vector<Note> notes;  // kept sorted by start, then pitch
   std::vector<Lane> lanes;
   uint32_t next_note_id = 1;
@@ -191,7 +195,7 @@ struct Clip {
 // looping the clip if `length` is longer than it.
 struct Placement {
   Tick start = 0;
-  uint32_t clip_id = 0;
+  ClipId clip_id = 0;
   Tick offset = 0;
   Tick length = 4 * kTicksPerQuarter;
   bool operator==(const Placement& o) const {

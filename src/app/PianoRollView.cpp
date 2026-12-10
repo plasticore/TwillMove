@@ -460,16 +460,16 @@ void PianoRollView::open_clip_settings() {
   fields.push_back({"Loop length", [&app, cid] {
                       const Clip* c = app.project().find_clip(cid);
                       char b[24];
-                      std::snprintf(b, sizeof b, "%.2f bars", c ? double(c->length) / app.project().bar_ticks() : 0.0);
+                      std::snprintf(b, sizeof b, "%.2f bars", c ? double(c->loopLengthTicks()) / app.project().bar_ticks() : 0.0);
                       return std::string(b);
                     },
                     [&app, cid](int step, bool coarse) {
                       const Clip* c = app.project().find_clip(cid);
                       if (!c) return;
-                      Clip copy = *c;
                       const Tick unit = coarse ? app.project().bar_ticks() : app.project().beat_ticks();
-                      copy.length = std::max(unit, (copy.length + step * unit) / unit * unit);
-                      app.history().change_clip(copy);
+                      const int64_t steps = std::clamp<int64_t>(
+                          (int64_t(c->loopLengthTicks()) + int64_t(step) * unit) / unit, 1, INT32_MAX / unit);
+                      app.history().set_clip_loop_length(cid, Tick(steps * unit));
                     }});
   // The loop made as long as the arrangement plays this clip where it was opened from: after
   // shrinking a clip there, or to stop one repeating.
@@ -491,9 +491,7 @@ void PianoRollView::open_clip_settings() {
                         const Placement* pl = app.open_placement();
                         const Clip* c = app.project().find_clip(cid);
                         if (!pl || !c || c->length == pl->offset + pl->length) return;
-                        Clip copy = *c;
-                        copy.length = pl->offset + pl->length;
-                        app.history().change_clip(copy);
+                        app.history().set_clip_loop_length(cid, pl->offset + pl->length);
                       }});
   fields.push_back({"Grid", [this] { return std::string(kSnaps[snap_index_].name); },
                     [this](int step, bool) {
@@ -548,9 +546,23 @@ void PianoRollView::open_clip_settings() {
                       app.history().change_clip(copy);
                       app.message("Snapped to the grid");
                     }});
-  // The way up to the main menu (Menu and Select + X here open this panel).
-  fields.push_back({"Main menu", [] { return std::string("press A"); }, nullptr, [&app] { app.open_main_menu(); }});
-  app.open_inspector("Clip", std::move(fields));
+  fields.push_back({"Remove automation lane", [this] {
+                      return lane_ > 0 ? lane_name() : std::string("Select automation");
+                    }, nullptr, [this, &app, cid] {
+                      const Clip* source = app.project().find_clip(cid);
+                      if (!source || lane_ <= 0 || !source->lane(ParamId(lane_))) return;
+                      Clip updated = *source;
+                      const auto lane = std::find_if(updated.lanes.begin(), updated.lanes.end(),
+                          [&](const Lane& item) { return item.param == ParamId(lane_); });
+                      updated.lanes.erase(lane);
+                      app.history().change_clip(updated);
+                      app.message("Automation lane removed");
+                    }});
+  if (app.session_roll())
+    fields.push_back({"Back to Session", {}, nullptr, [&app] { app.show(App::View::Session); }});
+  else
+    fields.push_back({"Main menu", [] { return std::string("press A"); }, nullptr, [&app] { app.open_main_menu(); }});
+  app.open_inspector(app.session_roll() ? "Session clip" : "Clip", std::move(fields));
 }
 
 void PianoRollView::handle_input() {
@@ -568,6 +580,11 @@ void PianoRollView::handle_input() {
     cursor_ = scroll_ = 0;
     if (!clip->notes.empty()) cursor_pitch_ = clip->notes.front().pitch;
     top_row_ = std::max(0, row_of(cursor_pitch_) - 10);
+    keep_cursor_visible(l);
+  }
+
+  if (clip && cursor_ >= clip->loopLengthTicks()) {
+    cursor_ = std::max<Tick>(0, (clip->loopLengthTicks() - 1) / snap() * snap());
     keep_cursor_visible(l);
   }
 
@@ -601,6 +618,10 @@ void PianoRollView::handle_input() {
   if (!clip) {
     // Nothing to edit yet: A makes a one-bar clip after the track's last one.
     if (in.pressed(kA)) {
+      if (app_.session_roll()) {
+        if (app_.create_clip_in_session_roll()) app_.message("New Session clip");
+        return;
+      }
       Tick at = 0;
       for (const Placement& pl : app_.project().tracks[size_t(track)].arrangement) at = std::max(at, pl.start + pl.length);
       h.add_clip(track, app_.project().bar_ticks(), app_.project().round_up_to_bar(at));
@@ -797,7 +818,9 @@ std::vector<Hint> PianoRollView::hints() const {
   if (in.held(kB)) return {{"D-pad", "move"}, {"L+Left/Right", "fine"}, {"R+Up/Down", "octave"}, {"release", "delete"}};
   if (in.held(kY)) return {{"D-pad", "select area"}, {"A", "select all"}, {"release", "toggle note"}};
   if (in.held(kL) || in.held(kR)) return {{"Left/Right", "grid"}, {"Up/Down", "page"}, {"Start", "from cursor"}};
-  if (!app_.open_clip()) return {{"A", "new clip"}, {"L2", "arrange"}};
+  if (!app_.open_clip()) return {{"A", "new clip"}, {"L2", app_.session_roll() ? "Session" : "arrange"}};
+  if (app_.session_roll()) return {{"A", "add"}, {"B", "delete"}, {"X", "note / clip"},
+                                  {"Start", "play clip"}, {"L2", "Session"}};
   return {{"A", "add"}, {"B", "delete"}, {"Y", "select"}, {"X", "note/clip"}, {"Start", "play"}};
 }
 
@@ -819,7 +842,8 @@ void PianoRollView::draw(Canvas& c) {
   if (!clip) {
     c.fill(content, th.background);
     const Font& f = Font::get(FontFace::Regular, app_.u(14));
-    const char* msg = "No clip on this track. Press A to make one.";
+    const char* msg = app_.session_roll() ? "Empty Session cell. Press A to create a clip."
+                                          : "No clip on this track. Press A to make one.";
     c.text(f, content.x + (content.w - f.measure(msg)) / 2, content.y + content.h / 2, msg, th.text_secondary);
     return;
   }
@@ -1210,6 +1234,18 @@ void PianoRollView::pointer_tap(const Layout& l, const Gesture& g) {
   app_.invalidate(app_.content_rect());
 }
 
+void PianoRollView::finish_edit() {
+  let_go();
+  auto& history = app_.history();
+  if (pointer_group_) history.end_group();
+  if (lane_group_open_) history.end_group();
+  history.end_gesture();
+  pointer_group_ = lane_group_open_ = false;
+  pressed_empty_ = pressed_lane_ = area_ = false;
+  drag_ = Drag::None;
+  drag_note_ = 0;
+}
+
 void PianoRollView::let_go() {
   if (key_held_ >= 0 && key_track_ >= 0 && key_track_ < int(app_.project().tracks.size()))
     app_.engine().live_note(key_track_, uint8_t(key_held_), 0);
@@ -1237,6 +1273,10 @@ void PianoRollView::pointer(const Gesture& g) {
       if (!content.contains(g.x, g.y)) return;
       if (!clip) {  // nothing to edit yet: a one-bar clip, as A makes
         if (g.button != 1) return;
+        if (app_.session_roll()) {
+          if (app_.create_clip_in_session_roll()) app_.message("New Session clip");
+          return;
+        }
         const int track = app_.track();
         Tick at = 0;
         for (const Placement& pl : app_.project().tracks[size_t(track)].arrangement) at = std::max(at, pl.start + pl.length);

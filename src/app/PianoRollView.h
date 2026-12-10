@@ -49,6 +49,7 @@ class PianoRollView {
   // from key to key; the ruler moves the cursor (and playback there, while playing); the lane strip takes a tap or a drag for its values. The wheel and two
   // fingers scroll, Shift + wheel across; a pinch zooms the grid.
   void pointer(const Gesture& g);
+  void finish_edit();  // finish any held notes and grouped edits before leaving
   void let_go();  // a key the pointer holds down: let go of (leaving the roll)
   int key_held() const { return key_held_; }
   // For tests: where a cell is drawn, a note, and the lane strip (empty when not shown).

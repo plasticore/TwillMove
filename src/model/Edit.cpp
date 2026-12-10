@@ -1,5 +1,4 @@
 #include "model/Edit.h"
-#include "model/Session.h"
 
 #include <algorithm>
 
@@ -40,11 +39,16 @@ bool EditHistory::apply(const Edit& e) {
       p_.tempo = e.after;
       return true;
     case Edit::Kind::AddClip:
-      if (p_.find_clip(e.clip.id)) return false;
+      if (!e.clip.id || e.clip.id == UINT32_MAX || p_.find_clip(e.clip.id)) return false;
       p_.clips.push_back(e.clip);
-      p_.next_clip_id = std::max(p_.next_clip_id, e.clip.id + 1);
+      if (!e.clip.session_only) p_.next_clip_id = std::max(p_.next_clip_id, e.clip.id + 1);
       return true;
     case Edit::Kind::RemoveClip: {
+      if (session_ && session_->uses_clip(e.clip.id)) return false;
+      for (const Track& track : p_.tracks)
+        if (std::any_of(track.arrangement.begin(), track.arrangement.end(),
+                        [&](const Placement& placement) { return placement.clip_id == e.clip.id; }))
+          return false;
       auto it = std::find_if(p_.clips.begin(), p_.clips.end(),
                              [&](const Clip& c) { return c.id == e.clip.id; });
       if (it == p_.clips.end()) return false;
@@ -56,6 +60,15 @@ bool EditHistory::apply(const Edit& e) {
       if (!c) return false;
       *c = e.clip_after;
       return true;
+    }
+    case Edit::Kind::SetSessionSlot: {
+      if (!session_) return false;
+      if (const ClipId id = e.slot_after.clip) {
+        const Clip* clip = p_.find_clip(id);
+        if (!clip || clip->loopLengthTicks() <= 0 || std::count_if(p_.clips.begin(), p_.clips.end(),
+              [id](const Clip& candidate) { return candidate.id == id; }) != 1) return false;
+      }
+      return session_->set_slot(e.slot_key, e.slot_after);
     }
     case Edit::Kind::SetArrangement:
       if (e.track < 0 || e.track >= int(p_.tracks.size())) return false;
@@ -137,6 +150,9 @@ Edit EditHistory::inverse(const Edit& e) {
     case Edit::Kind::ChangeClip:
       inv.clip = e.clip_after;
       inv.clip_after = e.clip;
+      break;
+    case Edit::Kind::SetSessionSlot:
+      std::swap(inv.slot_before, inv.slot_after);
       break;
     case Edit::Kind::SetArrangement:
       inv.placements = e.placements_after;
@@ -310,22 +326,85 @@ void EditHistory::change_track(int track, const Track& updated) {
   record(e);
 }
 
+ClipId EditHistory::reserve_clip_id() {
+  ClipId id = std::max(p_.next_clip_id, next_authored_clip_id_);
+  while (id != UINT32_MAX && p_.find_clip(id)) ++id;
+  if (id == UINT32_MAX) return 0;
+  next_authored_clip_id_ = id + 1;
+  return id;
+}
+
 uint32_t EditHistory::add_clip(int track, Tick length, Tick place_at) {
   if (track < 0 || track >= int(p_.tracks.size())) return 0;
   Edit add = Edit::of(Edit::Kind::AddClip);
-  add.clip.id = p_.next_clip_id;
+  add.clip.id = reserve_clip_id();
+  if (!add.clip.id) return 0;
   add.clip.track = track;
   add.clip.length = std::max<Tick>(1, length);
   std::vector<Placement> placements = p_.tracks[track].arrangement;
   placements.push_back(Placement{place_at, add.clip.id, 0, add.clip.length});
   std::sort(placements.begin(), placements.end(),
             [](const Placement& a, const Placement& b) { return a.start < b.start; });
+  if (!apply(add)) return 0;
   begin_group();
-  apply(add);
   record(add);
   set_arrangement(track, placements);
   end_group();
   return add.clip.id;
+}
+
+ClipId EditHistory::create_session_clip(SessionSlotKey key, Tick loop_length, ClipId duplicate) {
+  const auto before = session_ ? session_->slot(key) : std::nullopt;
+  if (!before) return 0;
+  const int track = session_->track_index(p_, session_->column_for_track(key.track));
+  if (track < 0) return 0;
+  const auto* source = duplicate ? p_.find_clip(duplicate) : nullptr;
+  if (duplicate && (!source || std::count_if(p_.clips.begin(), p_.clips.end(),
+      [duplicate](const Clip& clip) { return clip.id == duplicate; }) != 1)) return 0;
+
+  Edit add = Edit::of(Edit::Kind::AddClip);
+  if (source) add.clip = *source;
+  else add.clip.length = std::max<Tick>(1, loop_length);
+  add.clip.id = reserve_clip_id();
+  if (!add.clip.id) return 0;
+  add.clip.track = track;
+  add.clip.session_only = true;
+
+  Edit bind = Edit::of(Edit::Kind::SetSessionSlot);
+  bind.slot_key = key;
+  bind.slot_before = *before;
+  bind.slot_after = {add.clip.id, false};
+  if (!apply(add)) return 0;
+  if (!apply(bind)) {
+    apply(inverse(add));
+    return 0;
+  }
+  begin_group();
+  record(add);
+  record(bind);
+  end_group();
+  return add.clip.id;
+}
+
+bool EditHistory::set_session_slot(SessionSlotKey key, SessionSlot slot) {
+  const auto before = session_ ? session_->slot(key) : std::nullopt;
+  if (!before) return false;
+  if (*before == slot) return true;
+  Edit edit = Edit::of(Edit::Kind::SetSessionSlot);
+  edit.slot_key = key;
+  edit.slot_before = *before;
+  edit.slot_after = slot;
+  if (!apply(edit)) return false;
+  record(edit);
+  return true;
+}
+
+bool EditHistory::set_clip_loop_length(ClipId id, Tick length) {
+  const auto* clip = p_.find_clip(id);
+  if (!clip || length <= 0) return false;
+  Clip updated = *clip;
+  updated.length = length;
+  return change_clip(updated);
 }
 
 bool EditHistory::change_clip(const Clip& updated) {
@@ -369,8 +448,15 @@ void EditHistory::clear_track(int track) {
   fresh.name = "Synth";  // a fresh track is a synth, wherever it sits
   fresh.colour = p_.tracks[size_t(track)].colour;
   fresh.session_id = p_.tracks[size_t(track)].session_id;
-  fresh.session_reset = p_.tracks[size_t(track)].session_reset + 1;
+  fresh.session_reset = p_.tracks[size_t(track)].session_reset;
   begin_group();
+  const int column = session_ ? session_->column_for_track(fresh.session_id) : -1;
+  if (column >= 0) {
+    for (int row = 0; row < SessionGrid::kScenes; ++row)
+      set_session_slot(session_->slot_key(row, column), {});
+  } else {
+    ++fresh.session_reset;
+  }
   set_arrangement(track, {});
   change_track(track, fresh);
   end_group();
@@ -391,15 +477,30 @@ bool EditHistory::undo_removes_session_clip(const SessionGrid& grid) const {
   });
 }
 
+bool EditHistory::replay(const Group& group, bool reverse) {
+  const auto at = [&](size_t step) -> const Edit& { return group[reverse ? group.size() - 1 - step : step]; };
+  for (size_t step = 0; step < group.size(); ++step) {
+    if (reverse ? apply(inverse(at(step))) : apply(at(step))) continue;
+    // A reference can block deletion. Restore any changes earlier in the group
+    // before returning, and leave the group on its original history stack.
+    while (step > 0) {
+      --step;
+      if (reverse) apply(at(step));
+      else apply(inverse(at(step)));
+    }
+    return false;
+  }
+  return true;
+}
+
 bool EditHistory::undo() {
   // Whatever was open is over: an edit after this starts a group of its own, not the one below.
   group_depth_ = 0;
   gesture_ = false;
   open_group_started_ = false;
-  if (undo_.empty()) return false;
+  if (undo_.empty() || !replay(undo_.back(), true)) return false;
   Group g = std::move(undo_.back());
   undo_.pop_back();
-  for (auto it = g.rbegin(); it != g.rend(); ++it) apply(inverse(*it));
   redo_.push_back(std::move(g));
   last_mergeable_ = false;
   ++revision_;
@@ -410,10 +511,9 @@ bool EditHistory::redo() {
   group_depth_ = 0;
   gesture_ = false;
   open_group_started_ = false;
-  if (redo_.empty()) return false;
+  if (redo_.empty() || !replay(redo_.back(), false)) return false;
   Group g = std::move(redo_.back());
   redo_.pop_back();
-  for (const Edit& e : g) apply(e);
   undo_.push_back(std::move(g));
   last_mergeable_ = false;
   ++revision_;

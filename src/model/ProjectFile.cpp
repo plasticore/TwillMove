@@ -215,6 +215,12 @@ std::vector<uint8_t> save_project(const Project& p) {
 #endif
 
   for (const Clip& cl : p.clips) {
+    // The legacy file still carries all its original clips and any clips used
+    // by Arrangement. The new Session library and bindings are workspace-only.
+    if (cl.session_only && std::none_of(p.tracks.begin(), p.tracks.end(), [&](const Track& track) {
+          return std::any_of(track.arrangement.begin(), track.arrangement.end(),
+                             [&](const Placement& placement) { return placement.clip_id == cl.id; });
+        })) continue;
     c = w.begin_chunk("CLIP");
     w.u16(kClipVersion);
     w.u32(cl.id);

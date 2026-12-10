@@ -89,29 +89,67 @@ bool SessionGrid::uses_clip(uint32_t clip) const {
       std::any_of(removed_tracks_.begin(), removed_tracks_.end(), bound);
 }
 
-bool SessionGrid::bind(const Project& project, int scene, int column, uint32_t clip) {
-  if (scene < 0 || scene >= kScenes) return false;
-  const int index = track_index(project, column);
-  if (index < 0) return false;
-  if (clip) {
-    const auto& track = project.tracks[index];
-    if (std::count_if(project.clips.begin(), project.clips.end(),
-            [&](const Clip& c) { return c.id == clip && c.length > 0; }) != 1 ||
-        std::count_if(project.clips.begin(), project.clips.end(),
-            [&](const Clip& c) { return c.id == clip; }) != 1 ||
-        std::none_of(track.arrangement.begin(), track.arrangement.end(),
-            [&](const Placement& p) { return p.clip_id == clip && p.length > 0; })) return false;
-  }
-  columns[column].clips[scene] = clip;
-  columns[column].stops[scene] = false;
+SessionSlotKey SessionGrid::slot_key(int row, int column) const {
+  if (row < 0 || row >= kScenes || column < 0 || column >= kColumns || !columns[column].track) return {};
+  return {epoch, scenes[row], columns[column].track};
+}
+
+int SessionGrid::row_for_scene(uint64_t scene) const {
+  if (!scene) return -1;
+  const auto found = std::find(scenes.begin(), scenes.end(), scene);
+  return found == scenes.end() ? -1 : int(found - scenes.begin());
+}
+
+int SessionGrid::column_for_track(uint64_t track) const {
+  if (!track) return -1;
+  const auto found = std::find_if(columns.begin(), columns.end(),
+                                 [&](const Column& column) { return column.track == track; });
+  return found == columns.end() ? -1 : int(found - columns.begin());
+}
+
+const SessionGrid::Column* SessionGrid::find_column(uint64_t track) const {
+  if (!track) return nullptr;
+  const int visible = column_for_track(track);
+  if (visible >= 0) return &columns[visible];
+  const auto found = std::find_if(removed_tracks_.begin(), removed_tracks_.end(),
+                                  [&](const Column& column) { return column.track == track; });
+  return found == removed_tracks_.end() ? nullptr : &*found;
+}
+
+std::optional<SessionSlot> SessionGrid::slot(SessionSlotKey key) const {
+  if (!key.epoch || key.epoch != epoch) return std::nullopt;
+  const int row = row_for_scene(key.scene);
+  const Column* col = find_column(key.track);
+  if (row < 0 || !col) return std::nullopt;
+  return SessionSlot{col->clips[row], col->stops[row]};
+}
+
+bool SessionGrid::set_slot(SessionSlotKey key, SessionSlot value) {
+  if (!key.epoch || key.epoch != epoch || (value.clip && value.stop)) return false;
+  const int row = row_for_scene(key.scene);
+  auto* column = const_cast<Column*>(find_column(key.track));
+  if (row < 0 || !column) return false;
+  if (SessionSlot{column->clips[row], column->stops[row]} == value) return true;
+  column->clips[row] = value.clip;
+  column->stops[row] = value.stop;
   ++generation;
   return true;
 }
 
+bool SessionGrid::bind(const Project& project, int scene, int column, ClipId clip) {
+  const int index = track_index(project, column);
+  if (index < 0) return false;
+  if (clip) {
+    const Clip* source = project.find_clip(clip);
+    if (!source || source->loopLengthTicks() <= 0 ||
+        std::count_if(project.clips.begin(), project.clips.end(),
+                      [&](const Clip& c) { return c.id == clip; }) != 1) return false;
+  }
+  return set_slot(slot_key(scene, column), {clip, false});
+}
+
 bool SessionGrid::set_stop(const Project& project, int scene, int column) {
-  if (!bind(project, scene, column, 0)) return false;
-  columns[column].stops[scene] = true;
-  return true;
+  return track_index(project, column) >= 0 && set_slot(slot_key(scene, column), {0, true});
 }
 
 void SessionGrid::seed(const Project& project) {
@@ -120,7 +158,7 @@ void SessionGrid::seed(const Project& project) {
     if (track < 0) continue;
     int row = 0;
     for (const auto& placement : project.tracks[track].arrangement) {
-      if (!placement.clip_id || std::find(columns[col].clips.begin(), columns[col].clips.end(),
+      if (placement.length <= 0 || !placement.clip_id || std::find(columns[col].clips.begin(), columns[col].clips.end(),
                                          placement.clip_id) != columns[col].clips.end())
         continue;
       if (bind(project, row, col, placement.clip_id) && ++row == kScenes) break;

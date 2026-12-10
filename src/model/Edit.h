@@ -6,15 +6,15 @@
 #include <vector>
 
 #include "model/Project.h"
+#include "model/Session.h"
 
 namespace twill {
-
-struct SessionGrid;
 
 struct Edit {
   enum class Kind : uint8_t {
     AddNote, RemoveNote, ChangeNote, SetTrackParam, SetTempo,
     AddClip, RemoveClip, ChangeClip,  // clip: `clip` (ChangeClip: before), `clip_after`
+    SetSessionSlot,                   // a stable scene/track key and its old/new reference
     SetArrangement,                   // track's placements: `placements` before, `placements_after`
     SetKeyScale,                      // before/after = key + 12 * scale
     SetTrackFlags,                    // before/after = mute | solo << 1 | voices << 2
@@ -37,13 +37,15 @@ struct Edit {
   ParamId param = kParamNone;
   float before = 0, after = 0;  // SetTrackParam, SetTempo, SetKeyScale, SetTrackFlags
   Clip clip, clip_after;
+  SessionSlotKey slot_key;
+  SessionSlot slot_before, slot_after;
   std::vector<Placement> placements, placements_after;
   Track track_before, track_after;
 };
 
 class EditHistory {
  public:
-  explicit EditHistory(Project& project) : p_(project) {}
+  explicit EditHistory(Project& project, SessionGrid* session = nullptr) : p_(project), session_(session) {}
 
   // Each returns false (and changes nothing) if the clip or note doesn't exist.
   uint32_t add_note(uint32_t clip_id, Note note);  // returns the new note's id, or 0
@@ -70,6 +72,9 @@ class EditHistory {
   void clear_track(int track);
   // Arrangement.
   uint32_t add_clip(int track, Tick length, Tick place_at);  // a new clip, placed; returns its id
+  ClipId create_session_clip(SessionSlotKey key, Tick loop_length, ClipId duplicate = 0);
+  bool set_session_slot(SessionSlotKey key, SessionSlot slot);
+  bool set_clip_loop_length(ClipId id, Tick length);
   bool change_clip(const Clip& updated);                      // replaces the clip with the same id
   void set_arrangement(int track, std::vector<Placement> placements);
 
@@ -104,6 +109,7 @@ class EditHistory {
     group_depth_ = 0;
     gesture_ = false;
     last_mergeable_ = false;
+    next_authored_clip_id_ = 1;
     ++revision_;
   }
   bool redo();
@@ -114,9 +120,13 @@ class EditHistory {
   using Group = std::vector<Edit>;
   bool apply(const Edit& e);
   static Edit inverse(const Edit& e);
+  bool replay(const Group& group, bool reverse);
+  ClipId reserve_clip_id();
   void record(const Edit& e);
 
   Project& p_;
+  SessionGrid* session_;
+  ClipId next_authored_clip_id_ = 1;
   std::vector<Group> undo_, redo_;
   int group_depth_ = 0;
   bool gesture_ = false;
