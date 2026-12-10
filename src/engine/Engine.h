@@ -21,6 +21,7 @@
 #include "engine/Sample.h"
 #include "engine/Snapshot.h"
 #include "engine/VoiceDsp.h"
+#include "model/PerformanceArp.h"
 #include "platform/Midi.h"
 #if TWILL_PLUGINS
 #include "platform/Plugins.h"
@@ -172,7 +173,23 @@ class Engine {
   static constexpr size_t kLiveInputSlots = kExternalInputSlots;  // existing external allocator
   static constexpr size_t kPerformanceInputStart = kExternalInputSlots;
   static constexpr size_t kPerformanceInputCount = 8;
-  bool live_input(size_t slot, int track, uint8_t pitch, uint8_t velocity, SessionSlotKey target = {});
+  // arp_intent explicitly claims this owner for the enabled Clip route. A stale claimed
+  // On is dropped, never replayed as its raw chord. Zero retains normal live input.
+  bool live_input(size_t slot, int track, uint8_t pitch, uint8_t velocity,
+                  SessionSlotKey target = {}, ClipId arp_intent = 0);
+  // UI producer. A scene-less target addresses an Arrangement clip on that stable track.
+  // Only the internal macro and single pitched sampler are supported. Empty/Off always
+  // releases the old target, including under queue saturation.
+  bool set_arp(SessionSlotKey target, ClipId clip, const PerfArpSettings& settings, uint64_t track_reset = UINT64_MAX);
+  bool arp_config_pending() const { return arp_config_ack_.load(std::memory_order_acquire) < arp_ui_config_; }
+  bool arp_active() const { return arp_enabled_.load(std::memory_order_acquire); }
+  enum class ArpTakeState : uint8_t { Pending, Recording, Ready, Stale, Overflow, Unsupported, Empty };
+  static constexpr size_t kArpReceiptCapacity = 1024;
+  uint64_t begin_arp_take(Tick length);  // 0: command refused; otherwise a unique take serial
+  void cancel_arp_take();
+  ArpTakeState arp_take_state(uint64_t id) const;
+  // UI may drain progressively; only a matching Ready status authorizes a whole-take commit.
+  bool pop_arp_receipt(PerfArpReceipt& receipt) { return arp_receipts_.pop(receipt); }
   // UI producer: one coalesced frame for the stable epoch/track (scene is not an address).
   // Destinations, not physical sticks: pitch bend, mod wheel, macro 1, macro 2. Signed [-1,1],
   // zero releases that destination back to its current automation. An empty key releases all.
@@ -200,7 +217,8 @@ class Engine {
 
  private:
   struct Command {
-    enum Kind : uint8_t { Play, Stop, Locate, Audition, Preview, LiveOn, LiveOff, Tempo, Session, StopSong } kind;
+    enum Kind : uint8_t { Play, Stop, Locate, Audition, Preview, LiveOn, LiveOff, Tempo, Session, StopSong,
+                          SetArp, ClearArp, BeginArpTake, CancelArpTake } kind;
     int track;
     uint8_t pitch;
     double value;
@@ -208,6 +226,9 @@ class Engine {
     uint64_t sequence = 0;
     int owner = -1;
     SessionRequest session{};
+    ClipId arp_clip = 0;
+    PerfArpSettings arp_settings{};
+    uint64_t arp_reset = UINT64_MAX;
   };
   struct Voice {
     int track = -1;            // -1: free
@@ -245,6 +266,7 @@ class Engine {
     float send_add[3] = {};    // kit slot sends (chorus, delay, reverb), added to the track's
     int choke = 0;
     uint64_t session_run = 0, session_occurrence = 0;
+    bool arp_source = false;  // includes its release/cut tail; keeps modulation RNG independent
     bool sequenced = false;   // live and audition voices never belong to a playback handoff
     int live_owner = -1;       // held by a live note, rather than a timer
     bool one_shot = false;     // a kit drum: plays to the end of its sample, whatever the note length
@@ -262,7 +284,7 @@ class Engine {
   void schedule_track(int track, double t0, double t1, double tps);
   void start_note(int track, const Note& n, double tps, const SnapClip& source, uint64_t run = 0);
   void start_voice(Voice& v, int track, const Note& n, int64_t gate, bool legato, int zone = -1,
-                   const SnapClip* source = nullptr);
+                   const SnapClip* source = nullptr, bool arp_generated = false);
   bool start_sampler(Voice& v, const SnapTrack& t, const SnapSampler& sampler, const Note& n, int zone);
   // A multisample's note: a voice for each zone it plays (layers, a round robin's turn), the track's
   // polyphony counted in notes. True if it's a multisample track (whether or not anything played).
@@ -342,6 +364,52 @@ class Engine {
   static constexpr size_t kInputSlots = kPerformanceInputStart + kPerformanceInputCount;
   static constexpr size_t kLiveKeys = kTrackLiveKeys + kInputSlots;
   void release_live(int owner, bool stop_one_shots = false);
+  // Generated voices are NOT source-key owners, sequenced voices or physical MIDI owners.
+  // This value never indexes the live-MIDI/urgent-Off arrays.
+  static constexpr int kArpVoiceOwner = int(kLiveKeys);
+  static_assert(kInputSlots == PerfArpHeld::kOwners, "keep ARP physical ownership disjoint");
+  void apply_arp_command(const Command& cmd);
+  void arp_release_input(int owner);
+  void arp_grid(double tps);
+  void arp_transport_change(bool keep_keys);
+  void arp_reanchor_preview(double old_tps);
+  void arp_handoff(int track);
+  void reconcile_arp(const Snapshot& next);
+  void invalidate_arp(ArpTakeState why, bool completed_too);
+  void publish_arp(ArpTakeState state);
+  double arp_phase(double tps) const;
+  double arp_phase() const;
+  void close_arp_pulse(double end);
+  // One selected route and at most one generated gate, owned by the audio thread.
+  SessionSlotKey arp_key_{};
+  ClipId arp_clip_ = 0;
+  int arp_track_ = -1;
+  Tick arp_length_ = 0;
+  PerfArpSettings arp_settings_{};
+  PerfArpHeld arp_held_;
+  PerfArpCursor arp_cursor_;
+  std::atomic<bool> arp_enabled_{false};
+  std::atomic<uint64_t> arp_config_ack_{0};
+  uint64_t arp_ui_config_ = 0;  // UI producer only
+  uint32_t arp_dsp_rng_ = 0x54f1a4b3u;  // never perturb ordinary note probability or modulation draws
+  uint64_t arp_preview_clock_ = 0, arp_watchdog_ = 0;
+  double arp_preview_phase_ = 0;
+  bool arp_new_preview_ = true;
+  int64_t arp_next_step_ = -1;
+  Voice* arp_voice_ = nullptr;  // points only into the Engine's preallocated, never-moving voice pool
+  double arp_on_ = 0, arp_off_ = 0;
+  PerfArpReceipt arp_open_receipt_{};
+  uint64_t arp_take_id_ = 0;
+  PerfArpTarget arp_target_{};
+  Tick arp_take_length_ = 0;
+  double arp_take_origin_ = 0;
+  size_t arp_take_notes_ = 0;
+  ArpTakeState arp_state_ = ArpTakeState::Stale;
+  SpscQueue<PerfArpReceipt, kArpReceiptCapacity> arp_receipts_;
+  std::atomic<uint64_t> arp_published_{0};
+  uint64_t arp_ui_take_ = 0;  // UI producer/consumer; never read by audio
+  uint64_t arp_clear_sequence_ = 0, arp_cancel_sequence_ = 0;
+  std::atomic<uint64_t> urgent_arp_clear_{0}, urgent_arp_cancel_{0};
   static constexpr size_t live_key(int track, uint8_t pitch) {
     return size_t(track) * kMidiPitches + pitch;
   }
@@ -523,9 +591,9 @@ class Engine {
   // Reused as scratch when there are overflow releases.
   struct UrgentCommand {
     uint64_t sequence;
-    size_t key;  // kLiveKeys: global Stop; kLiveKeys+1: Song-only Stop
+    size_t key;  // physical owner, or kLiveKeys+[0: Stop, 1: SongStop, 2: ArpOff, 3: CancelTake]
   };
-  std::array<UrgentCommand, kLiveKeys + 2> urgent_commands_{};
+  std::array<UrgentCommand, kLiveKeys + 4> urgent_commands_{};
 
   // Audio thread.
   Snapshot* snap_ = nullptr;

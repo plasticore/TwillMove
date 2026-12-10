@@ -90,6 +90,7 @@ std::unique_ptr<Snapshot> build_snapshot(const Project& p, int max_tracks, uint6
     const Track& t = p.tracks[i];
     SnapTrack st;
     st.track_id = t.session_id;
+    st.track_reset = t.session_reset;
     st.instrument = t.instrument;
     st.voices = std::max(1, std::min(t.voices, kMaxVoicesPerTrack));
     st.legato = t.voices == 0;
@@ -173,8 +174,13 @@ std::unique_ptr<Snapshot> build_snapshot(const Project& p, int max_tracks, uint6
       const SnapClip* c = snap_clip(pl.clip_id);
       if (!c || pl.length <= 0) continue;
       st.arrangement_cc |= c->cc;
+      st.arrangement_clips.push_back(c);
       st.placements.push_back(SnapPlacement{pl.start, pl.length, pl.offset, c});
     }
+    std::sort(st.arrangement_clips.begin(), st.arrangement_clips.end(),
+              [](const SnapClip* a, const SnapClip* b) { return a->id < b->id; });
+    st.arrangement_clips.erase(std::unique(st.arrangement_clips.begin(), st.arrangement_clips.end()),
+                               st.arrangement_clips.end());
     std::sort(st.placements.begin(), st.placements.end(),
               [](const SnapPlacement& a, const SnapPlacement& b) { return a.start < b.start; });
     s->tracks.push_back(std::move(st));

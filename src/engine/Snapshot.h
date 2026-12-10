@@ -88,6 +88,7 @@ struct SnapPlacement {
 
 struct SnapTrack {
   uint64_t track_id = 0;      // runtime identity, never inferred from an array index
+  uint64_t track_reset = 0;     // source replacement with the same stable track ID
   int session_column = -1;    // reverse lookup in the immutable projection
   uint8_t arrangement_cc = 0; // controllers touched by any Arrangement placement
   InstrumentType instrument = InstrumentType::Macro;
@@ -112,6 +113,9 @@ struct SnapTrack {
 #endif
   bool expression_channel_isolated = true;  // MIDI bend and controllers affect every note on a channel
   bool audible = true;  // mute and solo, already resolved
+  // Sorted unique clip IDs on this track. Built on the UI thread; route admission by the
+  // audio thread never scans an arbitrarily large Arrangement. Pointers live in this snapshot.
+  std::vector<const SnapClip*> arrangement_clips;
   std::vector<SnapPlacement> placements;  // sorted by start
 };
 

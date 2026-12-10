@@ -1,0 +1,166 @@
+#include "model/PerformanceArp.h"
+
+#include <algorithm>
+#include <type_traits>
+
+namespace twill {
+
+static_assert(std::is_trivially_copyable<PerfArpSettings>::value &&
+              std::is_trivially_copyable<PerfArpReceipt>::value,
+              "audio-bound messages must remain values without lifetime or allocation costs");
+
+bool perf_arp_valid(const PerfArpSettings& s) noexcept {
+  return s.mode < PerfArpMode::kCount && s.rate < PerfArpRate::kCount &&
+         s.pattern < PerfArpPattern::kCount && s.gate_percent >= 1 && s.gate_percent <= 100;
+}
+
+const char* perf_arp_name(PerfArpMode mode) noexcept {
+  switch (mode) {
+    case PerfArpMode::Off: return "Off";
+    case PerfArpMode::Up: return "Up";
+    case PerfArpMode::Down: return "Down";
+    case PerfArpMode::UpDown: return "Up-Down";
+    case PerfArpMode::Random: return "Random";
+    case PerfArpMode::Pattern: return "Pattern";
+    default: return "?";
+  }
+}
+
+const char* perf_arp_name(PerfArpRate rate) noexcept {
+  switch (rate) {
+    case PerfArpRate::Eighth: return "1/8";
+    case PerfArpRate::Sixteenth: return "1/16";
+    case PerfArpRate::ThirtySecond: return "1/32";
+    default: return "?";
+  }
+}
+
+const char* perf_arp_name(PerfArpPattern pattern) noexcept {
+  switch (pattern) {
+    case PerfArpPattern::Pulse: return "Pulse";
+    case PerfArpPattern::Skip: return "Skip";
+    default: return "?";
+  }
+}
+
+Tick perf_arp_step_ticks(PerfArpRate rate) noexcept {
+  static_assert(kTicksPerQuarter % 8 == 0, "straight thirty-second steps need whole ticks");
+  switch (rate) {
+    case PerfArpRate::Eighth: return kTicksPerQuarter / 2;
+    case PerfArpRate::Sixteenth: return kTicksPerQuarter / 4;
+    case PerfArpRate::ThirtySecond: return kTicksPerQuarter / 8;
+    default: return 0;
+  }
+}
+
+Tick perf_arp_gate_ticks(const PerfArpSettings& s) noexcept {
+  if (!perf_arp_valid(s)) return 0;
+  const Tick step = perf_arp_step_ticks(s.rate);
+  // Rounded once in the same integer domain as the note to be committed. Clamp before
+  // returning to keep even the shortest admitted grid audible if the PPQ ever changes.
+  return Tick(std::clamp<int64_t>((int64_t(step) * s.gate_percent + 50) / 100, 1, step));
+}
+
+void PerfArpHeld::clear() noexcept {
+  owners_.fill({});
+  pitches_.fill({});
+  size_ = 0;  // entries at or beyond size_ are never consulted
+}
+
+bool PerfArpHeld::set(unsigned owner, int pitch, int velocity) noexcept {
+  if (owner >= kOwners) return false;
+  if (velocity == 0) return release(owner);
+  if (pitch < 0 || pitch > 127 || velocity < 1 || velocity > 127) return false;
+  const auto old = owners_[owner];
+  if (old.velocity && old.pitch == pitch && old.velocity == velocity) return true;
+  if (old.velocity) release(owner);
+
+  auto& state = pitches_[unsigned(pitch)];
+  if (!state.owners) {
+    // A new pitch means at most 127 other pitches are present. Insert in place; lookups
+    // by ordinal are then constant-time on every audible and every silent grid occurrence.
+    const auto end = ascending_.begin() + size_;
+    const auto pos = std::lower_bound(ascending_.begin(), end, uint8_t(pitch));
+    std::move_backward(pos, end, end + 1);
+    *pos = uint8_t(pitch);
+    ++size_;
+  }
+  owners_[owner] = {uint8_t(pitch), uint8_t(velocity)};
+  ++state.owners;
+  state.peak = std::max(state.peak, uint8_t(velocity));
+  return true;
+}
+
+bool PerfArpHeld::release(unsigned owner) noexcept {
+  if (owner >= kOwners || !owners_[owner].velocity) return false;
+  const auto old = owners_[owner];
+  owners_[owner] = {};
+  auto& state = pitches_[old.pitch];
+  if (--state.owners == 0) {
+    const auto end = ascending_.begin() + size_;
+    const auto pos = std::lower_bound(ascending_.begin(), end, old.pitch);
+    std::move(pos + 1, end, pos);  // membership follows the same owner mapping
+    --size_;
+    state.peak = 0;
+  } else if (old.velocity == state.peak) {
+    // Only a release of a maximum can require a rescan, bounded by physical input slots.
+    state.peak = 0;
+    for (const auto& n : owners_)
+      if (n.pitch == old.pitch) state.peak = std::max(state.peak, n.velocity);
+  }
+  return true;
+}
+
+PerfArpNote PerfArpHeld::at(int ordinal) const noexcept {
+  if (ordinal < 0 || ordinal >= size_) return {};
+  const uint8_t pitch = ascending_[unsigned(ordinal)];
+  return {pitch, pitches_[pitch].peak};
+}
+
+void PerfArpCursor::reset(uint32_t seed) noexcept {
+  seed_ = seed ? seed : kDefaultSeed;  // xorshift's all-zero state never advances
+  rewind();
+}
+
+void PerfArpCursor::rewind() noexcept {
+  occurrence_ = 0;
+  random_ = seed_;
+}
+
+PerfArpNote PerfArpCursor::next(const PerfArpSettings& s, const PerfArpHeld& held) noexcept {
+  const unsigned n = unsigned(held.size());
+  if (!n) {
+    rewind();
+    return {};
+  }
+  if (!perf_arp_valid(s) || s.mode == PerfArpMode::Off) return {};
+  const uint64_t step = occurrence_++;  // rests advance, and changing the chord does not seek
+  switch (s.mode) {
+    case PerfArpMode::Up: return held.at(int(step % n));
+    case PerfArpMode::Down: return held.at(int(n - 1 - step % n));
+    case PerfArpMode::UpDown: {
+      if (n == 1) return held.at(0);
+      const unsigned period = 2 * (n - 1);
+      const unsigned pos = unsigned(step % period);
+      return held.at(int(pos < n ? pos : period - pos));
+    }
+    case PerfArpMode::Random: {
+      // Marsaglia xorshift32, one draw per enabled random occurrence, no unbounded
+      // rejection loop. Multiply-high maps the draw to [0,n), independent of stdlib RNG.
+      random_ ^= random_ << 13;
+      random_ ^= random_ >> 17;
+      random_ ^= random_ << 5;
+      return held.at(int((uint64_t(random_) * n) >> 32));
+    }
+    case PerfArpMode::Pattern: {
+      // Indices refer to the sorted chord; -1 and missing degrees are rests, never wraps.
+      static constexpr std::array<int8_t, 4> pulse{{0, 1, 2, -1}};
+      static constexpr std::array<int8_t, 8> skip{{0, 2, 1, -1, 0, 3, 2, -1}};
+      return held.at(s.pattern == PerfArpPattern::Pulse ? pulse[step % pulse.size()]
+                                                       : skip[step % skip.size()]);
+    }
+    default: return {};
+  }
+}
+
+}  // namespace twill

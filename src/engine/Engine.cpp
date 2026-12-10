@@ -143,6 +143,10 @@ bool Engine::queue_command(Command cmd) {
     urgent_stop_.store(cmd.sequence, std::memory_order_release);
   } else if (cmd.kind == Command::StopSong) {
     urgent_song_stop_.store(cmd.sequence, std::memory_order_release);
+  } else if (cmd.kind == Command::ClearArp) {
+    urgent_arp_clear_.store(cmd.sequence, std::memory_order_release);
+  } else if (cmd.kind == Command::CancelArpTake) {
+    urgent_arp_cancel_.store(cmd.sequence, std::memory_order_release);
   } else if (cmd.kind == Command::LiveOff) {
     urgent_off_[size_t(cmd.owner)].store(cmd.sequence, std::memory_order_release);
     have_urgent_off_.store(true, std::memory_order_release);
@@ -164,14 +168,16 @@ void Engine::live_note(int track, uint8_t pitch, uint8_t velocity) {
                         double(velocity), nullptr, 0, int(live_key(track, pitch))});
 }
 
-bool Engine::live_input(size_t slot, int track, uint8_t pitch, uint8_t velocity, SessionSlotKey target) {
+bool Engine::live_input(size_t slot, int track, uint8_t pitch, uint8_t velocity, SessionSlotKey target, ClipId arp_intent) {
   if (slot >= kInputSlots || (velocity && (track < 0 || track >= kMaxTracks || pitch >= kMidiPitches ||
-                                            bool(target.epoch) != bool(target.track))))
+                                            bool(target.epoch) != bool(target.track) || (arp_intent && !target.track) || velocity > 127)))
     return false;
   Command cmd{velocity ? Command::LiveOn : Command::LiveOff, track, pitch,
               double(velocity), nullptr, 0, int(kTrackLiveKeys + slot)};
   cmd.session.epoch = target.epoch;
   cmd.session.track = target.track;
+  cmd.session.scene = target.scene;
+  cmd.arp_clip = arp_intent;
   return queue_command(cmd);
 }
 
@@ -214,6 +220,10 @@ void Engine::drain_commands() {
     urgent_commands_[urgent_count++] = UrgentCommand{sequence, kLiveKeys};
   if (const uint64_t sequence = urgent_song_stop_.exchange(0, std::memory_order_acq_rel))
     urgent_commands_[urgent_count++] = UrgentCommand{sequence, kLiveKeys + 1};
+  if (const uint64_t sequence = urgent_arp_clear_.exchange(0, std::memory_order_acq_rel))
+    urgent_commands_[urgent_count++] = UrgentCommand{sequence, kLiveKeys + 2};
+  if (const uint64_t sequence = urgent_arp_cancel_.exchange(0, std::memory_order_acq_rel))
+    urgent_commands_[urgent_count++] = UrgentCommand{sequence, kLiveKeys + 3};
   if (have_urgent_off_.exchange(false, std::memory_order_acq_rel)) {
     for (size_t key = 0; key < urgent_off_.size(); ++key)
       if (const uint64_t sequence = urgent_off_[key].exchange(0, std::memory_order_acq_rel))
@@ -226,6 +236,10 @@ void Engine::drain_commands() {
       apply_ordered_command(Command{Command::Stop, 0, 0, 0, nullptr, urgent.sequence});
     else if (urgent.key == kLiveKeys + 1)
       apply_ordered_command(Command{Command::StopSong, 0, 0, 0, nullptr, urgent.sequence});
+    else if (urgent.key == kLiveKeys + 2)
+      apply_ordered_command(Command{Command::ClearArp, 0, 0, 0, nullptr, urgent.sequence});
+    else if (urgent.key == kLiveKeys + 3)
+      apply_ordered_command(Command{Command::CancelArpTake, 0, 0, 0, nullptr, urgent.sequence});
     else
       apply_ordered_command(Command{Command::LiveOff, 0, 0, 0, nullptr, urgent.sequence, int(urgent.key)});
   };
@@ -381,6 +395,7 @@ void Engine::preview(const SampleData* sample) {
 void Engine::apply_command(const Command& c) {
   switch (c.kind) {
     case Command::Play:
+      if (!playing_.load()) arp_transport_change(true);
       reset_midi_cc();  // lanes send their values again from here
       if (!playing_.load() && snap_ && snap_->midi_clock_out) {
         midi_out(MidiMessage{0xFA, 0, 0}, clock_);  // start; the first clock goes with it
@@ -411,6 +426,7 @@ void Engine::apply_command(const Command& c) {
       finish_song(SessionResult::Applied);
       break;
     case Command::Stop:
+      arp_transport_change(false);
       clear_performance_axes();
       performance_ = {};
       have_performance_ = false;
@@ -443,6 +459,7 @@ void Engine::apply_command(const Command& c) {
       stop_generation_.fetch_add(1, std::memory_order_release);
       break;
     case Command::Locate:
+      arp_transport_change(false);
       reset_midi_cc();
       tick_ = anchor_tick_ = phase_anchor_ = c.value;
       phase_clock_ = clock_;
@@ -476,6 +493,7 @@ void Engine::apply_command(const Command& c) {
       }
       break;
     case Command::Tempo:
+      if (snap_) arp_reanchor_preview(tempo() * kTicksPerQuarter / (60.0 * kSampleRate));
       if (song_sequence_ && c.value != tempo_override_) finish_song(SessionResult::Stale);
       if (snap_ && playing_.load()) {
         phase_anchor_ = transport_phase(clock_, tempo() * kTicksPerQuarter / (60.0 * kSampleRate));
@@ -490,6 +508,23 @@ void Engine::apply_command(const Command& c) {
       preview_pos_ = 0;
       break;
     case Command::LiveOn: {
+      // Claims are explicit: do not turn an outside player's existing note into an ARP input
+      // on a coincident pitch, and never play a stale claimed On as a raw note.
+      if (c.arp_clip) {
+        if (c.sequence > arp_clear_sequence_ && arp_track_ >= 0 && c.arp_clip == arp_clip_ &&
+            c.session.epoch == arp_key_.epoch && c.session.track == arp_key_.track &&
+            (!arp_key_.scene || c.session.scene == arp_key_.scene) &&
+            c.owner >= int(kTrackLiveKeys) && c.owner < int(kLiveKeys)) {
+          release_live(c.owner);
+          if (!arp_held_.size()) {
+            arp_new_preview_ = !playing_.load() && arp_state_ != ArpTakeState::Recording;
+            arp_watchdog_ = clock_ + 120u * kSampleRate;
+          }
+          arp_held_.set(unsigned(c.owner - int(kTrackLiveKeys)), c.pitch, int(c.value));
+        }
+        break;
+      }
+      arp_release_input(c.owner);  // a recycled physical owner cannot remain in both routes
       int track = c.track;
       if (c.session.epoch) {
         // Snapshots are adopted before commands, even if the user moved a track AFTER pressing
@@ -526,7 +561,14 @@ void Engine::apply_command(const Command& c) {
       break;
     }
     case Command::LiveOff:
+      arp_release_input(c.owner);
       release_live(c.owner);
+      break;
+    case Command::SetArp:
+    case Command::ClearArp:
+    case Command::BeginArpTake:
+    case Command::CancelArpTake:
+      apply_arp_command(c);
       break;
     case Command::Session:
       apply_session(c.session, c.sequence);
@@ -561,6 +603,7 @@ Engine::Voice* Engine::allocate(int track, const SnapTrack& t, uint8_t pitch) {
 
 void Engine::cut(Voice& v) {
   if (v.track < 0 || v.cut_left > 0) return;
+  if (arp_voice_ == &v) close_arp_pulse(arp_phase());  // precise gate on a higher-priority steal
   if (v.gate > 0) session_trace(SessionEvent::Off, v.session_run, v.note.pitch, 0, clock_, v.session_occurrence);
   v.cut_left = kCutSamples;
   v.gate = 0;  // no longer a held note: not counted, not released again
@@ -713,7 +756,8 @@ bool Engine::start_sampler(Voice& v, const SnapTrack& t, const SnapSampler& sm, 
 }
 
 void Engine::start_voice(Voice& v, int track, const Note& n, int64_t gate, bool legato, int zone,
-                         const SnapClip* source) {
+                         const SnapClip* source, bool arp_generated) {
+  if (arp_voice_ == &v) close_arp_pulse(arp_phase());  // a mono retrigger can reuse without cut()
   const SnapTrack& t = snap_->tracks[size_t(track)];
   if (v.track >= 0 && v.gate > 0 && v.session_run)
     session_trace(SessionEvent::Off, v.session_run, v.note.pitch, 0, clock_, v.session_occurrence);
@@ -727,7 +771,8 @@ void Engine::start_voice(Voice& v, int track, const Note& n, int64_t gate, bool 
   v.block_peak = 0;
   v.last_peak = 0;
   v.started = clock_;  // clock_ is the start of the current sub-block
-  v.live_owner = -1;
+  v.arp_source = arp_generated;
+  v.live_owner = arp_generated ? kArpVoiceOwner : -1;
   v.session_run = v.session_occurrence = 0;
   v.sequenced = source != nullptr;
   v.one_shot = false;
@@ -736,8 +781,9 @@ void Engine::start_voice(Voice& v, int track, const Note& n, int64_t gate, bool 
     v.mod_started = clock_;
     for (int m = 0; m < kModulators; ++m) {
       v.mod_phase[m] = 0;
-      rng_ = rng_ * 1664525u + 1013904223u;
-      v.mod_random[m] = (rng_ >> 8) / float(1 << 24) * 2 - 1;
+      auto& random = v.arp_source ? arp_dsp_rng_ : rng_;
+      random = random * 1664525u + 1013904223u;
+      v.mod_random[m] = (random >> 8) / float(1 << 24) * 2 - 1;
       v.mod_out[m] = 0;
     }
   }
@@ -1217,8 +1263,9 @@ void Engine::update_modulators(Voice& v, const SnapTrack& t) {
         ph += lfo_hz_now(m) * kSubBlock / sr;
         if (ph >= 1) {
           ph -= std::floor(ph);
-          rng_ = rng_ * 1664525u + 1013904223u;
-          v.mod_random[i] = (rng_ >> 8) / float(1 << 24) * 2 - 1;
+          auto& random = v.arp_source ? arp_dsp_rng_ : rng_;
+          random = random * 1664525u + 1013904223u;
+          v.mod_random[i] = (random >> 8) / float(1 << 24) * 2 - 1;
         }
         out = lfo_value(m.shape, ph, v.mod_random[i]);
         break;
@@ -1549,10 +1596,12 @@ void Engine::render_block(float* out, int frames) {
     Snapshot* s;
     if ((snap_ && !outgoing_.has_space()) || !incoming_.pop(s)) break;
     Snapshot* old = snap_;
+    if (old) reconcile_arp(*s);  // no pointers into the retired route escape this callback
     if (old && old->session.epoch) reconcile_session_snapshot(*s);  // may release the old column
     if (old) reconcile_performance_routes(*s);
     // A tempo change takes effect from here: re-anchor the tick position.
     if (!snap_ || (tempo_override_ <= 0 && snap_->tempo != s->tempo)) {
+      if (snap_) arp_reanchor_preview(tempo() * kTicksPerQuarter / (60.0 * kSampleRate));
       if (snap_ && playing_.load()) {
         phase_anchor_ = transport_phase(clock_, tempo() * kTicksPerQuarter / (60.0 * kSampleRate));
         phase_clock_ = clock_;
@@ -1684,6 +1733,7 @@ void Engine::render_block(float* out, int frames) {
     if (grid_start) {
       if (playing) update_lanes(tick_);
       else std::fill(std::begin(lane_counts_), std::end(lane_counts_), 0);
+      if (arp_track_ >= 0) arp_grid(tps);        // same sample grid; no second transport
       update_performance();                       // Session / Arrangement share this projection
       if (playing) update_midi_cc();              // native P-lock > live > ordinary lane
       if (expression_count_) flush_expression();  // retry a release even when transport is stopped

@@ -144,6 +144,7 @@ std::string App::audio_buffer_text() const {
 }
 
 void App::stop() {
+  clear_arp();
   leave_performance(true);
   release_midi_inputs();
   roll_->let_go();
@@ -160,6 +161,8 @@ void App::stop() {
 void App::set_track(int t) {
   t = std::max(0, std::min(t, int(project_.tracks.size()) - 1));
   if (t == track_) return;
+  if (arp_.key.epoch && (t >= int(project_.tracks.size()) || project_.tracks[size_t(t)].session_id != arp_.key.track))
+    clear_arp("ARP target changed; audition cleared");
   track_ = t;
   invalidate_all();
 }
@@ -200,7 +203,10 @@ Clip* App::open_clip() {
 }
 
 void App::open(int track, const Placement& pl) {
-  if (track < 0 || track >= int(open_.size())) return;
+  if (track < 0 || track >= int(open_.size()) || track >= int(project_.tracks.size())) return;
+  if (arp_.key.epoch && (arp_.key.scene || !arp_.placement || !(pl == *arp_.placement) ||
+                         project_.tracks[size_t(track)].session_id != arp_.key.track))
+    clear_arp("ARP placement changed; audition cleared");
   session_editor_ = {};
   open_[size_t(track)] = pl;
   set_track(track);
@@ -893,6 +899,7 @@ void App::install_song_grid(const SessionFileLayout& saved) {
 }
 
 void App::replace_project(Project p, const SessionFileLayout& saved) {
+  clear_arp();
   song_open_ = false;
   song_cursor_ = song_scroll_ = 0;
   if (song_name_entry_ >= 0) { song_name_entry_ = -1; name_edit_ = false; }
@@ -1114,16 +1121,26 @@ void App::handle_midi() {
                           [](const LiveInput& key) { return key.input_channel < 0; });
       if (held == live_inputs_.end()) continue;
       *held = LiveInput{m.channel(), m.source, m.data1, to_midi_out ? cur->midi_channel & 15 : -1};
+      SessionSlotKey input_target{};
+      if (!to_midi_out && cur) {
+        if (performance_open()) input_target = performance_.focus;
+        else if (view_ == View::Session) input_target = session_grid_.slot_key(session_row_, session_column_);
+        else if (session_roll()) input_target = session_editor_;
+        else if (!arp_.key.scene) input_target = {session_grid_.epoch, 0, cur->session_id};
+      }
+      const bool arp_input = cur && input_target.track == cur->session_id && arp_matches_input(input_target);
       if (to_midi_out) {
         const auto ch = uint8_t(held->output_channel);
         midi_sender_->send_live(MidiMessage{uint8_t(0x90 | ch), m.data1, m.data2}, m.source);
-      } else {
-        engine_->live_input(size_t(held - live_inputs_.begin()), track_, m.data1, m.data2);
+      } else if (!engine_->live_input(size_t(held - live_inputs_.begin()), track_, m.data1, m.data2,
+                                       arp_input ? input_target : SessionSlotKey{}, arp_input ? arp_.clip : 0)) {
+        *held = {};
+        continue;  // no On accepted: neither a note to record nor an unpaid physical Off
       }
 
       const Clip* clip = pl ? project_.find_clip(pl->clip_id) : nullptr;
       const Tick ct = clip ? clip_time(*pl, *clip) : -1;
-      if (!session_locked() && recording_ && engine_->playing() && ct >= 0) {
+      if (!arp_input && !session_locked() && recording_ && engine_->playing() && ct >= 0) {
         Note n;
         n.start = std::min(clip->length - q, (ct + q / 2) / q * q);
         n.length = q;
@@ -1793,6 +1810,7 @@ void App::autosave(bool force) {
 bool App::frame(const InputState& state, Canvas& canvas) {
   const uint64_t now = p_.micros();
   input_.update(state.held, now);
+  if (state.input_discontinuity && arp_.key.epoch) clear_arp("ARP input interrupted; audition cleared");
   if (view_ == View::Session && state.input_discontinuity) {
     session_launch_press_ = {};
     input_.wait_for_neutral();
@@ -1894,6 +1912,7 @@ bool App::frame(const InputState& state, Canvas& canvas) {
     validate_open_clips();
     invalidate_all();
   }
+  update_arp();
   handle_midi();
   // Playing music, or played on a MIDI keyboard in the last five minutes: no dimming or sleeping.
   const bool awake = engine_->playing() || (last_midi_in_us_ && p_.micros() - last_midi_in_us_ < 300000000ull);

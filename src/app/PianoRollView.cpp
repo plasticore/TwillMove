@@ -624,6 +624,8 @@ void PianoRollView::open_clip_settings() {
                       app.history().change_clip(updated);
                       app.message("Automation lane removed");
                     }});
+  fields.push_back({"Arpeggiator", [&app] { return app.arp_mode_text(); }, nullptr,
+                    [&app] { app.open_arpeggiator(); }});
   if (app.session_roll())
     fields.push_back({"Back to Session", [] { return std::string("press A"); }, nullptr, [&app] { app.show(App::View::Session); }});
   else

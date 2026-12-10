@@ -143,6 +143,8 @@ bool App::focus_session_slot(SessionSlotKey key) {
 
 void App::open_session_editor(SessionSlotKey key) {
   if (!focus_session_slot(key)) return;
+  if (arp_.key.epoch && (key.epoch != arp_.key.epoch || key.track != arp_.key.track || key.scene != arp_.key.scene))
+    clear_arp("ARP cell changed; audition cleared");
   const auto slot = session_grid_.slot(key);
   if (!slot || !slot->clip || !project_.find_clip(slot->clip)) {
     message("Session clip is unavailable", 3);
@@ -274,6 +276,9 @@ void App::open_session_cell_menu() {
       if (edit_session_cell_allowed() && history_.set_session_slot(key, {})) close_inspector();
     }});
   }
+  if (arp_.key.epoch && arp_.settings.mode != PerfArpMode::Off)
+    items.push_back({"Return to ARP clip", [this] { return arp_take_text(); }, nullptr,
+                     [this] { return_to_arp_clip(); }});
   items.push_back(song_item);
   add_keyboard();  // last while on clean Arrangement routes
   if (engine_->session_mode()) {

@@ -110,6 +110,7 @@ void Engine::start_song(uint64_t sequence) {
 
 void Engine::finish_song(SessionResult result) {
   if (!song_sequence_) return;
+  arp_transport_change(false);
   // A Song owns the transport it explicitly started. Remove only sequenced gates; an external
   // keyboard, a held performance pad and a timed audition have their own owners and releases.
   // Plugins with an audible background arrangement were refused at UI-side preflight.
@@ -282,6 +283,7 @@ void Engine::apply_session(const SessionRequest& request, uint64_t sequence) {
   }
   // STOP and return while stopped change only the selected owner; neither starts transport.
   if (!running && !scene && (stop || give_back)) {
+    arp_handoff(grid.columns[target].render_index);
     release_track_expression(grid.columns[target].render_index);
     session_pending_[target] = {};
     session_runs_[target] = {};
@@ -335,6 +337,7 @@ void Engine::apply_session(const SessionRequest& request, uint64_t sequence) {
     // Triggering a STOP cell (including a STOP-only scene) arms silence without pressing Play.
     for (int col = 0; col < kColumns; ++col) {
       if (candidate[col].sequence != sequence) continue;
+      arp_handoff(grid.columns[col].render_index);
       release_track_expression(grid.columns[col].render_index);
       session_runs_[col] = {};
       session_runs_[col].scene = kMute;
@@ -374,6 +377,7 @@ void Engine::release_session(int column) {
   const auto& binding = snap_->session.columns[column];
   const int track = binding.render_index;
   if (track < 0) return;
+  arp_handoff(track);
   release_track_expression(track);
   if (source.scene == kMute) return;
   // run == 0 is Arrangement only for sequenced owners. Never touch live/preview/other tracks.
@@ -542,7 +546,7 @@ void Engine::reconcile_session_snapshot(const Snapshot& next) {
   }
   for (auto& v : voices_) {
     const bool pad = v->live_owner >= int(kTrackLiveKeys + kPerformanceInputStart);
-    if ((v->sequenced || pad) && v->track >= 0 && v->track < int(old.tracks.size()) && old.tracks[v->track].track_id)
+    if ((v->sequenced || pad || v->arp_source) && v->track >= 0 && v->track < int(old.tracks.size()) && old.tracks[v->track].track_id)
       v->track = v->track < kMaxTracks ? to[v->track] : -1;
   }
   // Controller cache and hold duration follow the physical track across reordering.

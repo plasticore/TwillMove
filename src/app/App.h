@@ -26,6 +26,7 @@
 #include "engine/PlaitsVoice.h"
 #include "gfx/Canvas.h"
 #include "model/Edit.h"
+#include "model/PerformanceArp.h"
 #include "model/ClipClipboard.h"
 #include "model/Multisample.h"
 #include "platform/Platform.h"
@@ -143,6 +144,8 @@ class App {
   // and mixer, the clip in the roll, the track in the sound view), or puts them away if open. The
   // clip's and the track's end with a row that opens the main menu.
   void toggle_screen_menu();
+  void open_arpeggiator();  // same Clip submenu in either editor, not a sixth tab
+  std::string arp_mode_text() const;
   // App settings kept for other parts (the sample recorder's input, gain...): "rec.*" keys in
   // settings.txt. Empty if never set.
   std::string setting(const std::string& key) const;
@@ -493,6 +496,34 @@ class App {
     return a.run && a.run == b.run && a.epoch == b.epoch && a.track == b.track &&
            a.scene == b.scene && a.clip == b.clip && a.length == b.length;
   }
+  // One explicitly bound audition. Physical owners and the clock live in Engine, not this view.
+  struct ArpEdit {
+    SessionSlotKey key{};  // scene=0: a particular Arrangement placement
+    ClipId clip = 0;
+    int track_at_bind = -1;
+    uint64_t reset = 0;
+    std::optional<Placement> placement;
+    PerfArpSettings settings;
+    uint64_t take = 0, checked_revision = 0, checked_generation = 0;
+    std::optional<Clip> original;  // exact, unmodified source at arm; UI thread only
+    std::vector<PerfArpReceipt> receipts;
+    Engine::ArpTakeState status = Engine::ArpTakeState::Empty;
+    bool damaged = false, pad_take = false;
+  } arp_;
+  const char* arp_binding_error() const;
+  const char* arp_route_error(int track) const;
+  bool arp_editor_matches() const;
+  bool arp_matches_input(SessionSlotKey key) const;
+  int arp_references() const;
+  void apply_arp_settings(PerfArpSettings settings);
+  void clear_arp(const char* reason = nullptr);
+  void discard_arp_take();
+  void update_arp();
+  std::string arp_take_text() const;
+  void start_arp_take();
+  void commit_arp_take(bool confirmed = false);
+  void play_arp_pads();
+  void return_to_arp_clip();
   void open_performance(SessionSlotKey focus);
   bool set_performance_focus(SessionSlotKey focus);
   void set_performance_control(bool control);

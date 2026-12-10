@@ -48,6 +48,9 @@ bool App::set_performance_focus(SessionSlotKey key) {
   const int track = session_grid_.track_index(project_, session_column_);
   if (track < 0) return false;
   if (performance_open() && performance_.focus.track != key.track) release_performance(true);
+  if (arp_.key.epoch && (key.epoch != arp_.key.epoch || key.track != arp_.key.track ||
+                         (arp_.key.scene && key.scene != arp_.key.scene)))
+    clear_arp("ARP target changed; audition cleared");
   performance_.focus = key;
   performance_.track_reset = project_.tracks[size_t(track)].session_reset;
   invalidate_all();
@@ -241,6 +244,18 @@ void App::handle_performance(const InputState& state, uint64_t now) {
         if (pad.down) end_performance_note(pad, stamp);
     }
     performance_.armed = !performance_.armed;
+    if (arp_matches_input(performance_.focus)) {
+      // Same record shortcut as P3. Only the generated audio receipts own these keys;
+      // unrelated axis automation keeps its normal arm/finish behavior.
+      if (performance_.armed && !arp_.take) start_arp_take();
+      else if (!performance_.armed && arp_.pad_take) {
+        update_arp();
+        if (arp_.status == Engine::ArpTakeState::Pending || arp_.status == Engine::ArpTakeState::Recording) {
+          discard_arp_take();
+          message("ARP take stopped early; no notes written", 3);
+        }
+      }
+    }
     invalidate_all();
     return;
   }
@@ -285,14 +300,15 @@ void App::handle_performance(const InputState& state, uint64_t now) {
     auto& pad = performance_.pads[i];
     if (pad.down || !pressed(kPads[i])) continue;
     const uint8_t pitch = performance_pitch(track, i);
+    const bool arp_input = arp_matches_input(performance_.focus);
     if (!engine_->live_input(Engine::kPerformanceInputStart + i, track, pitch, kPadVelocity,
-                             {performance_.focus.epoch, 0, performance_.focus.track})) {
+                             performance_.focus, arp_input ? arp_.clip : 0)) {
       message("Audio command queue full", 2);
       continue;
     }
     pad = {true, pitch, track, {}, {}};
     // Save the actual sounding slot, even if another row is selected or waiting for its boundary.
-    if (performance_.armed && stamp.run && stamp.epoch == performance_.focus.epoch &&
+    if (!arp_input && performance_.armed && stamp.run && stamp.epoch == performance_.focus.epoch &&
         stamp.track == performance_.focus.track) pad.onset = pad.last = stamp;
     last_midi_in_us_ = p_.micros();  // playing pads also keeps a sleeping handheld awake
     invalidate(content_);
@@ -325,7 +341,9 @@ void App::draw_performance(Canvas& c) {
   const std::string layout = kit ? (performance_.kit_bank ? "KIT: PADS 9-16" : "KIT: PADS 1-8")
       : std::string(key_name(project_.key)) + " " + scale_name(project_.scale) +
         " / OCT " + std::to_string(performance_.octave_reference / 12 - 1);
-  c.text(body, x, y + u(53), layout.c_str(), th.text_secondary);
+  const auto arp_hint = arp_matches_input(performance_.focus)
+      ? std::string("  / ARP ") + perf_arp_name(arp_.settings.mode) + " " + arp_take_text() : "";
+  c.text(body, x, y + u(53), (layout + arp_hint).c_str(), th.text_secondary);
   const std::string axes = performance_axes_status();
   c.text(body, x, y + u(68), axes.c_str(), performance_.axes.touched ? th.note : th.text_secondary);
   const int top = y + int(u(76)), gap = int(u(4));
@@ -345,7 +363,8 @@ void App::draw_performance(Canvas& c) {
     c.text(padtext, cell.x + gap, padtext.baseline_in(cell.y + cell.h / 2, cell.h / 2), note.c_str(), ink);
   }
   c.text(body, x, bottom + u(15), kit ? "L1 / R1 TAP: KIT BANK     L1+A: REC ARM"
-                                       : "L1 / R1 TAP: OCTAVE     L1+A: REC ARM", th.text);
+                      : arp_matches_input(performance_.focus) ? "L1 / R1 TAP: OCTAVE     L1+A: ARM ARP TAKE"
+                      : "L1 / R1 TAP: OCTAVE     L1+A: REC ARM", th.text);
   c.text(body, x, bottom + u(31), "L1+B: CONTROL     L1+Y: BROWSE", th.text);
   c.text(body, x, bottom + u(47), "R2: LAUNCH TARGET     R1+START: STOP ALL", th.text_secondary);
 }
