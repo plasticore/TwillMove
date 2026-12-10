@@ -6,6 +6,6 @@ Install as a new `Tools/tg5040/Twill Move Live Test.pak/` on NextUI. The launche
 - On Session, L1 launches the selected cell or cancels its queued change. Start launches the row.
 - R1+L1 stops the track, R1+Start stops playback, and R1+R2 launches at the next audio grid point.
 - A assigns an existing clip, B+A clears the cell, X toggles a STOP cell. A plain empty cell leaves a track alone during row launch.
-- Select+Start exits. Bindings are temporary. The initial grid references up to two existing clips on each of the first two tracks.
+- Select+Start exits. Bindings are temporary. The 8-track, 8-scene grid initially references up to eight distinct existing clips per track. Unused tracks and cells stay empty.
 
 For a device-side scripted check, pass `--session-smoke` to this launcher. It checks the Session tab, scene launch, stop, return to Arrangement and serial audio, then exits. The program writes its observations to `data/live-test.log`.

@@ -9,8 +9,8 @@
 namespace twill {
 
 struct SessionGrid {
-  static constexpr int kColumns = 2;
-  static constexpr int kScenes = 2;
+  static constexpr int kColumns = 8;
+  static constexpr int kScenes = 8;
   struct Column {
     uint64_t track = 0;
     uint64_t reset = 0;
@@ -21,7 +21,7 @@ struct SessionGrid {
   uint64_t epoch = 0;
   uint64_t generation = 1;
   std::array<Column, kColumns> columns{};
-  std::array<uint64_t, kScenes> scenes{1, 2};
+  std::array<uint64_t, kScenes> scenes{};
 
   void install(Project& project);
   void refresh(Project& project, int playable_tracks);

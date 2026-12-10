@@ -103,6 +103,7 @@ class Engine {
   static SessionResult reply_result(uint64_t reply) { return SessionResult(reply & 255); }
   static uint64_t reply_sequence(uint64_t reply) { return reply >> 8; }
   SessionState session_state(int column) const;
+  std::array<SessionState, SessionGrid::kColumns> session_states() const;
   void stop();                                       // stops and silences
   void locate(Tick position);
   // Plays at this tempo instead of the project's (following an external MIDI clock); 0 goes back.
@@ -358,7 +359,7 @@ class Engine {
 
   std::atomic<bool> session_mode_{false};
   std::atomic<uint64_t> session_reply_{0};
-  std::atomic<unsigned> session_columns_{0};
+  std::atomic<uint64_t> session_columns_{0};
   struct SessionRun {
     int scene = -1;
     uint64_t run = 0;

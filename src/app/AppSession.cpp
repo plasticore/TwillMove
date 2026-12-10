@@ -122,11 +122,15 @@ void App::update_session_notice() {
 }
 
 Rect App::session_cell(int row, int column) const {
-  const int margin = int(u(12)), labels = int(u(61)), top = int(u(65));
-  const int grid_x = content_.x + margin + labels;
-  const int width = (content_.w - margin * 2 - labels) / SessionGrid::kColumns;
-  const int height = (content_.h - top - margin) / SessionGrid::kScenes;
-  return Rect{grid_x + column * width + 2, content_.y + top + row * height + 2, width - 4, height - 4};
+  const int margin = int(u(8)), labels = int(u(35)), top = int(u(54));
+  const int grid_x = content_.x + margin + labels, grid_y = content_.y + top;
+  const int width = content_.w - margin * 2 - labels;
+  const int height = content_.h - top - margin;
+  const int left = width * column / SessionGrid::kColumns;
+  const int right = width * (column + 1) / SessionGrid::kColumns;
+  const int upper = height * row / SessionGrid::kScenes;
+  const int lower = height * (row + 1) / SessionGrid::kScenes;
+  return Rect{grid_x + left + 1, grid_y + upper + 1, right - left - 2, lower - upper - 2};
 }
 
 void App::pointer_session(const Gesture& g) {
@@ -145,50 +149,71 @@ void App::draw_session(Canvas& c) {
   const auto& th = theme_;
   c.fill(content_, th.header);
   const auto& title = Font::get(FontFace::CondensedBold, u(15));
-  const auto& body = Font::get(FontFace::CondensedSemiBold, u(12));
-  const int x = content_.x + int(u(12));
+  const auto& body = Font::get(FontFace::CondensedSemiBold, u(11));
+  const auto& cell_font = Font::get(FontFace::CondensedBold, u(11));
+  const auto& status_font = Font::get(FontFace::CondensedSemiBold, u(9));
+  const int x = content_.x + int(u(8));
   const int y = content_.y;
-  c.text(title, x, y + int(u(18)), "TEMPORARY SESSION", th.text);
-  c.text(body, x, y + int(u(33)), "Not saved with the project", th.text_secondary);
+  c.text(title, x, y + int(u(17)), "TEMPORARY SESSION", th.text);
+  c.text(body, x, y + int(u(30)), "Not saved with the project", th.text_secondary);
   const char* mode = engine_->session_mode() ? "PLAYBACK: SESSION" : "PLAYBACK: ARRANGEMENT";
-  c.text(body, content_.right() - u(12) - body.measure(mode), y + int(u(18)), mode, th.text);
-  const char* stop = "R1+START: STOP ALL";
-  c.text(body, content_.right() - u(12) - body.measure(stop), y + int(u(33)), stop, th.text_secondary);
+  c.text(body, content_.right() - u(8) - body.measure(mode), y + int(u(17)), mode, th.text);
+  const char* keys = "L2/R2: PAGES   R1+START: STOP ALL";
+  c.text(body, content_.right() - u(8) - body.measure(keys), y + int(u(30)), keys, th.text_secondary);
+  c.text(status_font, x, y + int(u(47)), "SCENE", th.text_secondary);
+
+  const auto states = engine_->session_states();
+  const auto fitted = [](std::string label, const Font& font, int width) {
+    while (!label.empty() && font.measure(label.c_str()) > width) label.pop_back();
+    return label;
+  };
+  const int inset = int(u(4));
   for (int col = 0; col < SessionGrid::kColumns; ++col) {
     const Rect heading = session_cell(0, col);
     const int track = session_grid_.track_index(project_, col);
-    const auto state = engine_->session_state(col);
-    std::string name = track >= 0 ? project_.tracks[track].name : "No track";
-    int tx = heading.x + int(u(8));
+    const auto state = states[col];
+    std::string name = std::to_string(col + 1);
+    int tx = heading.x + inset;
     if (track >= 0) {
-      c.fill(Rect{tx, y + int(u(48)), int(u(8)), int(u(8))}, track_colour(track));
-      tx += int(u(13));
+      name += " " + project_.tracks[track].name;
+      const int swatch = int(u(5));
+      c.fill(Rect{tx, y + int(u(43)), swatch, swatch}, track_colour(track));
+      tx += swatch + inset;
     }
-    while (name.size() > 1 && body.measure(name.c_str()) > heading.right() - tx - int(u(6))) name.pop_back();
-    c.text(body, tx, y + int(u(56)), name.c_str(), th.text);
+    name = fitted(name, body, heading.right() - tx - inset);
+    c.text(body, tx, y + int(u(48)), name.c_str(), th.text);
+
     for (int row = 0; row < SessionGrid::kScenes; ++row) {
       const Rect cell = session_cell(row, col);
       if (!col) {
-        const char* label = row == 0 ? "SCENE 1" : "SCENE 2";
-        c.text(body, x, body.baseline_in(cell.y, cell.h), label, th.text_secondary);
+        const auto label = std::to_string(row + 1);
+        c.text(body, x, body.baseline_in(cell.y, cell.h), label.c_str(),
+               row == session_row_ ? th.cursor : th.text_secondary);
       }
       const bool focus = row == session_row_ && col == session_column_;
       const bool active = state.active == row;
       const bool queued = state.queued == row;
-      const uint32_t id = session_grid_.columns[col].clips[row];
+      const auto& column = session_grid_.columns[col];
+      const uint32_t id = column.clips[row];
       const Clip* clip = id ? project_.find_clip(id) : nullptr;
-      const bool stop_cell = session_grid_.columns[col].stops[row];
-      c.fill(cell, focus ? th.cursor : th.text_secondary);
-      c.fill(Rect{cell.x + 2, cell.y + 2, cell.w - 4, cell.h - 4},
+      c.fill(cell, focus ? th.cursor : queued ? th.warning : th.text_secondary);
+      c.fill(Rect{cell.x + 1, cell.y + 1, cell.w - 2, cell.h - 2},
              active ? th.chip_active : th.header);
       const auto ink = active ? th.chip_active_text : th.text;
-      std::string label = clip ? (clip->name.empty() ? "Clip " + std::to_string(id) : clip->name)
-                               : (id ? "Missing clip" : stop_cell ? "STOP" : "Empty");
-      while (label.size() > 1 && title.measure(label.c_str()) > cell.w - u(16)) label.pop_back();
-      c.text(title, cell.x + u(8), title.baseline_in(cell.y, cell.h) - int(u(7)), label.c_str(), ink);
-      const char* sub = queued ? "QUEUED" : active && state.queued == SessionGrid::kScenes ? "STOP QUEUED" :
-          active ? "PLAYING" : focus ? "SELECTED" : "";
-      c.text(body, cell.x + u(8), body.baseline_in(cell.y, cell.h) + int(u(11)), sub, ink);
+      const auto label = fitted(clip ? (clip->name.empty() ? "Clip " + std::to_string(id) : clip->name)
+                                     : id ? "Missing" : column.stops[row] ? "STOP" : "--",
+                                cell_font, cell.w - 2 * inset);
+      const bool stop_queued = active && state.queued == SessionGrid::kScenes;
+      const char* sub = queued ? "QUEUED" : stop_queued ? "STOP NEXT" : active ? "PLAYING" : "";
+      const bool show_status = *sub && cell.h >= int(u(22));
+      const int label_height = show_status ? cell.h / 2 : cell.h;
+      c.text(cell_font, cell.x + inset, cell_font.baseline_in(cell.y, label_height), label.c_str(), ink);
+      if (show_status) {
+        const auto status = fitted(sub, status_font, cell.w - 2 * inset);
+        c.text(status_font, cell.x + inset,
+               status_font.baseline_in(cell.y + label_height, cell.h - label_height),
+               status.c_str(), ink);
+      }
     }
   }
 }

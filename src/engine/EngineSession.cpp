@@ -1,6 +1,7 @@
 #include "engine/Engine.h"
 
 #include <algorithm>
+#include <bitset>
 #include <cmath>
 
 namespace twill {
@@ -9,6 +10,14 @@ namespace {
 constexpr int kColumns = SessionGrid::kColumns;
 constexpr int kScenes = SessionGrid::kScenes;
 constexpr double kTickTolerance = 1e-8;
+constexpr int kBitsPerColumn = 8;
+static_assert(kColumns * kBitsPerColumn <= 64 && kScenes + 1 < 16,
+              "The atomic grid status stores one byte per track and four bits per state");
+
+Engine::SessionState unpack_session_state(uint64_t grid, int column) {
+  const auto packed = grid >> (kBitsPerColumn * column);
+  return {int(packed & 15u) - 1, int((packed >> 4) & 15u) - 1};
+}
 }
 
 uint64_t Engine::request_session(SessionRequest request) {
@@ -19,16 +28,23 @@ uint64_t Engine::request_session(SessionRequest request) {
 
 Engine::SessionState Engine::session_state(int column) const {
   if (column < 0 || column >= kColumns) return {};
-  const unsigned packed = session_columns_.load() >> (8 * column);
-  return {int(packed & 15u) - 1, int((packed >> 4) & 15u) - 1};
+  return unpack_session_state(session_columns_.load(), column);
+}
+
+std::array<Engine::SessionState, SessionGrid::kColumns> Engine::session_states() const {
+  std::array<SessionState, kColumns> states;
+  const uint64_t packed = session_columns_.load();
+  for (int column = 0; column < kColumns; ++column)
+    states[column] = unpack_session_state(packed, column);
+  return states;
 }
 
 void Engine::publish_session() {
-  unsigned packed = 0;
+  uint64_t packed = 0;
   for (int column = 0; column < kColumns; ++column) {
-    const unsigned active = unsigned(session_runs_[column].scene + 1);
-    const unsigned queued = unsigned(session_pending_[column].scene + 1);
-    packed |= (active | (queued << 4)) << (8 * column);
+    const uint64_t active = uint64_t(session_runs_[column].scene + 1);
+    const uint64_t queued = uint64_t(session_pending_[column].scene + 1);
+    packed |= (active | (queued << 4)) << (kBitsPerColumn * column);
   }
   session_columns_.store(packed);
 }
@@ -149,20 +165,21 @@ void Engine::apply_session(const SessionRequest& request, uint64_t sequence) {
 
 bool Engine::session_cc_conflict(const std::array<int, kColumns>& rows) const {
   const auto& grid = snap_->session;
-  const auto controllers = [&](int col) {
+  std::bitset<16 * 128> previous_tracks;
+  for (int col = 0; col < kColumns; ++col) {
     const int row = rows[col];
-    return row >= 0 && row < kScenes ? grid.columns[col].slots[row].cc : uint8_t(0);
-  };
-  const uint8_t left = controllers(0), right = controllers(1);
-  if (!left || !right) return false;
-  const auto& a = snap_->tracks[grid.columns[0].render_index];
-  const auto& b = snap_->tracks[grid.columns[1].render_index];
-  if (a.instrument != InstrumentType::MidiOut || b.instrument != InstrumentType::MidiOut ||
-      (a.midi_channel & 15) != (b.midi_channel & 15)) return false;
-  for (int i = 0; i < 2; ++i)
-    for (int j = 0; j < 2; ++j)
-      if ((left & (1 << i)) && (right & (1 << j)) && (a.midi_cc[i] & 127) == (b.midi_cc[j] & 127))
-        return true;
+    const auto& column = grid.columns[col];
+    if (row < 0 || row >= kScenes || column.render_index < 0) continue;
+    const auto& track = snap_->tracks[column.render_index];
+    const uint8_t cc = column.slots[row].cc;
+    if (!cc || track.instrument != InstrumentType::MidiOut) continue;
+    const int channel = (track.midi_channel & 15) * 128;
+    for (int i = 0; i < 2; ++i)
+      if ((cc & (1 << i)) && previous_tracks.test(channel + (track.midi_cc[i] & 127))) return true;
+    // CC A and B may intentionally target the same controller within one track.
+    for (int i = 0; i < 2; ++i)
+      if (cc & (1 << i)) previous_tracks.set(channel + (track.midi_cc[i] & 127));
+  }
   return false;
 }
 
