@@ -608,11 +608,12 @@ void InstrumentView::open_browser(std::function<void(const std::string&)> on_pic
   browse_ = what;
   // Start in the current sample's folder, else the app's samples folder.
   std::string dir = p.data_dir() + "samples/";
-  if (!start.empty()) {
+  const bool bundled = start.compare(0, 7, "assets/") == 0 && !app_.portable_project_name().empty();
+  if (!start.empty() && !bundled) {
     std::string full = start[0] == '/' ? start : p.data_dir() + start;
     dir = full.substr(0, full.find_last_of('/') + 1);
   }
-  std::string select = start.empty() ? std::string() : file_name(start);
+  std::string select = start.empty() || bundled ? std::string() : file_name(start);
   // A preset in a one-preset bundle is listed in the bundle's folder, as the bundle.
   if (what == Browse::Presets && is_bundle(dir)) {
     std::vector<Platform::DirEntry> inside;
@@ -709,15 +710,15 @@ void InstrumentView::browser_choose(int entry, bool preview) {
       on_pick_(path);  // loads, and says if it can't
       close_browser();
     }
-  } else if (preview) {
-    preview_ = app_.load_sample(path, &err);
-    app_.engine().preview(preview_.get());
-    if (!preview_) app_.message(err);
-  } else if (!app_.load_sample(path, &err)) {
-    app_.message(err);
   } else {
-    on_pick_(path);
-    close_browser();
+    std::string logical;
+    auto chosen = app_.pick_sample_source(path, logical, err, !preview);
+    if (preview) {
+      preview_ = chosen;
+      app_.engine().preview(preview_.get());
+    }
+    if (!chosen) app_.message(err);
+    else if (!preview) { on_pick_(logical); close_browser(); }
   }
 }
 
@@ -2388,8 +2389,12 @@ void InstrumentView::recorder_keep() {
   // Into the track, as if picked in the browser: one undo step, which brings back the old sample.
   const int track = rec_track_, slot = rec_slot_;
   Track copy = app_.project().tracks[size_t(track)];
-  if (slot < 0) copy.sampler.sample = path;
-  else copy.sampler.kit[slot].sample = path;
+  std::string logical = path, error;
+  if (!app_.portable_project_name().empty() && !app_.pick_sample_source(path, logical, error)) {
+    app_.message("Take saved in Recorded, not added to project: " + error, 5); return;
+  }
+  if (slot < 0) copy.sampler.sample = logical;
+  else copy.sampler.kit[slot].sample = logical;
   app_.history().change_track(track, copy);
   close_recorder();
   app_.message("Kept " + name);

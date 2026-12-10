@@ -156,6 +156,9 @@ class Platform {
   virtual bool make_dir(const char* path) = 0;  // creates missing parent folders too
   virtual bool remove_file(const char* path) { (void)path; return false; }
   virtual std::string data_dir() const = 0;     // absolute, ends with '/'
+  // Borrowed FD of the V1A-selected, pinned data root, valid for this Platform's lifetime.
+  // PortableStore is control-side only. A path string is not authority; unsupported ports are -1.
+  virtual int portable_root_fd() const { return -1; }
 
   // MIDI: every connected device, merged; null if the platform has no MIDI.
   virtual MidiPort* midi() { return nullptr; }

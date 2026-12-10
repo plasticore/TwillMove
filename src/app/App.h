@@ -38,6 +38,8 @@ class InstrumentView;
 class MixerView;
 class PianoRollView;
 class PresetLoader;
+struct AppPortableJob;
+struct AppPortableState;
 
 // A list of settings shown in a panel on the right; up/down picks one, left/right changes it.
 struct InspectorField {
@@ -236,6 +238,14 @@ class App {
   // Project files, in projects/ in the data folder.
   bool save_project_file();
   bool load_project_file(const std::string& name);
+  // Portable actions are asynchronous; true means accepted. finish_portable() waits only on
+  // a control/test thread. A recovered generation must be saved to a new container.
+  bool save_portable_copy(const std::string& leaf);
+  bool open_portable_project(const std::string& leaf, bool previous = false);
+  bool portable_busy() const;
+  void cancel_portable_open();
+  void finish_portable();
+  std::string portable_project_name() const;
   void new_project();
   bool render_song_to_wav();
   // Each track that plays in the mix as its own 32-bit float WAV, with its share of the chorus,
@@ -250,6 +260,9 @@ class App {
   // loaded. One the project stops using is freed once the engine has let go of it (see
   // free_unused_samples()); using it again loads it again.
   std::shared_ptr<const SampleData> load_sample(const std::string& path, std::string* error = nullptr);
+  // Browser/recorder picks are explicit NEW source selections. A portable song binds them by
+  // content immediately, even if a previous version used the same global filename.
+  std::shared_ptr<const SampleData> pick_sample_source(const std::string& path, std::string& logical, std::string& error, bool keep = true);
   size_t loaded_samples() const { return samples_.size(); }
   size_t loaded_sample_bytes() const;
   size_t multisample_bytes(const std::string& preset) const;  // its samples' share of the memory
@@ -351,7 +364,19 @@ class App {
   // A panel's sheet, shadow and title; returns the y below the title's rule.
   int draw_panel_frame(Canvas& c, const char* title);
   void validate_open_clips();
-  void replace_project(Project p, const SessionFileLayout& saved = {});
+  void replace_project(Project p, const SessionFileLayout& saved = {}, const AppPortableJob* verified = nullptr);
+  SessionFileLayout current_file_layout();
+  void add_portable_fields(std::vector<InspectorField>& fields);
+  void open_portable_list();
+  void name_portable_copy();
+  bool begin_portable_save(const std::string& leaf, bool copy);
+  void pump_portable();
+  void accept_portable_open(const std::shared_ptr<AppPortableJob>& job);
+  void reset_resource_scope();
+  void install_portable_resources(const AppPortableJob& job);
+  std::string sample_key(const std::string& logical) const;
+  std::string scope_prefix() const;
+  std::shared_ptr<const SampleData> rehydrate_portable(const std::string& token, std::string& error);
   void install_song_grid(const SessionFileLayout& saved);
   std::vector<uint8_t> song_bytes();
   // Asks for a second press within a few seconds before discarding unsaved work.
@@ -400,6 +425,7 @@ class App {
   void draw_name_edit(Canvas& c);
 
   Platform& p_;
+  std::unique_ptr<AppPortableState> portable_;
   Theme theme_;
   Project project_;
   SessionGrid session_grid_;
@@ -629,6 +655,7 @@ class App {
   // Name editing (a character at a time, with the d-pad).
   bool name_edit_ = false;
   int name_track_ = -1;  // the track being named; -1: the song
+  bool name_portable_ = false;
   bool name_sound_ = false;  // naming a sound preset (or kit) of name_track_'s, to save it
   void load_sound_preset(int track, const Track& sound, const std::string& name);
   bool write_sound_preset(int track, const std::string& name);  // false: not saved (asked first)

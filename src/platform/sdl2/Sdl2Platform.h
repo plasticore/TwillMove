@@ -64,6 +64,9 @@ class Sdl2Platform : public Platform {
   bool make_dir(const char* path) override;
   bool remove_file(const char* path) override;
   std::string data_dir() const override { return storage_.root().empty() ? "" : storage_.root() + "/"; }
+#if (defined(__APPLE__) || defined(__linux__)) && !defined(__EMSCRIPTEN__) && !defined(TWILL_SNDSTATION)
+  int portable_root_fd() const override { return storage_.root_fd(); }
+#endif
   MidiPort* midi() override { return midi_.get(); }
   void keep_awake(bool on) override;
   PowerInfo power_info() override;

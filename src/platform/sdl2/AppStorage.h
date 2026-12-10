@@ -284,6 +284,7 @@ class AppStorage {
   }
 
   const std::string& root() const { return root_; }
+  int root_fd() const { return fd_.get(); }  // borrowed, never close or change its directory offset
 
   bool is_external_read(const char* name) const {
     if (!name || name[0] != '/' || !fd_) return false;

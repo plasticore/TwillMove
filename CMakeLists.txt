@@ -84,13 +84,16 @@ add_library(twill_core STATIC
   src/model/Session.cpp
   src/model/SongPlan.cpp
   src/model/SongExport.cpp
+  src/model/PortableProject.cpp
   src/model/ProjectFile.cpp
   src/model/Scale.cpp
   src/model/DsPreset.cpp
   src/model/Multisample.cpp
   src/model/SfzPreset.cpp
   src/platform/Midi.cpp
+  src/platform/PortableStore.cpp
   src/app/App.cpp
+  src/app/AppPortable.cpp
   src/app/AppSession.cpp
   src/app/AppArp.cpp
   src/app/AppSong.cpp

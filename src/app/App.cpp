@@ -1,4 +1,5 @@
 #include "app/App.h"
+#include "app/AppPortable.h"
 
 #include <algorithm>
 #include <cctype>
@@ -44,7 +45,7 @@ constexpr bool kLoadInBackground = true;
 }  // namespace
 
 App::App(Platform& platform, bool session_prototype)
-    : p_(platform), loader_(std::make_unique<PresetLoader>(platform, kLoadInBackground)),
+    : p_(platform), portable_(std::make_unique<AppPortableState>()), loader_(std::make_unique<PresetLoader>(platform, kLoadInBackground)),
 #if TWILL_PLUGINS
       session_prototype_(false) {
   (void)session_prototype;
@@ -61,8 +62,13 @@ bool App::start() {
   std::vector<uint8_t> bytes;
   SessionFileLayout saved;
   std::string error;
-  bool loaded = p_.read_file(kAutosaveName, bytes) &&
-                load_project(bytes.data(), bytes.size(), project_, error, &saved) && !project_.tracks.empty();
+  const bool had_autosave = p_.read_file(kAutosaveName, bytes);
+  bool loaded = had_autosave && load_project(bytes.data(), bytes.size(), project_, error, &saved) &&
+                !project_.tracks.empty() && !uses_portable_assets(project_);
+  // A demo selected after a damaged/detached file is not its replacement. Explicit New/Load
+  // or a successful named save re-enables normal autosave without destroying the original here.
+  if (loaded) portable_source_supported(bytes, portable_->import_block);
+  portable_->protect_autosave = had_autosave && (!loaded || !portable_->import_block.empty());
   if (!loaded) {
     if (!error.empty()) p_.log("autosave not loaded: %s", error.c_str());
     project_ = make_demo_song();
@@ -144,6 +150,8 @@ std::string App::audio_buffer_text() const {
 }
 
 void App::stop() {
+  cancel_portable_open();
+  finish_portable();  // a requested save isn't abandoned on shutdown
   clear_arp();
   leave_performance(true);
   release_midi_inputs();
@@ -274,8 +282,22 @@ void App::switch_view(View v, bool transfer_arp) {
 }
 
 std::shared_ptr<const SampleData> App::load_sample(const std::string& path, std::string* error) {
-  auto it = samples_.find(path);
+  // A browser preview can temporarily own PCM without authorizing that token for this project.
+  if (reserved_asset(path) && !portable_->origins.count(path) && !portable_->imports.count(path)) {
+    if (error) *error = "Asset is not in the active project";
+    return {};
+  }
+  const auto key = sample_key(path);
+  auto it = samples_.find(key);
   if (it != samples_.end()) return it->second;
+  const auto alias = portable_->aliases.find(path);
+  if (reserved_asset(path) || alias != portable_->aliases.end()) {
+    std::string why;
+    auto sample = rehydrate_portable(alias == portable_->aliases.end() ? path : alias->second, why);
+    if (sample) samples_.emplace(key, sample);
+    else if (error) *error = why;
+    return sample;  // even a missing or malformed token is never opened as an ordinary path
+  }
   auto failed = sample_errors_.find(path);
   if (failed != sample_errors_.end()) {
     if (error) *error = failed->second;
@@ -291,7 +313,7 @@ std::shared_ptr<const SampleData> App::load_sample(const std::string& path, std:
     if (error) *error = err;
     return nullptr;
   }
-  samples_[path] = s;
+  samples_[key] = s;
   return s;
 }
 
@@ -323,12 +345,12 @@ const Multisample* App::load_multisample(const std::string& path, std::string* e
 }
 
 bool App::multisample_loading(const std::string& path) const {
-  if (!loader_->idle() && loader_->path() == path) return true;
+  if (!loader_->idle() && portable_->loader_scope == portable_->scope && loader_->path() == path) return true;
   return std::find(load_queue_.begin(), load_queue_.end(), path) != load_queue_.end();
 }
 
 bool App::loading_status(std::string& name, int& done, int& total) const {
-  if (loader_->idle()) return false;
+  if (loader_->idle() || portable_->loader_scope != portable_->scope) return false;
   const std::string& path = loader_->path();
   name = path.substr(path.find_last_of('/') + 1);
   name = name.substr(0, name.find_last_of('.'));
@@ -341,7 +363,10 @@ void App::pump_loads() {
   for (;;) {
     PresetLoader::Result r;
     if (loader_->take(r)) {
-      for (auto& s : r.samples) samples_.emplace(s.first, s.second);
+      if (portable_->loader_scope != portable_->scope) continue;  // result belongs to a previous song
+      for (auto& s : r.samples)
+        if (!reserved_asset(s.first) && !portable_->aliases.count(s.first))
+          samples_.emplace(sample_key(s.first), s.second);
       for (auto& e : r.sample_errors) sample_errors_[e.first] = e.second;
       if (r.preset) {
         multisamples_[r.path] = r.preset;
@@ -367,7 +392,13 @@ void App::pump_loads() {
     PresetLoader::Job job;
     job.path = load_queue_.front();
     load_queue_.pop_front();
-    job.have = samples_;
+    portable_->loader_scope = portable_->scope;
+    const auto prefix = scope_prefix();
+    for (const auto& entry : samples_) {
+      if (entry.first.compare(0, prefix.size(), prefix) != 0) continue;
+      const auto logical = entry.first.substr(prefix.size());
+      if (!reserved_asset(logical)) job.have.emplace(logical, entry.second);
+    }
     if (const size_t budget = p_.sample_budget()) {
       const size_t used = loaded_sample_bytes();
       job.budget = used < budget ? budget - used : 1;
@@ -386,6 +417,7 @@ void App::finish_loading() {
 }
 
 void App::pick_multisample(int track, const std::string& path) {
+  if (!portable_->leaf.empty()) { show_notice("Preset not loaded", "External Multi presets are not portable."); return; }
   retry_multisample(path);
   pick_ = Pick{track, path};
   if (const Multisample* m = load_multisample(path)) {
@@ -445,7 +477,7 @@ size_t App::multisample_bytes(const std::string& preset) const {
   size_t n = 0;
   for (const Zone& z : m->second->zones) {
     if (!seen.insert(z.sample).second) continue;
-    auto s = samples_.find(z.sample);
+    auto s = samples_.find(sample_key(z.sample));
     if (s != samples_.end()) n += s->second->bytes();
   }
   return n;
@@ -468,14 +500,14 @@ void App::free_unused_samples() {
   // A multisample's samples count as named by the tracks that use its preset.
   auto used = [&](const std::string& path) {
     for (const Track& t : project_.tracks) {
-      if (t.sampler.sample == path) return true;
+      if (!t.sampler.sample.empty() && sample_key(t.sampler.sample) == path) return true;
       for (const KitSlot& k : t.sampler.kit)
-        if (k.sample == path) return true;
+        if (!k.sample.empty() && sample_key(k.sample) == path) return true;
       if (!t.sampler.preset.empty()) {
         auto m = multisamples_.find(t.sampler.preset);
         if (m != multisamples_.end())
           for (const Zone& z : m->second->zones)
-            if (z.sample == path) return true;
+            if (sample_key(z.sample) == path) return true;
       }
     }
     return false;
@@ -585,6 +617,7 @@ void App::open_sound_presets(int track) {
                         message(error.empty() ? "Couldn't read " + path : "Couldn't load: " + error);
                         return;
                       }
+                      if (uses_portable_assets(t)) { message("This global preset contains detached project assets"); return; }
                       load_sound_preset(track, t, name);
                     }});
   }
@@ -597,6 +630,25 @@ void App::load_sound_preset(int track, const Track& sound, const std::string& na
   if (track < 0 || track >= int(project_.tracks.size())) return;
   Track t = project_.tracks[size_t(track)];
   copy_sound(sound, t);
+  if (!portable_->leaf.empty()) {
+    if ((t.instrument == InstrumentType::Sampler && t.sampler.mode == SamplerMode::Multi) || !t.sampler.preset.empty()) {
+      show_notice("Preset not loaded", "Multi presets with outside dependencies cannot be added to a portable project."); return;
+    }
+    // An explicitly picked global preset means its current files, not same-name aliases from
+    // an earlier legacy conversion. Validate every slot (including inactive ones) before edit.
+    std::map<std::string, std::string> bound;
+    std::string error;
+    auto take = [&](std::string& path) {
+      if (path.empty()) return true;
+      auto known = bound.find(path);
+      if (known != bound.end()) { path = known->second; return true; }
+      std::string token;
+      if (!pick_sample_source(path, token, error)) return false;
+      bound.emplace(path, token); path = std::move(token); return true;
+    };
+    if (!take(t.sampler.sample)) { show_notice("Preset not loaded", error); return; }
+    for (auto& slot : t.sampler.kit) if (!take(slot.sample)) { show_notice("Preset not loaded", error); return; }
+  }
   if (default_track_name(t.name)) t.name = name;  // a name chosen for the track stays
   if (!(t == project_.tracks[size_t(track)])) history_.change_track(track, t);
   message("Loaded \"" + name + "\"");
@@ -616,6 +668,12 @@ void App::save_sound_preset(int track) {
 
 bool App::write_sound_preset(int track, const std::string& name) {
   const Track& t = project_.tracks[size_t(track)];
+  // Global .twillsound/.twillkit files have no portable-root authority. An alias still
+  // looks like a legacy path after Save as, but may now exist only in the portable container.
+  auto bound = [&](const std::string& path) { return reserved_asset(path) || portable_->aliases.count(path); };
+  bool attached = bound(t.sampler.sample) || bound(t.sampler.preset);
+  for (const auto& k : t.sampler.kit) attached |= bound(k.sample);
+  if (attached) { message("This sound uses project assets. Save it with the portable project.", 5); return false; }
   const bool kit = is_kit(t);
   const char* folder = kit ? kKitsFolder : kSoundsFolder;
   const std::string path = std::string(folder) + "/" + file_safe(name) + (kit ? ".twillkit" : ".twillsound");
@@ -782,9 +840,11 @@ void App::add_song_fields(std::vector<InspectorField>& fields) {
                       }
                       open_inspector("Load a project", std::move(list));
                     }});
-  fields.push_back({"Save", [] { return std::string("press A"); }, nullptr, [this] {
-                      if (save_project_file()) message("Saved \"" + project_.name + "\"");
+  fields.push_back({"Save", [this] { return portable_->leaf.empty() ? std::string("press A") : portable_->leaf; }, nullptr, [this] {
+                      if (!portable_->leaf.empty()) begin_portable_save(portable_->leaf, false);
+                      else if (save_project_file()) message("Saved \"" + project_.name + "\"");
                     }});
+  add_portable_fields(fields);
 }
 
 // Getting the music out: the song, or each track, as WAV files.
@@ -837,6 +897,7 @@ void App::add_midi_fields(std::vector<InspectorField>& fields) {
 }
 
 bool App::has_unsaved_changes() {
+  if (!portable_->leaf.empty()) return portable_->uncertain || song_bytes() != portable_->saved_song;
   std::vector<uint8_t> on_disk;
   const std::string path = std::string(kProjectsFolder) + "/" + file_safe(project_.name) + ".twill";
   if (!p_.read_file(path.c_str(), on_disk)) return true;
@@ -870,6 +931,12 @@ bool App::confirm_twice(const char* what, const std::string& prompt) {
 }
 
 bool App::save_project_file() {
+  if (!portable_->leaf.empty()) {  // synchronous control API; the Project menu uses the async form
+    if (!begin_portable_save(portable_->leaf, false)) return false;
+    finish_portable();
+    return portable_->last_saved;
+  }
+  if (uses_portable_assets(project_)) { message("Detached project assets cannot be written to a legacy file"); return false; }
   p_.make_dir(kProjectsFolder);
 #if TWILL_PLUGINS
   capture_plugin_states();
@@ -884,15 +951,20 @@ bool App::save_project_file() {
     message("Couldn't save " + path);
     return false;
   }
+  portable_->protect_autosave = false;
   return true;
 }
 
-std::vector<uint8_t> App::song_bytes() {
-  if (!session_prototype_ && !file_had_session_) return save_project(project_);
+SessionFileLayout App::current_file_layout() {
+  if (!session_prototype_ && !file_had_session_) return {};
   session_grid_.refresh(project_, p_.max_tracks());
   auto layout = session_grid_.file_layout(project_);
   layout.present |= file_had_session_;
-  return save_project(project_, &layout);
+  return layout;
+}
+std::vector<uint8_t> App::song_bytes() {
+  const auto layout = current_file_layout();
+  return save_project(project_, session_prototype_ || file_had_session_ ? &layout : nullptr);
 }
 
 void App::install_song_grid(const SessionFileLayout& saved) {
@@ -904,11 +976,12 @@ void App::install_song_grid(const SessionFileLayout& saved) {
   }
 }
 
-void App::replace_project(Project p, const SessionFileLayout& saved) {
+void App::replace_project(Project p, const SessionFileLayout& saved, const AppPortableJob* verified) {
   clear_arp();
   song_open_ = false;
   song_cursor_ = song_scroll_ = 0;
-  if (song_name_entry_ >= 0) { song_name_entry_ = -1; name_edit_ = false; }
+  song_name_entry_ = -1;
+  name_portable_ = name_edit_ = name_sound_ = false;
   song_start_request_ = 0;
   leave_performance(false);  // never write a pending gesture into a replacement project
   if (session_roll()) show(View::Session);
@@ -918,6 +991,8 @@ void App::replace_project(Project p, const SessionFileLayout& saved) {
 #if TWILL_PLUGINS
   retire_plugins();  // its slots name other plugins in the new song
 #endif
+  reset_resource_scope();
+  if (verified) install_portable_resources(*verified);
   project_ = std::move(p);
   clip_clipboard_.reset();
   install_song_grid(saved);
@@ -939,7 +1014,9 @@ bool App::load_project_file(const std::string& name) {
     message(error.empty() ? "Couldn't read " + path : "Couldn't load: " + error);
     return false;
   }
+  if (uses_portable_assets(p)) { show_notice("Project not opened", "Detached asset references require Open portable."); return false; }
   replace_project(std::move(p), saved);
+  portable_source_supported(bytes, portable_->import_block);
   return true;
 }
 
@@ -1263,7 +1340,9 @@ void App::handle_name_edit() {
       std::string name = name_draft_;
       while (!name.empty() && name.back() == ' ') name.pop_back();
       while (!name.empty() && name.front() == ' ') name.erase(name.begin());
-      if (song_name_entry_ >= 0) {
+      if (name_portable_) {
+        if (!save_portable_copy(name)) { invalidate_all(); return; }
+      } else if (song_name_entry_ >= 0) {
         if (song_selection_current(song_name_revision_, song_name_epoch_) &&
             song_name_entry_ < int(session_grid_.song.size())) {
           auto sections = session_grid_.song;
@@ -1289,6 +1368,7 @@ void App::handle_name_edit() {
       }
     }
     name_edit_ = false;
+    name_portable_ = false;
     song_name_entry_ = -1;
     if (track && !name_sound_) arrangement_->open_track_settings(name_track_, 0);  // back to the panel, on the Name row
     name_sound_ = false;
@@ -1339,7 +1419,7 @@ void App::draw_name_edit(Canvas& c) {
   const Rect r = inspector_rect_;
   const bool track = name_track_ >= 0;
   const bool kit = name_sound_ && name_track_ < int(project_.tracks.size()) && is_kit(project_.tracks[size_t(name_track_)]);
-  draw_panel_frame(c, song_name_entry_ >= 0 ? "SECTION NAME" : name_sound_ ? (kit ? "SAVE THE KIT AS" : "SAVE THE SOUND PRESET AS") : track ? "TRACK NAME" : "PROJECT NAME");
+  draw_panel_frame(c, name_portable_ ? "SAVE PORTABLE COPY AS" : song_name_entry_ >= 0 ? "SECTION NAME" : name_sound_ ? (kit ? "SAVE THE KIT AS" : "SAVE THE SOUND PRESET AS") : track ? "TRACK NAME" : "PROJECT NAME");
   const Font& f = Font::get(FontFace::Regular, u(kPanelText));
   const Font& big = Font::get(FontFace::SemiBold, u(20));
   const Font& faint = Font::get(FontFace::Regular, u(14));
@@ -1610,6 +1690,7 @@ void App::select_inspector_row(int row) {
 }
 
 void App::close_inspector() {
+  if (!inspector_fields_.empty() && inspector_title_ == "Checking portable project") cancel_portable_open();
   session_route_panel_ = false;
   menu_panel_ = false;
   if (inspector_fields_.empty()) return;
@@ -1793,7 +1874,7 @@ void App::sync_engine() {
   const uint64_t next = snapshot_counter_ + 1;
   auto snapshot = build_snapshot(project_, p_.max_tracks(), next,
                                  [this](const std::string& path) {
-                                   unused_samples_.erase(path);
+                                   unused_samples_.erase(sample_key(path));
                                    return load_sample(path).get();
                                  },
                                  [this](const std::string& path) { return load_multisample(path); }
@@ -1812,6 +1893,8 @@ void App::sync_engine() {
 }
 
 void App::autosave(bool force) {
+  // Portable edits are manual. Do not race a conversion or write tokenized data to a global file.
+  if (!portable_->leaf.empty() || portable_->protect_autosave || portable_busy() || uses_portable_assets(project_)) return;
 #if TWILL_PLUGINS
   if (history_.revision() == saved_revision_ && !plugin_dirty_) return;
 #else
@@ -1857,6 +1940,7 @@ bool App::frame(const InputState& state, Canvas& canvas) {
     if (inspector_open() && inspector_live_) invalidate(inspector_rect_);
   }
 
+  pump_portable();
   pump_loads();
   // While a preset loads: its progress in the hint bar, a few times a second.
   if (!loader_->idle() && now - load_redraw_us_ >= 150000) {
@@ -1867,7 +1951,18 @@ bool App::frame(const InputState& state, Canvas& canvas) {
   // Who has the buttons this frame: the quit menu (where Menu is for quitting), a plugin's screen,
   // or the app. The rest of the frame goes on as ever.
   bool app_has_buttons = false;
-  if (p_.menu_quits() && input_.pressed(kMenu)) {
+  if (portable_->quit_pending) {
+    quit_ = false;  // repeated OS quit events must not select "discard"
+    const bool discard = input_.pressed(kX);
+    const bool save = input_.pressed(kA), cancel = input_.pressed(kB);
+    if (discard || save || cancel) {
+      portable_->quit_pending = false;
+      notice_title_.clear(); notice_text_.clear(); input_.consume_held(); invalidate_all();
+      if (discard) portable_->allow_quit = quit_ = true;
+      else if (save && save_project_file() && !has_unsaved_changes())
+        portable_->allow_quit = quit_ = true;
+    }
+  } else if (p_.menu_quits() && input_.pressed(kMenu)) {
     if (quit_menu_) close_quit_menu();
     else open_quit_menu();
   } else if (quit_menu_) {
@@ -1946,6 +2041,18 @@ bool App::frame(const InputState& state, Canvas& canvas) {
   }
   update_arp();
   handle_midi(state.input_discontinuity || state.quit_requested);
+  if (quit_ && !portable_->allow_quit) {
+    if (portable_busy()) {
+      quit_ = false; message("Portable operation in progress. Quit again when it finishes.", 4);
+    } else if (!portable_->leaf.empty() && has_unsaved_changes()) {
+      quit_ = false;
+      if (quit_menu_) close_quit_menu();
+      leave_performance(true);
+      portable_->quit_pending = true;
+      show_notice("Unsaved portable project", "A: Save then quit. B: Keep editing. X: Discard changes and quit.");
+      input_.consume_held();
+    }
+  }
   // Playing music, or played on a MIDI keyboard in the last five minutes: no dimming or sleeping.
   const bool awake = engine_->playing() || (last_midi_in_us_ && p_.micros() - last_midi_in_us_ < 300000000ull);
   if (awake != awake_) {
@@ -2366,7 +2473,9 @@ void App::draw_hint_bar(Canvas& c) {
   const float sp = u(0.4f);
 
   std::vector<Hint> hints;
-  if (notice_open()) {
+  if (portable_->quit_pending) {
+    hints = {{"A", "save and quit"}, {"B", "keep editing"}, {"X", "discard and quit"}};
+  } else if (notice_open()) {
     hints = {{"A", "OK"}};
   } else if (song_open_ && name_edit_) {
     hints = {{"A", "save name"}, {"B", "cancel"}, {"X", "part names"}};
