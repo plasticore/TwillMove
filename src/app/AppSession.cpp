@@ -23,6 +23,12 @@ bool App::session_locked() const {
 }
 
 bool App::send_session(Engine::SessionAction action, bool immediate, bool cancel_cue) {
+  // Scene launch also works when the cursor is on an unbound track column.
+  return send_session_at({session_grid_.epoch, session_grid_.scenes[session_row_],
+                           session_grid_.columns[session_column_].track}, action, immediate, cancel_cue);
+}
+
+bool App::send_session_at(SessionSlotKey target, Engine::SessionAction action, bool immediate, bool cancel_cue) {
   if (!audio_ok_) {
     message("Session audio callback unavailable", 3);
     return false;
@@ -32,9 +38,8 @@ bool App::send_session(Engine::SessionAction action, bool immediate, bool cancel
     message("Waiting for the audio snapshot", 2);
     return false;
   }
-  const uint64_t sequence = engine_->request_session({action, session_grid_.epoch, snapshot_counter_,
-      session_grid_.generation, session_grid_.columns[session_column_].track, session_grid_.scenes[session_row_],
-      immediate, cancel_cue});
+  const uint64_t sequence = engine_->request_session({action, target.epoch, snapshot_counter_,
+      session_grid_.generation, target.track, target.scene, immediate, cancel_cue});
   if (sequence) session_request_ = sequence;
   else message("Audio queue full", 3);
   invalidate(content_);
@@ -46,28 +51,42 @@ void App::handle_session() {
   const auto& input = input_;
   const bool shift = input.held(kR);
   if (input.pressed(kStart)) {
+    session_launch_press_ = {};
     if (shift) engine_->stop();
     else send_session(Action::LaunchScene);
     return;
   }
-  if (input.pressed(kL)) {
-    if (shift) send_session(Action::StopTrack);  // track mute at the next bar, not a transport stop
-    else send_session(Action::LaunchSlot, false, true);
+  if (input.held(kL) && input.pressed(kY)) {
+    session_launch_press_ = {};
+    open_performance(session_grid_.slot_key(session_row_, session_column_));
+    return;
+  }
+  if (input.held(kL | kR) && input.pressed(kL | kR)) {
+    session_launch_press_ = {};
+    send_session(Action::StopTrack);  // track mute at the next bar, not a transport stop
     return;
   }
   if (shift && input.pressed(kR2)) {
+    session_launch_press_ = {};
     send_session(Action::LaunchSlot, true);
     return;
   }
-
-  const int row_step = int(input.pressed_or_repeat(kDown)) - int(input.pressed_or_repeat(kUp));
-  const int col_step = int(input.pressed_or_repeat(kRight)) - int(input.pressed_or_repeat(kLeft));
-  if (row_step || col_step) {
-    session_row_ = std::clamp(session_row_ + row_step, 0, SessionGrid::kScenes - 1);
-    session_column_ = std::clamp(session_column_ + col_step, 0, SessionGrid::kColumns - 1);
-    invalidate(content_);
+  if (input.pressed(kL)) {
+    session_launch_press_ = session_grid_.slot_key(session_row_, session_column_);
+    return;  // L1 must not launch until we know this is not a keyboard shortcut
   }
+  if (input.released(kL)) {
+    const auto target = session_launch_press_;
+    session_launch_press_ = {};
+    if (target.epoch) {
+      if (session_grid_.slot(target)) send_session_at(target, Action::LaunchSlot, false, true);
+      return;
+    }
+  }
+  if (input.held(kL)) return;
 
+  move_session_cursor(int(input.pressed_or_repeat(kDown)) - int(input.pressed_or_repeat(kUp)),
+                      int(input.pressed_or_repeat(kRight)) - int(input.pressed_or_repeat(kLeft)));
   const auto key = session_grid_.slot_key(session_row_, session_column_);
   const auto slot = session_grid_.slot(key);
   if (!slot) return;
@@ -90,6 +109,13 @@ void App::handle_session() {
       open_session_editor(key);
     else message("Could not create the Session clip", 3);
   }
+}
+
+void App::move_session_cursor(int rows, int columns) {
+  if (!rows && !columns) return;
+  session_row_ = std::clamp(session_row_ + rows, 0, SessionGrid::kScenes - 1);
+  session_column_ = std::clamp(session_column_ + columns, 0, SessionGrid::kColumns - 1);
+  invalidate(content_);
 }
 
 bool App::edit_session_cell_allowed() {
@@ -194,12 +220,17 @@ void App::open_session_cell_menu() {
       close_inspector();  // keep this view and the current transport position
   };
   std::vector<InspectorField> items;
+  const auto add_keyboard = [&] {
+    items.push_back({"Performance keyboard", [] { return std::string("8 pads"); }, nullptr,
+                     [this, key] { open_performance(key); }});
+  };
   const bool playing = engine_->playing();
   if (playing || session_locked()) {
     items.push_back({"Return track to Arrangement", [] { return std::string(); }, nullptr, back_to_arrangement});
     items.push_back({"Mute track (STOP)", [] { return std::string(); }, nullptr, [this, key] {
       if (focus_session_slot(key) && send_session(Engine::SessionAction::StopTrack)) close_inspector();
     }});
+    add_keyboard();
     open_inspector("Track " + std::to_string(session_column_ + 1) + " routing", std::move(items),
                    "Next bar while playing. Other tracks keep their source.");
     session_route_panel_ = true;
@@ -230,6 +261,7 @@ void App::open_session_cell_menu() {
       if (edit_session_cell_allowed() && history_.set_session_slot(key, {})) close_inspector();
     }});
   }
+  add_keyboard();  // keep Return all last for Browse's wrap-up shortcut
   if (engine_->session_mode()) {
     items.push_back({"Return track to Arrangement", [] { return std::string(); }, nullptr, back_to_arrangement});
     items.push_back({"Return all to Arrangement", [] { return std::string(); }, nullptr,
@@ -296,6 +328,12 @@ void App::pointer_session(const Gesture& g) {
         session_row_ = row;
         session_column_ = col;
         invalidate(content_);
+        session_launch_press_ = {};
+        if (performance_open()) {
+          if (performance_.control && g.button == 1 && g.taps >= 2)
+            set_performance_focus(session_grid_.slot_key(row, col));
+          return;  // performance Control never edits Clips or invokes the Browse menu
+        }
         if (g.button == 2 || (g.taps >= 2 && (engine_->playing() || session_locked()))) {
           open_session_cell_menu();
         } else if (g.taps >= 2 && edit_session_cell_allowed()) {
@@ -317,11 +355,13 @@ void App::draw_session(Canvas& c) {
   const auto& status_font = Font::get(FontFace::CondensedSemiBold, u(9));
   const int x = content_.x + int(u(8));
   const int y = content_.y;
-  c.text(title, x, y + int(u(17)), "SESSION", th.text);
-  c.text(body, x, y + int(u(30)), "X: TRACK / CLIP MENU", th.text_secondary);
+  const bool control = performance_open() && performance_.control;
+  c.text(title, x, y + int(u(17)), control ? "PERFORMANCE / CONTROL" : "SESSION", th.text);
+  c.text(body, x, y + int(u(30)), control ? "DPAD: SELECT   A: SET TARGET   B: PADS" : "X: TRACK / CLIP MENU",
+         th.text_secondary);
   const char* mode = engine_->playing() ? "TRANSPORT: PLAYING" : "TRANSPORT: STOPPED";
   c.text(body, content_.right() - u(8) - body.measure(mode), y + int(u(17)), mode, th.text);
-  const char* keys = "R1+X: CLIP   R1+START: STOP ALL";
+  const char* keys = control ? "L1+A: REC ARM   R2: LAUNCH" : "L1+Y: PLAY PADS   R1+START: STOP ALL";
   c.text(body, content_.right() - u(8) - body.measure(keys), y + int(u(30)), keys, th.text_secondary);
   c.text(status_font, x, y + int(u(47)), "SCENE", th.text_secondary);
 
@@ -361,12 +401,14 @@ void App::draw_session(Canvas& c) {
                row == session_row_ ? th.cursor : th.text_secondary);
       }
       const bool focus = row == session_row_ && col == session_column_;
+      const bool target = control && session_grid_.scenes[row] == performance_.focus.scene &&
+                          session_grid_.columns[col].track == performance_.focus.track;
       const bool active = state.active == row;
       const bool queued = state.queued == row;
       const auto& column = session_grid_.columns[col];
       const uint32_t id = column.clips[row];
       const Clip* clip = id ? project_.find_clip(id) : nullptr;
-      c.fill(cell, focus ? th.cursor : queued ? th.warning : th.text_secondary);
+      c.fill(cell, focus ? th.cursor : target ? th.note : queued ? th.warning : th.text_secondary);
       c.fill(Rect{cell.x + 1, cell.y + 1, cell.w - 2, cell.h - 2},
              active ? th.chip_active : th.header);
       const auto ink = active ? th.chip_active_text : th.text;
@@ -376,7 +418,7 @@ void App::draw_session(Canvas& c) {
       const bool stop_queued = active && state.queued == SessionGrid::kScenes;
       const bool return_queued = active && state.queued == SessionGrid::kScenes + 1;
       const char* sub = queued ? "QUEUED" : stop_queued ? "STOP NEXT" : return_queued ? "ARR NEXT" :
-                        active ? "PLAYING" : "";
+                        target ? (active ? "TARGET / PLAYING" : "TARGET") : active ? "PLAYING" : "";
       const bool show_status = *sub && cell.h >= int(u(22));
       const int label_height = show_status ? cell.h / 2 : cell.h;
       c.text(cell_font, cell.x + inset, cell_font.baseline_in(cell.y, label_height), label.c_str(), ink);

@@ -59,6 +59,12 @@ class Engine {
     int queued = -1;  // kScenes = STOP; kScenes + 1 = hand back to Arrangement
     bool muted = false;  // when not muted and no active Session clip, Arrangement owns the track
   };
+  struct SessionCaptureStamp {
+    uint64_t epoch = 0, scene = 0, track = 0, run = 0;
+    ClipId clip = 0;
+    Tick local = 0, length = 0;
+    int64_t elapsed = 0;  // whole ticks since this launch; unlike local, never wraps at the clip end
+  };
   struct SessionEvent {
     enum Kind { Switch, On, Off, Lane, Parameter, Control } kind;
     uint64_t epoch, version, sequence, track, run, sample, occurrence;
@@ -105,7 +111,13 @@ class Engine {
   static uint64_t reply_sequence(uint64_t reply) { return reply >> 8; }
   SessionState session_state(int column) const;
   std::array<SessionState, SessionGrid::kColumns> session_states() const;
+  // Most recent audible scheduler grid of a Session COLUMN (not a project track index).
+  // A zero run means no recordable source: stopped, muted, Arrangement-owned, or a concurrent
+  // handover. Compare the held identities/run/length at release before writing a shared clip.
+  SessionCaptureStamp session_capture(int column) const;
   void stop();                                       // stops and silences
+  // Counts applied stops, including Stop followed immediately by Play between two UI frames.
+  uint64_t stop_generation() const { return stop_generation_.load(std::memory_order_acquire); }
   void locate(Tick position);
   // Plays at this tempo instead of the project's (following an external MIDI clock); 0 goes back.
   void set_tempo_override(double bpm);
@@ -145,10 +157,15 @@ class Engine {
   // A note played live (a MIDI keyboard): velocity 0 releases it. On MIDI Out tracks it goes
   // straight out.
   void live_note(int track, uint8_t pitch, uint8_t velocity);
-  // External input owns a UI-assigned slot until its release. The Off follows
-  // that owner even if the track selection or its routing has since changed.
-  static constexpr size_t kLiveInputSlots = 128;
-  void live_input(size_t slot, int track, uint8_t pitch, uint8_t velocity);
+  // External MIDI and the eight performance keys use disjoint stable owner slots. The Off
+  // follows the owner even after track/routing changes. Pass target on a performance On to
+  // address its stable epoch/track (the scene is ignored). False means the On was not queued;
+  // a valid Off has a bounded fallback even when the normal command queue is full.
+  static constexpr size_t kExternalInputSlots = 128;
+  static constexpr size_t kLiveInputSlots = kExternalInputSlots;  // existing external allocator
+  static constexpr size_t kPerformanceInputStart = kExternalInputSlots;
+  static constexpr size_t kPerformanceInputCount = 8;
+  bool live_input(size_t slot, int track, uint8_t pitch, uint8_t velocity, SessionSlotKey target = {});
   // MIDI the engine wants sent (MIDI Out tracks), oldest first. UI thread.
   // MIDI out, stamped with the sample it belongs to (the engine's clock), oldest first. Each callback
   // also adds an anchor: the sample it started at and the time it ran (steady clock, microseconds),
@@ -307,12 +324,13 @@ class Engine {
   void release(Voice& v, uint64_t trace_sample = 0);
   void release_all();
   void drain_commands();
-  void queue_command(Command cmd);
+  bool queue_command(Command cmd);
   void apply_ordered_command(const Command& cmd);
   static constexpr size_t kMidiPitches = 128;
   static constexpr size_t kTrackLiveKeys = kMaxTracks * kMidiPitches;
-  static constexpr size_t kLiveKeys = kTrackLiveKeys + kLiveInputSlots;
-  void release_live(int owner);
+  static constexpr size_t kInputSlots = kPerformanceInputStart + kPerformanceInputCount;
+  static constexpr size_t kLiveKeys = kTrackLiveKeys + kInputSlots;
+  void release_live(int owner, bool stop_one_shots = false);
   static constexpr size_t live_key(int track, uint8_t pitch) {
     return size_t(track) * kMidiPitches + pitch;
   }
@@ -346,6 +364,7 @@ class Engine {
   uint64_t command_sequence_ = 0;  // UI producer only
   SpscQueue<MidiEvent, 1024> midi_out_;
   std::atomic<bool> playing_{false};
+  std::atomic<uint64_t> stop_generation_{0};
   std::atomic<Tick> position_{0};
   std::atomic<uint64_t> revision_{0};
   std::atomic<uint64_t> callbacks_{0};
@@ -365,6 +384,15 @@ class Engine {
   std::atomic<bool> session_mode_{false};
   std::atomic<uint64_t> session_reply_{0};
   std::atomic<uint64_t> session_columns_{0};
+  // Single audio writer; all payload words are atomic as a UI read may overlap a handover.
+  struct CaptureColumn {
+    std::atomic<uint64_t> version{0}, epoch{0}, scene{0}, track{0}, run{0};
+    std::atomic<ClipId> clip{0};
+    std::atomic<Tick> length{0};
+    std::atomic<int64_t> elapsed{0};
+  };
+  std::array<CaptureColumn, SessionGrid::kColumns> capture_columns_{};
+  bool capture_visible_ = false;  // audio writer only
   struct SessionRun {
     int scene = -1;
     uint64_t run = 0;
@@ -378,6 +406,7 @@ class Engine {
     double tick = 0;
     bool immediate = false;
     bool release_only = false;  // independent STOP / return can never be blocked by an unrelated CC conflict
+    int source_row = -1;        // source cell for a launch, even if it resolved to STOP
   };
   std::array<SessionRun, SessionGrid::kColumns> session_runs_{};
   std::array<SessionPending, SessionGrid::kColumns> session_pending_{};
@@ -392,6 +421,7 @@ class Engine {
   void apply_session(const SessionRequest& request, uint64_t sequence);
   void reply_session(uint64_t sequence, SessionResult result);
   void publish_session();
+  void publish_session_captures();
   bool session_cc_conflict(const std::array<int, SessionGrid::kColumns>& rows) const;
   void session_grid(double tps, double now);
   void schedule_session_notes(int col, double end, double tps);
@@ -399,6 +429,7 @@ class Engine {
   void release_session(int column);
   void clear_session(bool keep_ownership = false);
   void leave_session();
+  void reconcile_session_pending(const Snapshot& next, const std::array<int, kMaxTracks>& track_map);
   void reconcile_session_snapshot(const Snapshot& next);
   uint64_t session_run_for_track(int track) const;
   void session_trace(SessionEvent::Kind kind, uint64_t run, int id, float value, uint64_t sample,

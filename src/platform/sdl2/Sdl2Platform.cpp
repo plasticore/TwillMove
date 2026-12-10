@@ -159,8 +159,7 @@ Sdl2Platform::~Sdl2Platform() {
   keep_awake(false);
   capture_close();
   audio_close();
-  if (controller_) SDL_GameControllerClose(controller_);
-  else if (joystick_) SDL_JoystickClose(joystick_);
+  close_controller();
   if (texture_) SDL_DestroyTexture(texture_);
   if (renderer_) SDL_DestroyRenderer(renderer_);
   if (window_) SDL_DestroyWindow(window_);
@@ -317,6 +316,7 @@ void Sdl2Platform::present(const uint32_t* pixels, int stride, const std::vector
 }
 
 void Sdl2Platform::open_controller(int index) {
+  has_pad_map_ = false;
   const char* jname = SDL_JoystickNameForIndex(index);
   for (const KnownPad& k : kPadMaps)
     if (jname && std::strcmp(jname, k.name) == 0) {
@@ -340,6 +340,18 @@ void Sdl2Platform::open_controller(int index) {
   }
   joystick_ = SDL_JoystickOpen(index);
   if (joystick_) log("joystick \"%s\" has no known map; only the d-pad will work", jname ? jname : "?");
+}
+
+SDL_Joystick* Sdl2Platform::active_joystick() const {
+  return controller_ ? SDL_GameControllerGetJoystick(controller_) : joystick_;
+}
+
+void Sdl2Platform::close_controller() {
+  if (controller_) SDL_GameControllerClose(controller_);  // also owns its SDL_Joystick
+  else if (joystick_) SDL_JoystickClose(joystick_);
+  controller_ = nullptr;
+  joystick_ = nullptr;
+  has_pad_map_ = false;
 }
 
 // KNULLI (like Batocera) keeps every controller it has been set up with in EmulationStation's
@@ -439,13 +451,24 @@ uint32_t Sdl2Platform::read_pad() const {
 }
 
 void Sdl2Platform::poll_input(InputState& out) {
+  out.input_discontinuity = false;  // out is reused by the frame loop
+  bool rescan = false, new_pad = false;
   SDL_Event e;
   while (SDL_PollEvent(&e)) {
-    if (take_event(e)) continue;
+    if (take_event(e)) {
+      // A platform SDK (sndstation) may own all pad handles itself, so we cannot identify its
+      // active handle here. Don't let its previous notes survive a device topology change.
+      if (e.type == SDL_JOYDEVICEREMOVED || e.type == SDL_JOYDEVICEADDED)
+        out.input_discontinuity = true;
+      continue;
+    }
     switch (e.type) {
       case SDL_QUIT: quit_ = true; break;
       case SDL_KEYDOWN:
       case SDL_KEYUP:
+        // A repeat after returning to the window is not a fresh press. SDL releases its keys
+        // on focus loss; clear our mirror there too, in case an up event never arrives.
+        if (e.type == SDL_KEYDOWN && (!input_focused_ || e.key.repeat)) break;
         for (const KeyBinding& k : kKeys)
           if (k.key == e.key.keysym.sym) {
             if (e.type == SDL_KEYDOWN) keys_ |= k.button;
@@ -460,10 +483,35 @@ void Sdl2Platform::poll_input(InputState& out) {
         }
         break;
       case SDL_JOYDEVICEADDED:
-        if (!joystick_ && !controller_) open_controller(e.jdevice.which);
+        if (!active_joystick()) {
+          open_controller(e.jdevice.which);  // ADDED carries a device index
+          if (active_joystick()) new_pad = true;
+        }
         break;
+      case SDL_CONTROLLERDEVICEREMOVED:
+      case SDL_JOYDEVICEREMOVED: {
+        // REMOVED carries an instance ID, not the (now shifted) index. Removing an unused
+        // USB pad must not interrupt the performance on the selected pad.
+        const auto id = e.type == SDL_JOYDEVICEREMOVED ? e.jdevice.which : e.cdevice.which;
+        SDL_Joystick* active = active_joystick();
+        if (active && SDL_JoystickInstanceID(active) == id) {
+          close_controller();
+          out.input_discontinuity = true;
+          rescan = true;
+        }
+        break;
+      }
       case SDL_WINDOWEVENT:
         if (e.window.event == SDL_WINDOWEVENT_SIZE_CHANGED) update_size();
+        if (e.window.windowID == SDL_GetWindowID(window_) &&
+            (e.window.event == SDL_WINDOWEVENT_FOCUS_LOST || e.window.event == SDL_WINDOWEVENT_FOCUS_GAINED)) {
+          const bool focused = e.window.event == SDL_WINDOWEVENT_FOCUS_GAINED;
+          if (focused != input_focused_) {
+            out.input_discontinuity = true;
+            input_focused_ = focused;
+            if (!focused) keys_ = 0;
+          }
+        }
         break;
       case SDL_MOUSEBUTTONDOWN:
       case SDL_MOUSEBUTTONUP:
@@ -476,8 +524,17 @@ void Sdl2Platform::poll_input(InputState& out) {
         break;
     }
   }
+  if (rescan && !active_joystick()) {
+    open_input();  // an already-connected fallback has no new ADDED event
+    new_pad = active_joystick() != nullptr;
+  }
+  if (new_pad) {
+    SDL_JoystickUpdate();  // establish held-state baseline for the newly opened device
+    out.input_discontinuity = true;
+  }
   follow_page_size();
   out.held = read_buttons();
+  if (!input_focused_) out.held = 0;
   out.quit_requested = quit_;
   out.pointer.swap(pointer_);
   pointer_.clear();

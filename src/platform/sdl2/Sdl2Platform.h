@@ -115,6 +115,8 @@ class Sdl2Platform : public Platform {
   SDL_AudioDeviceID open_capture_device(const std::string& device, const SDL_AudioSpec& want, SDL_AudioSpec& have,
                                         int allow, std::string* used) const;
   void open_controller(int device_index);
+  SDL_Joystick* active_joystick() const;
+  void close_controller();
   void follow_page_size();
   void update_size();
   bool pad_map_from_frontend(const char* joystick_name);
@@ -181,6 +183,7 @@ class Sdl2Platform : public Platform {
   bool has_pad_map_ = false;
   int raw_presses_logged_ = 0;  // the first few raw button numbers go to the log
   uint32_t keys_ = 0;
+  bool input_focused_ = true;  // some single-window handheld drivers never emit focus events
   bool quit_ = false;
   std::vector<PointerEvent> pointer_;  // since the last poll
 #ifndef TWILL_HANDHELD

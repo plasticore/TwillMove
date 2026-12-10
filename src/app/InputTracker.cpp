@@ -24,6 +24,10 @@ const char* button_name(Button b) {
 }
 
 void InputTracker::update(uint32_t raw, uint64_t now) {
+  if (wait_neutral_) {
+    if (!raw) wait_neutral_ = false;
+    raw = 0;
+  }
   if (raw & kModifiers) chorded_ |= raw & ~raw_ & ~kModifiers;
   const uint32_t held = (raw & kModifiers) ? raw : raw & ~chorded_;
   pressed_ = held & ~held_;

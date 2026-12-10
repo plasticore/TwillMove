@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <bitset>
 #include <cmath>
+#include <limits>
 
 namespace twill {
 
@@ -15,6 +16,9 @@ constexpr double kTickTolerance = 1e-8;
 constexpr int kBitsPerColumn = 8;
 static_assert(kColumns * kBitsPerColumn <= 64 && kReturn + 1 < 16,
               "The atomic grid status stores one byte per track and four bits per state");
+static_assert(std::atomic<uint64_t>::is_always_lock_free && std::atomic<int64_t>::is_always_lock_free &&
+              std::atomic<ClipId>::is_always_lock_free && std::atomic<Tick>::is_always_lock_free,
+              "Publishing recording coordinates must never lock the audio callback");
 
 Engine::SessionState unpack_session_state(uint64_t grid, int column) {
   const auto packed = grid >> (kBitsPerColumn * column);
@@ -40,6 +44,73 @@ std::array<Engine::SessionState, SessionGrid::kColumns> Engine::session_states()
   for (int column = 0; column < kColumns; ++column)
     states[column] = unpack_session_state(packed, column);
   return states;
+}
+
+Engine::SessionCaptureStamp Engine::session_capture(int column) const {
+  if (column < 0 || column >= kColumns) return {};
+  const auto& c = capture_columns_[column];
+  // Bounded read-only sample. Never wait for a preempted audio thread. Sequentially consistent
+  // payload accesses also make a read spanning an identity/length change distinguishable.
+  for (int attempt = 0; attempt < 3; ++attempt) {
+    const uint64_t version = c.version.load();
+    if (version & 1) continue;
+    SessionCaptureStamp out;
+    out.run = c.run.load();
+    if (!out.run) return {};
+    out.epoch = c.epoch.load();
+    out.scene = c.scene.load();
+    out.track = c.track.load();
+    out.clip = c.clip.load();
+    out.length = c.length.load();
+    out.elapsed = c.elapsed.load();
+    if (version == c.version.load() && out.length > 0) {
+      out.local = Tick(out.elapsed % out.length);
+      return out;
+    }
+  }
+  return {};
+}
+
+void Engine::publish_session_captures() {
+  // No pointers leave this callback. active.last is the SAME unwrapped tick just visited by
+  // schedule_session_notes, with the scheduler's tolerance; the Arrangement playhead may wrap.
+  const SnapSession* grid = snap_ && playing_.load(std::memory_order_relaxed) &&
+      session_mode_.load(std::memory_order_relaxed) ? &snap_->session : nullptr;
+  if (!grid && !capture_visible_) return;
+  capture_visible_ = false;
+  for (int i = 0; i < kColumns; ++i) {
+    auto& c = capture_columns_[i];
+    const auto& active = session_runs_[i];
+    const auto* col = grid ? &grid->columns[i] : nullptr;
+    const auto* slot = col && active.run && active.scene >= 0 && active.scene < kScenes &&
+        col->render_index >= 0 && col->render_index < int(snap_->tracks.size()) &&
+        snap_->tracks[col->render_index].audible ? &col->slots[active.scene] : nullptr;
+    const uint64_t previous = c.run.load(std::memory_order_relaxed);  // sole writer
+    if (!slot || !slot->clip || slot->clip->length <= 0 ||
+        !(active.last >= 0 && active.last < double(std::numeric_limits<int64_t>::max()))) {
+      if (previous) c.run.store(0);  // single-word invalidation; all other words stay unchanged
+      continue;
+    }
+    capture_visible_ = true;
+    const int64_t elapsed = int64_t(active.last);
+    const Tick length = slot->clip->length;
+    // A run is unique to its epoch+scene+track+clip and cannot be reused after relaunch.
+    // Most grids need at most one store. A track move or a clip resize is a new publication.
+    if (previous == active.run && c.length.load(std::memory_order_relaxed) == length) {
+      if (c.elapsed.load(std::memory_order_relaxed) != elapsed) c.elapsed.store(elapsed);
+      continue;
+    }
+    const uint64_t version = c.version.load(std::memory_order_relaxed);
+    c.version.store(version + 1);
+    c.epoch.store(grid->epoch);
+    c.scene.store(grid->scenes[active.scene]);
+    c.track.store(col->track);
+    c.clip.store(slot->id);
+    c.length.store(length);
+    c.elapsed.store(elapsed);
+    c.run.store(active.run);
+    c.version.store(version + 2);
+  }
 }
 
 void Engine::publish_session() {
@@ -143,7 +214,7 @@ void Engine::apply_session(const SessionRequest& request, uint64_t sequence) {
       }
       content |= slot.clip != nullptr;
       if (!slot.clip && !slot.stop) continue;
-      candidate[col] = {slot.clip ? row : kScenes, sequence, boundary, request.immediate};
+      candidate[col] = {slot.clip ? row : kMute, sequence, boundary, request.immediate, false, row};
     } else {
       candidate[col] = {give_back ? kReturn : kMute, sequence, boundary, request.immediate};
     }
@@ -261,6 +332,67 @@ void Engine::leave_session() {
   // The Arrangement clock never stopped. Do not seek, restart or re-send MIDI Start.
 }
 
+void Engine::reconcile_session_pending(const Snapshot& next, const std::array<int, kMaxTracks>& track_map) {
+  if (std::none_of(session_pending_.begin(), session_pending_.end(),
+                   [](const auto& item) { return item.scene >= 0; })) return;
+  const auto& old = *snap_;
+  const bool same_clock_and_grid = old.session.epoch == next.session.epoch &&
+      old.session.generation == next.session.generation && old.tempo == next.tempo &&
+      old.bar_ticks == next.bar_ticks;
+  const auto destination = [&](int col, const SessionPending& item) {
+    if (!same_clock_and_grid) return -1;
+    const auto& source = old.session.columns[col];
+    const int from = source.render_index;
+    if (!source.track || from < 0 || from >= kMaxTracks || from >= int(old.tracks.size())) return -1;
+    const int track = track_map[from];
+    if (track < 0) return -1;
+    const auto& before = old.tracks[from];
+    const auto& after = next.tracks[track];
+    const bool midi = before.instrument == InstrumentType::MidiOut;
+    if (before.audible != after.audible ||
+        (midi && (before.midi_channel != after.midi_channel || before.midi_cc[0] != after.midi_cc[0] ||
+                  before.midi_cc[1] != after.midi_cc[1]))) return -1;
+    const int dst = after.session_column;
+    if (dst < 0 || dst >= kColumns) return -1;
+    const auto& column = next.session.columns[dst];
+    if (column.track != source.track || column.render_index != track) return -1;
+    if (item.source_row < 0) return dst;  // explicit StopTrack or ReturnTrack, not from a cell
+    const int row = item.source_row;
+    if (row >= kScenes || old.session.scenes[row] != next.session.scenes[row]) return -1;
+    const auto& old_slot = source.slots[row];
+    const auto& new_slot = column.slots[row];
+    if (item.scene == kMute)
+      return old_slot.stop && new_slot.stop && !old_slot.id && !new_slot.id ? dst : -1;
+    if (!old_slot.clip || !new_slot.clip || old_slot.id != new_slot.id ||
+        old_slot.clip->length != new_slot.clip->length || (midi && old_slot.cc != new_slot.cc)) return -1;
+    // Notes and non-wire parameters can change within the same clip. The cue uses the new
+    // payload, at its original tick. New conflicts with other tracks are checked at that tick.
+    return dst;
+  };
+  std::array<int, kColumns> destinations{};
+  std::array<uint64_t, kColumns> stale{};
+  uint64_t cancelled = 0;
+  for (int col = 0; col < kColumns; ++col) {
+    const auto& item = session_pending_[col];
+    if (item.scene < 0) continue;
+    destinations[col] = destination(col, item);
+    if (destinations[col] >= 0) continue;
+    stale[col] = item.sequence;
+    cancelled = std::max(cancelled, item.sequence);
+  }
+  std::array<SessionPending, kColumns> retained{};
+  for (int col = 0; col < kColumns; ++col) {
+    const auto& item = session_pending_[col];
+    // A scene's clip launches and STOP cells share its sequence: do not carry one surviving
+    // column without the rest of its still-queued group. More recent per-track actions still win.
+    if (item.scene >= 0 && destinations[col] >= 0 &&
+        std::find(stale.begin(), stale.end(), item.sequence) == stale.end())
+      retained[destinations[col]] = item;
+  }
+  session_pending_ = retained;
+  if (cancelled) reply_session(cancelled, SessionResult::Stale);
+}
+
 void Engine::reconcile_session_snapshot(const Snapshot& next) {
   const Snapshot& old = *snap_;
   const bool same_epoch = old.session.epoch == next.session.epoch;
@@ -284,9 +416,7 @@ void Engine::reconcile_session_snapshot(const Snapshot& next) {
 
   if (session_mode_.load()) {
     std::array<SessionRun, kColumns> retained{};
-    uint64_t cancelled = 0;
     for (int col = 0; col < kColumns; ++col) {
-      cancelled = std::max(cancelled, session_pending_[col].sequence);
       const auto& active = session_runs_[col];
       if (active.scene < 0) continue;
       const auto& was = old.session.columns[col];
@@ -310,8 +440,7 @@ void Engine::reconcile_session_snapshot(const Snapshot& next) {
       }
     }
     session_runs_ = retained;
-    session_pending_ = {};
-    if (cancelled) reply_session(cancelled, SessionResult::Stale);
+    reconcile_session_pending(next, to);
     publish_session();
   }
   // Keep the original wire channel/pitch for the Off, even if new routing is different.
@@ -325,9 +454,11 @@ void Engine::reconcile_session_snapshot(const Snapshot& next) {
       p.samples = 0;
     }
   }
-  for (auto& v : voices_)
-    if (v->sequenced && v->track >= 0 && v->track < int(old.tracks.size()) && old.tracks[v->track].track_id)
+  for (auto& v : voices_) {
+    const bool pad = v->live_owner >= int(kTrackLiveKeys + kPerformanceInputStart);
+    if ((v->sequenced || pad) && v->track >= 0 && v->track < int(old.tracks.size()) && old.tracks[v->track].track_id)
       v->track = v->track < kMaxTracks ? to[v->track] : -1;
+  }
   // Controller cache and hold duration follow the physical track across reordering.
   int16_t sent[kMaxTracks][2];
   uint64_t held[kMaxTracks][2];
@@ -468,6 +599,7 @@ void Engine::session_grid(double tps, double now) {
     }
     schedule_session_notes(col, at + kTickTolerance, tps);
   }
+  publish_session_captures();
 }
 
 void Engine::schedule_session_notes(int col, double end, double tps) {

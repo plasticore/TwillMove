@@ -1,0 +1,338 @@
+// Session's performance keyboard: UI owns physical presses and commits notes to the shared Clip.
+// No second transport. Only the audio scheduler knows which slot is actually playing and its phase.
+#include "app/App.h"
+
+#include <algorithm>
+#include <array>
+
+namespace twill {
+namespace {
+constexpr std::array<Button, 8> kPads{kLeft, kDown, kUp, kRight, kY, kB, kX, kA};
+constexpr std::array<const char*, 8> kPadNames{"LEFT", "DOWN", "UP", "RIGHT", "Y", "B", "X", "A"};
+constexpr uint32_t kPadMask = kLeft | kDown | kUp | kRight | kY | kB | kX | kA;
+constexpr uint32_t kPerformanceChordButtons = kY | kB | kA;
+constexpr uint8_t kPadVelocity = 100;
+constexpr Tick kCaptureGrid = kTicksPerQuarter / 4;
+static_assert(kPads.size() == Engine::kPerformanceInputCount, "Each pad needs an independent live owner");
+
+bool same_take(const Engine::SessionCaptureStamp& a, const Engine::SessionCaptureStamp& b) {
+  return a.run && a.run == b.run && a.epoch == b.epoch && a.track == b.track &&
+         a.scene == b.scene && a.clip == b.clip && a.length == b.length;
+}
+
+// Nearest cyclic grid onset; a downbeat anticipated by a few ticks records at zero, not at the
+// previous sixteenth. The final interval can be shorter than a grid unit. All gates stay in-clip.
+Tick grid_onset(Tick local, Tick length, Tick grid) {
+  const Tick left = local / grid * grid;
+  const Tick right = Tick(std::min<int64_t>(length, int64_t(left) + grid));
+  return local - left < right - local ? left : (right == length ? 0 : right);
+}
+
+std::string pitch_name(int pitch) {
+  return std::string(key_name(pitch)) + std::to_string(pitch / 12 - 1);
+}
+}  // namespace
+
+int App::performance_track() const {
+  const auto& key = performance_.focus;
+  if (!key.epoch || key.epoch != session_grid_.epoch) return -1;
+  const int col = session_grid_.column_for_track(key.track);
+  const int track = session_grid_.track_index(project_, col);
+  return track >= 0 && project_.tracks[size_t(track)].session_reset == performance_.track_reset ? track : -1;
+}
+
+uint8_t App::performance_pitch(int track, size_t i) const {
+  if (is_kit(project_.tracks[size_t(track)]))
+    return uint8_t(kKitFirstNote + performance_.kit_bank * int(kPads.size()) + int(i));
+  // Scale degrees, not chromatic semitones passed through Scale Lock (which would duplicate pads).
+  return uint8_t(project_.scale_context().degree_pitch(performance_.octave_reference, int(i)));
+}
+
+bool App::set_performance_focus(SessionSlotKey key) {
+  if (!focus_session_slot(key)) return false;
+  const int track = session_grid_.track_index(project_, session_column_);
+  if (track < 0) return false;
+  performance_.focus = key;
+  performance_.track_reset = project_.tracks[size_t(track)].session_reset;
+  invalidate_all();
+  return true;
+}
+
+void App::open_performance(SessionSlotKey key) {
+  if (!set_performance_focus(key)) {
+    message("Select a Session track to play", 2);
+    return;
+  }
+  session_launch_press_ = {};
+  close_inspector();
+  history_.end_gesture();
+  performance_.control = false;
+  performance_.inhibited_buttons = performance_.octave_taps = 0;
+  performance_.stop_generation = engine_->stop_generation();
+  performance_.was_playing = engine_->playing();
+  input_.wait_for_neutral();  // the menu's A and the shortcut's Y are not new pad notes
+  invalidate_all();
+}
+
+void App::set_performance_control(bool control) {
+  if (performance_.control == control) return;
+  release_performance(true);
+  performance_.control = control;
+  performance_.octave_taps = 0;
+  // Existing presses cannot acquire a different action in the new layer. Keep L1 itself down:
+  // the player can use another L1 shortcut without releasing the modifier between chords.
+  performance_.inhibited_buttons |= input_.raw() & kPadMask;
+  focus_session_slot(performance_.focus);  // discard an unconfirmed Control cursor on return
+  invalidate_all();
+}
+
+void App::launch_performance_target() {
+  const auto key = performance_.focus;
+  if (performance_track() < 0) return;
+  const auto slot = session_grid_.slot(key);
+  if (slot && !slot->clip && !slot->stop && performance_.armed && !engine_->playing() && !session_locked())
+    history_.create_session_clip(key, project_.bar_ticks());
+  const auto launch = session_grid_.slot(key);
+  if (launch && (launch->clip || launch->stop)) send_session_at(key, Engine::SessionAction::LaunchSlot);
+  else message("Set a clip as target, or arm + R2 in an empty stopped cell", 3);
+}
+
+void App::stop_performance_transport() {
+  // Stop still owns held one-shot voices; an ordinary pad Off would let them ring out.
+  // If Stop wins the audio race, finalization falls back to the last confirmed capture stamp.
+  engine_->stop();
+  release_performance(true);
+  performance_.octave_taps = performance_.inhibited_buttons = 0;
+  input_.wait_for_neutral();
+  invalidate_all();
+}
+
+void App::end_performance_note(PerformancePad& pad, const Engine::SessionCaptureStamp& end) {
+  const auto start = pad.onset;
+  // A launch/STOP between UI polls provides no exact old-run end stamp. Retain the last actually
+  // observed old-run tick, never extrapolate into the next Clip or discard a valid held phrase.
+  const auto released_at = same_take(start, end) ? end : pad.last;
+  pad.onset = pad.last = {};  // disarm + physical release cannot duplicate the note
+  if (!same_take(start, released_at) || released_at.elapsed < start.elapsed || start.elapsed < 0 ||
+      start.length <= 0 || start.local < 0 || start.local >= start.length ||
+      performance_.focus.track != start.track || performance_track() < 0) return;
+  const auto slot = session_grid_.slot({start.epoch, start.scene, start.track});
+  const Clip* clip = slot && slot->clip == start.clip && !slot->stop ? project_.find_clip(start.clip) : nullptr;
+  if (!clip || clip->loopLengthTicks() != start.length) return;
+
+  const Tick grid = std::min(kCaptureGrid, start.length);
+  Note n;
+  n.start = grid_onset(start.local, start.length, grid);
+  // Bound before rounding: across one or more wraps use elapsed, never local_off - local_on.
+  const int64_t gate = std::min<int64_t>(released_at.elapsed - start.elapsed, start.length);
+  const int64_t rounded = std::max<int64_t>(grid, (gate + grid / 2) / grid * grid);
+  n.length = Tick(std::min<int64_t>(start.length - n.start, rounded));
+  n.pitch = pad.pitch;
+  n.velocity = kPadVelocity;
+  // Add only the completed note: a keypress is one undo step; a cancelled take leaves no stub.
+  history_.add_note(start.clip, n);
+}
+
+void App::release_performance(bool finish_notes) {
+  if (!performance_open()) return;
+  const auto end = finish_notes
+      ? engine_->session_capture(session_grid_.column_for_track(performance_.focus.track))
+      : Engine::SessionCaptureStamp{};
+  for (size_t i = 0; i < performance_.pads.size(); ++i) {
+    auto& pad = performance_.pads[i];
+    if (!pad.down) continue;
+    engine_->live_input(Engine::kPerformanceInputStart + i, pad.track, pad.pitch, 0);
+    if (finish_notes) end_performance_note(pad, end);
+    pad = {};
+  }
+  invalidate(content_);
+}
+
+void App::leave_performance(bool finish_notes) {
+  if (!performance_open()) return;
+  release_performance(finish_notes);
+  performance_.focus = {};
+  performance_.armed = performance_.control = false;
+  performance_.inhibited_buttons = performance_.octave_taps = 0;
+  input_.wait_for_neutral();  // in particular: held Select must not become a Browse chord
+  invalidate_all();
+}
+
+void App::handle_performance(bool discontinuity) {
+  const auto& in = input_;
+  const bool playing = engine_->playing();
+  const uint64_t stop = engine_->stop_generation();
+  const bool transport_stopped = stop != performance_.stop_generation || (performance_.was_playing && !playing);
+  performance_.stop_generation = stop;
+  performance_.was_playing = playing;
+  if (discontinuity || transport_stopped) {
+    release_performance(true);
+    performance_.inhibited_buttons = performance_.octave_taps = 0;
+    input_.wait_for_neutral();
+    return;
+  }
+  performance_.inhibited_buttons &= in.raw();
+  if (in.held(kMenu) && in.pressed(kStart)) {
+    leave_performance(true);
+    quit_ = true;
+    return;
+  }
+  if (in.pressed(kSelect)) {
+    const bool quitting = p_.select_start_quits() && in.held(kStart);
+    leave_performance(true);
+    if (quitting) quit_ = true;
+    return;
+  }
+  // Never dispatch a modifier's fingers as notes, but still release a pad that was already down.
+  const bool modifiers = in.held(kSelect) || in.held(kMenu);
+  if (!modifiers && in.held(kR) && in.pressed(kStart)) {
+    stop_performance_transport();
+    return;
+  }
+  // An edit/move in another controller may precede the next UI frame. Refresh layout first;
+  // no numeric track destined for a stale audio snapshot may be given a Note On.
+  if (!performance_.control && in.pressed(kPadMask)) sync_engine();
+  const int track = performance_track();
+  if (track < 0) {
+    leave_performance(false);
+    return;
+  }
+  const int col = session_grid_.column_for_track(performance_.focus.track);
+  const auto stamp = engine_->session_capture(col);
+  for (size_t i = 0; i < kPads.size(); ++i) {
+    auto& pad = performance_.pads[i];
+    if (!pad.down) continue;
+    if (pad.onset.run) {
+      if (same_take(pad.onset, stamp)) pad.last = stamp;
+      else end_performance_note(pad, stamp);  // this physical voice may still be held across a switch
+    }
+    if (in.raw() & kPads[i]) continue;
+    engine_->live_input(Engine::kPerformanceInputStart + i, pad.track, pad.pitch, 0);
+    end_performance_note(pad, stamp);
+    pad = {};
+    invalidate(content_);
+  }
+  if (modifiers) {
+    performance_.octave_taps = 0;
+    return;
+  }
+  const auto pressed = [&](uint32_t keys) { return in.pressed(keys & ~performance_.inhibited_buttons); };
+  const auto repeat = [&](uint32_t keys) { return in.pressed_or_repeat(keys & ~performance_.inhibited_buttons); };
+  if (in.held(kL) && pressed(kPerformanceChordButtons)) {
+    // L1 is a modifier, not part of the musical keyboard. Already audible pads keep
+    // their owner until physical release, or until an explicit layer/keyboard exit.
+    const bool exit = pressed(kY);
+    const bool layer = pressed(kB);
+    performance_.inhibited_buttons |= in.raw() & kPerformanceChordButtons;
+    performance_.octave_taps &= ~uint32_t(kL);
+    if (exit) { leave_performance(true); return; }
+    if (layer) { set_performance_control(!performance_.control); return; }
+    if (performance_.armed)
+      for (auto& pad : performance_.pads)
+        if (pad.down) end_performance_note(pad, stamp);
+    performance_.armed = !performance_.armed;
+    invalidate_all();
+    return;
+  }
+  if (performance_.control) {
+    move_session_cursor(int(repeat(kDown)) - int(repeat(kUp)), int(repeat(kRight)) - int(repeat(kLeft)));
+    if (pressed(kB)) { set_performance_control(false); return; }
+    if (pressed(kA) && !set_performance_focus(session_grid_.slot_key(session_row_, session_column_)))
+      message("No track in that column", 2);
+    if (in.pressed(kR2)) launch_performance_target();
+    return;
+  }
+
+  if (in.pressed(kL)) performance_.octave_taps |= kL;
+  if (in.pressed(kR)) performance_.octave_taps |= kR;
+  int octaves = 0;
+  if (in.released(kL)) {
+    if (performance_.octave_taps & kL) --octaves;
+    performance_.octave_taps &= ~uint32_t(kL);
+  }
+  if (in.released(kR)) {
+    if (performance_.octave_taps & kR) ++octaves;
+    performance_.octave_taps &= ~uint32_t(kR);
+  }
+  if (octaves) {
+    if (is_kit(project_.tracks[size_t(track)]))
+      performance_.kit_bank = std::clamp(performance_.kit_bank + octaves, 0, 1);
+    else
+      // Even B minor pentatonic still has eight distinct legal pitches at both ends.
+      performance_.octave_reference = std::clamp(performance_.octave_reference + octaves * 12, 0, 96);
+    invalidate(content_);
+  }
+  if (in.pressed(kR2)) launch_performance_target();
+  if (!pressed(kPadMask)) return;
+  if (!audio_ok_ || synced_session_ != session_grid_.generation ||
+      engine_->playing_revision() < session_layout_snapshot_) {
+    message(audio_ok_ ? "Track layout updating; play the pad again" : "Audio unavailable", 2);
+    return;
+  }
+  for (size_t i = 0; i < kPads.size(); ++i) {
+    auto& pad = performance_.pads[i];
+    if (pad.down || !pressed(kPads[i])) continue;
+    const uint8_t pitch = performance_pitch(track, i);
+    if (!engine_->live_input(Engine::kPerformanceInputStart + i, track, pitch, kPadVelocity,
+                             {performance_.focus.epoch, 0, performance_.focus.track})) {
+      message("Audio command queue full", 2);
+      continue;
+    }
+    pad = {true, pitch, track, {}, {}};
+    // Save the actual sounding slot, even if another row is selected or waiting for its boundary.
+    if (performance_.armed && stamp.run && stamp.epoch == performance_.focus.epoch &&
+        stamp.track == performance_.focus.track) pad.onset = pad.last = stamp;
+    last_midi_in_us_ = p_.micros();  // playing pads also keeps a sleeping handheld awake
+    invalidate(content_);
+  }
+}
+
+void App::draw_performance(Canvas& c) {
+  using FF = FontFace;
+  const int track = performance_track();
+  if (track < 0) { c.fill(content_, theme_.header); return; }
+  const bool kit = is_kit(project_.tracks[size_t(track)]);
+  const auto& th = theme_;
+  const auto& title = Font::get(FF::CondensedBold, u(17));
+  const auto& body = Font::get(FF::CondensedSemiBold, u(12));
+  const auto& padtext = Font::get(FF::CondensedBold, u(19));
+  const int margin = int(u(9)), x = content_.x + margin, y = content_.y;
+  c.fill(content_, th.header);
+  c.text(title, x, y + u(20), "PERFORMANCE KEYBOARD", th.text);
+  const auto stamp = engine_->session_capture(session_grid_.column_for_track(performance_.focus.track));
+  const int sounding_row = stamp.run && stamp.epoch == performance_.focus.epoch &&
+      stamp.track == performance_.focus.track ? session_grid_.row_for_scene(stamp.scene) : -1;
+  std::string target = "TR " + std::to_string(track + 1);
+  if (sounding_row >= 0) target += " / ACTIVE SCENE " + std::to_string(sounding_row + 1);
+  else target += " / NO ACTIVE CLIP";
+  if (performance_.armed) target += sounding_row >= 0 ? " / REC" : " / ARMED";
+  const int target_row = session_grid_.row_for_scene(performance_.focus.scene);
+  if (target_row >= 0 && sounding_row != target_row)
+    target += " / TARGET SCENE " + std::to_string(target_row + 1);
+  c.text(body, x, y + u(37), target.c_str(), performance_.armed ? th.cursor : th.text);
+  const std::string layout = kit ? (performance_.kit_bank ? "KIT: PADS 9-16" : "KIT: PADS 1-8")
+      : std::string(key_name(project_.key)) + " " + scale_name(project_.scale) +
+        " / OCT " + std::to_string(performance_.octave_reference / 12 - 1);
+  c.text(body, x, y + u(53), layout.c_str(), th.text_secondary);
+  const int top = y + int(u(61)), gap = int(u(4));
+  const int bottom = content_.bottom() - int(u(56));
+  const int width = content_.w - 2 * margin, height = std::max(4, bottom - top);
+  for (size_t i = 0; i < kPads.size(); ++i) {
+    const int row = int(i) / 4, col = int(i) % 4;
+    const Rect cell{x + col * width / 4, top + row * height / 2,
+                    (col + 1) * width / 4 - col * width / 4 - gap, height / 2 - gap};
+    const auto& held = performance_.pads[i];
+    const int pitch = held.down ? held.pitch : performance_pitch(track, i);
+    const Color ink = held.down ? th.chip_active_text : th.text;
+    c.fill(cell, held.down ? th.chip_active : th.chip);
+    const std::string key = std::to_string(i + 1) + "  " + kPadNames[i];
+    const std::string note = kit ? std::string("PAD ") + std::to_string(pitch - kKitFirstNote + 1) : pitch_name(pitch);
+    c.text(body, cell.x + gap, body.baseline_in(cell.y, cell.h / 2), key.c_str(), ink);
+    c.text(padtext, cell.x + gap, padtext.baseline_in(cell.y + cell.h / 2, cell.h / 2), note.c_str(), ink);
+  }
+  c.text(body, x, bottom + u(15), kit ? "L1 / R1 TAP: KIT BANK     L1+A: REC ARM"
+                                       : "L1 / R1 TAP: OCTAVE     L1+A: REC ARM", th.text);
+  c.text(body, x, bottom + u(31), "L1+B: CONTROL     L1+Y: BROWSE", th.text);
+  c.text(body, x, bottom + u(47), "R2: LAUNCH TARGET     R1+START: STOP ALL", th.text_secondary);
+}
+}  // namespace twill

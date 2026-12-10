@@ -19,6 +19,12 @@ class InputTracker {
   bool pressed_or_repeat(uint32_t b) const { return ((pressed_ | repeat_) & b) != 0; }
   uint32_t held_mask() const { return held_; }
   uint32_t raw() const { return raw_; }  // every button down, chords and all
+  // A modal ownership change (or a disconnected pad) must not turn already-held buttons
+  // into new navigation, shortcuts, or notes. Require neutral once, including modifiers.
+  void wait_for_neutral() {
+    wait_neutral_ |= raw_ != 0;
+    raw_ = held_ = pressed_ = released_ = repeat_ = chorded_ = 0;
+  }
   // Every button down now did its job elsewhere (a plugin's screen had them): none is pressed this
   // frame, and letting one go is no release. Select and Menu stay held, as chords have them.
   void consume_all() {
@@ -47,6 +53,7 @@ class InputTracker {
   uint32_t held_ = 0, pressed_ = 0, released_ = 0, repeat_ = 0;
   uint32_t raw_ = 0, chorded_ = 0;
   uint64_t next_repeat_[kNumButtons] = {};
+  bool wait_neutral_ = false;
 };
 
 }  // namespace twill

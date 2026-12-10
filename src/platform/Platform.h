@@ -54,6 +54,9 @@ struct InputState {
   uint32_t held = 0;          // Button bits currently down
   bool quit_requested = false;  // window closed, OS asked us to quit
   std::vector<PointerEvent> pointer;  // in the order they happened
+  // An input source changed or focus crossed a boundary this poll. Release live button-owned
+  // notes; held buttons in this frame are a new baseline, not new presses.
+  bool input_discontinuity = false;
 };
 
 // Called on the audio thread with interleaved stereo float frames to fill.

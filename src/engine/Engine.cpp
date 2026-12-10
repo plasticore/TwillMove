@@ -136,15 +136,16 @@ void Engine::collect_garbage() {
   }
 }
 
-void Engine::queue_command(Command cmd) {
+bool Engine::queue_command(Command cmd) {
   cmd.sequence = ++command_sequence_;
-  if (commands_.push(cmd)) return;
+  if (commands_.push(cmd)) return true;
   if (cmd.kind == Command::Stop) {
     urgent_stop_.store(cmd.sequence, std::memory_order_release);
   } else if (cmd.kind == Command::LiveOff) {
     urgent_off_[size_t(cmd.owner)].store(cmd.sequence, std::memory_order_release);
     have_urgent_off_.store(true, std::memory_order_release);
-  }
+  } else return false;
+  return true;
 }
 
 void Engine::play() { queue_command(Command{Command::Play, 0, 0, 0, nullptr}); }
@@ -160,11 +161,15 @@ void Engine::live_note(int track, uint8_t pitch, uint8_t velocity) {
                         double(velocity), nullptr, 0, int(live_key(track, pitch))});
 }
 
-void Engine::live_input(size_t slot, int track, uint8_t pitch, uint8_t velocity) {
-  if (slot >= kLiveInputSlots || (velocity && (track < 0 || track >= kMaxTracks || pitch >= kMidiPitches)))
-    return;
-  queue_command(Command{velocity ? Command::LiveOn : Command::LiveOff, track, pitch,
-                        double(velocity), nullptr, 0, int(kTrackLiveKeys + slot)});
+bool Engine::live_input(size_t slot, int track, uint8_t pitch, uint8_t velocity, SessionSlotKey target) {
+  if (slot >= kInputSlots || (velocity && (track < 0 || track >= kMaxTracks || pitch >= kMidiPitches ||
+                                            bool(target.epoch) != bool(target.track))))
+    return false;
+  Command cmd{velocity ? Command::LiveOn : Command::LiveOff, track, pitch,
+              double(velocity), nullptr, 0, int(kTrackLiveKeys + slot)};
+  cmd.session.epoch = target.epoch;
+  cmd.session.track = target.track;
+  return queue_command(cmd);
 }
 
 void Engine::apply_ordered_command(const Command& cmd) {
@@ -285,7 +290,7 @@ void Engine::midi_note(const SnapTrack& t, uint8_t pitch, uint8_t velocity, int6
   release_midi(MidiEvent{MidiEvent::Message, clock_, 0, MidiMessage{uint8_t(0x80 | ch), pitch, 0}});
 }
 
-void Engine::release_live(int owner) {
+void Engine::release_live(int owner, bool stop_one_shots) {
   LiveMidi& midi = live_midi_[size_t(owner)];
   if (midi.wire_key >= 0) {
     release_midi(MidiEvent{MidiEvent::Now, clock_, 0,
@@ -307,7 +312,7 @@ void Engine::release_live(int owner) {
   for (auto& v : voices_)
     if (v->live_owner == owner && v->track >= 0 && v->gate > 0) {
       v->live_owner = -1;
-      if (!v->one_shot) release(*v);
+      if (stop_one_shots || !v->one_shot) release(*v);
     }
 }
 
@@ -385,6 +390,10 @@ void Engine::apply_command(const Command& c) {
     case Command::Stop:
       if (playing_.load() && snap_ && snap_->midi_clock_out) midi_out(MidiMessage{0xFC, 0, 0}, clock_);
       playing_.store(false);
+      // A stopped transport also ends handheld performance keys. Keep the external keyboard's
+      // independent owners (including same-channel/same-pitch MIDI) out of that release.
+      for (size_t i = 0; i < kPerformanceInputCount; ++i)
+        release_live(int(kTrackLiveKeys + kPerformanceInputStart + i), true);
       if (session_mode_.load()) {
         clear_session(true);
         // Stop all sequenced Arrangement voices as well. A live MIDI keyboard owns its
@@ -399,6 +408,8 @@ void Engine::apply_command(const Command& c) {
       plugins_all_off();
       live_plugin_.fill({});
 #endif
+      publish_session_captures();
+      stop_generation_.fetch_add(1, std::memory_order_release);
       break;
     case Command::Locate:
       reset_midi_cc();
@@ -446,14 +457,23 @@ void Engine::apply_command(const Command& c) {
       preview_ = c.sample;
       preview_pos_ = 0;
       break;
-    case Command::LiveOn:
-      if (snap_ && c.track >= 0 && c.track < int(snap_->tracks.size())) {
-        const SnapTrack& t = snap_->tracks[size_t(c.track)];
+    case Command::LiveOn: {
+      int track = c.track;
+      if (c.session.epoch) {
+        // Snapshots are adopted before commands, even if the user moved a track AFTER pressing
+        // the pad. Follow its stable ID or drop the On; never sound the replacement at its index.
+        if (!snap_ || snap_->session.epoch != c.session.epoch) break;
+        track = -1;
+        for (const auto& column : snap_->session.columns)
+          if (column.track == c.session.track) { track = column.render_index; break; }
+      }
+      if (snap_ && track >= 0 && track < int(snap_->tracks.size())) {
+        const SnapTrack& t = snap_->tracks[size_t(track)];
         release_live(c.owner);
 #if TWILL_PLUGINS
         if (t.instrument == InstrumentType::Plugin) {
-          plugin_note(c.track, c.pitch, uint8_t(c.value), 0);
-          live_plugin_[size_t(c.owner)] = LivePlugin{plugin_[c.track].inst, c.pitch};
+          plugin_note(track, c.pitch, uint8_t(c.value), 0);
+          live_plugin_[size_t(c.owner)] = LivePlugin{plugin_[track].inst, c.pitch};
           break;
         }
 #endif
@@ -466,12 +486,13 @@ void Engine::apply_command(const Command& c) {
         Note n;
         n.pitch = c.pitch;
         n.velocity = uint8_t(c.value);
-        if (start_multi(c.track, t, n, INT64_MAX / 2, c.owner)) break;
-        Voice* v = allocate(c.track, t, c.pitch);
-        start_voice(*v, c.track, n, INT64_MAX / 2, false);
-        if (v->track == c.track) v->live_owner = c.owner;
+        if (start_multi(track, t, n, INT64_MAX / 2, c.owner)) break;
+        Voice* v = allocate(track, t, c.pitch);
+        start_voice(*v, track, n, INT64_MAX / 2, false);
+        if (v->track == track) v->live_owner = c.owner;
       }
       break;
+    }
     case Command::LiveOff:
       release_live(c.owner);
       break;
@@ -1511,6 +1532,8 @@ void Engine::render_block(float* out, int frames) {
   // Commands after the snapshot, so an audition plays the newest settings.
   retry_midi_offs();
   drain_commands();
+  // A snapshot may move, mute or remove a track even in a split callback with no new grid tick.
+  publish_session_captures();
   callbacks_.fetch_add(1);
 
   std::fill(out, out + 2 * frames, 0.0f);

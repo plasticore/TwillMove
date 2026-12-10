@@ -80,6 +80,7 @@ add_library(twill_core STATIC
   src/platform/Midi.cpp
   src/app/App.cpp
   src/app/AppSession.cpp
+  src/app/AppPerformance.cpp
   src/app/AppClipClipboard.cpp
   src/app/PresetLoader.cpp
   src/app/MidiSender.cpp

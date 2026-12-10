@@ -16,6 +16,7 @@ void App::handle_pointer() {
     return v && *v && *v != '0';
   }();
   for (const Gesture& g : pointer_.gestures()) {
+    if (performance_open()) break;  // menu activation may have changed who owns this input frame
     if (trace)
       p_.log("pointer: gesture %d at %d,%d (from %d,%d) taps %d; panel %s at %d,%d %dx%d, rows from y %d, %d high; "
              "notice %d, naming %d",

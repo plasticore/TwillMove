@@ -143,6 +143,7 @@ std::string App::audio_buffer_text() const {
 }
 
 void App::stop() {
+  leave_performance(true);
   release_midi_inputs();
   roll_->let_go();
   // For anyone reporting dropouts: the log says how close the audio came to its limit.
@@ -242,10 +243,12 @@ void App::step_view(int by) {
 
 void App::show(View v) {
   if (v == view_ || (v == View::Session && !session_prototype_)) return;
+  session_launch_press_ = {};
   if (view_ == View::PianoRoll) {
     roll_->finish_edit();
     session_editor_ = {};
   }
+  leave_performance(true);  // a sounding pad belongs to the old Session subview
   if (view_ == View::Instrument) instrument_->leave();  // the sample recorder closes
   view_ = v;
   close_inspector();
@@ -877,6 +880,7 @@ void App::install_song_grid(const SessionFileLayout& saved) {
 }
 
 void App::replace_project(Project p, const SessionFileLayout& saved) {
+  leave_performance(false);  // never write a pending gesture into a replacement project
   if (session_roll()) show(View::Session);
   release_midi_inputs(true);
   roll_->let_go();
@@ -1508,6 +1512,7 @@ void App::step_sound(int track, int step) {
 // --- Inspector ------------------------------------------------------------------------------
 
 void App::open_inspector(std::string title, std::vector<InspectorField> fields, std::string note) {
+  session_launch_press_ = {};
   session_route_panel_ = false;
   inspector_title_ = std::move(title);
   inspector_note_ = std::move(note);
@@ -1595,6 +1600,7 @@ void App::handle_global() {
   }
   if (!in.held(kSelect) && !in.held(kMenu) && in.held(kR) && in.pressed(kX) &&
       !name_edit_ && !notice_open() && !inspector_open()) {
+    session_launch_press_ = {};
     input_.consume_held();
     use_clip_clipboard();
     return;
@@ -1650,7 +1656,10 @@ void App::handle_global() {
 }
 
 void App::start_or_stop() {
-  if (view_ == View::Session) {
+  if (performance_open()) {
+    if (engine_->playing() || session_locked()) stop_performance_transport();
+    else launch_performance_target();
+  } else if (view_ == View::Session) {
     send_session(Engine::SessionAction::LaunchScene);
   } else if (engine_->playing() || session_locked()) {
     engine_->stop();
@@ -1712,6 +1721,7 @@ void App::sync_engine() {
                                  );
   if (session_prototype_) project_session(*snapshot, project_, session_grid_);
   if (!engine_->submit(std::move(snapshot))) return;
+  if (synced_session_ != session_grid_.generation) session_layout_snapshot_ = next;
   synced_session_ = session_grid_.generation;
   snapshot_counter_ = next;
   synced_revision_ = history_.revision();
@@ -1741,6 +1751,10 @@ void App::autosave(bool force) {
 bool App::frame(const InputState& state, Canvas& canvas) {
   const uint64_t now = p_.micros();
   input_.update(state.held, now);
+  if (view_ == View::Session && state.input_discontinuity) {
+    session_launch_press_ = {};
+    input_.wait_for_neutral();
+  }
   if (state.quit_requested) quit_ = true;
   if (canvas.width() != size_.w || canvas.height() != size_.h) layout(canvas);
   // Twice a second: the audio load's peak into the last 3 s, and a live panel redrawn to show it.
@@ -1775,7 +1789,14 @@ bool App::frame(const InputState& state, Canvas& canvas) {
   else {
     app_has_buttons = true;
   }
-  if (app_has_buttons) {
+  const bool was_performing = performance_open();
+  if (!app_has_buttons || inspector_open() || notice_open() || input_.held(kSelect) || input_.held(kMenu))
+    session_launch_press_ = {};
+  if (was_performing && (state.quit_requested || !app_has_buttons)) {
+    leave_performance(true);  // system panels/quit must not strand a pad or lose a recorded note
+  } else if (app_has_buttons && was_performing) {
+    handle_performance(state.input_discontinuity);
+  } else if (app_has_buttons) {
     handle_global();
     // While Select or Menu is held, buttons belong to the global chords above, not the view.
     if (notice_open()) {
@@ -1810,6 +1831,12 @@ bool App::frame(const InputState& state, Canvas& canvas) {
   pointer_.update(state.pointer, now, u(4));
   if (quit_menu_) {
     for (const Gesture& g : pointer_.gestures()) pointer_quit_menu(g);
+  } else if (app_has_buttons && was_performing) {
+    // Desktop tabs and transport remain reachable. Only Control's visible grid gets cell taps.
+    for (const auto& g : pointer_.gestures()) {
+      if (!performance_open()) break;
+      if (!pointer_top_bar(g) && performance_.control) pointer_session(g);
+    }
   } else if (app_has_buttons) {
     handle_pointer();
   }
@@ -2066,7 +2093,10 @@ void App::draw(Canvas& c) {
         if (view_ == View::Arrangement) arrangement_->draw(c);
         else if (view_ == View::PianoRoll) roll_->draw(c);
         else if (view_ == View::Instrument) instrument_->draw(c);
-        else if (view_ == View::Session) draw_session(c);
+        else if (view_ == View::Session) {
+          if (performance_open() && !performance_.control) draw_performance(c);
+          else draw_session(c);
+        }
         else mixer_->draw(c);
         if (inspector_open()) draw_inspector(c);
         if (name_edit_) draw_name_edit(c);
@@ -2152,7 +2182,8 @@ void App::draw_top_bar(Canvas& c) {
   // to its neighbours than the rest of the bar, which on a 640 x 480 screen leaves a short track
   // name whole.
   float name_gap = gap;  // between the track name and what's right of it
-  const std::string battery = recording_ || sampling_ ? std::string() : battery_text();
+  const bool record_light = recording_ || sampling_ || performance_.armed;
+  const std::string battery = record_light ? std::string() : battery_text();
   if (!battery.empty()) {
     float tabs_end = r.x + u(6);
     for (View v : kTabViews)
@@ -2173,7 +2204,7 @@ void App::draw_top_bar(Canvas& c) {
       c.text(fb, x_right + bolt, base, battery.c_str(), ink);
     }
   }
-  if (recording_ || sampling_) {
+  if (record_light) {
     x_right -= gap + fb.measure("REC");
     name_gap = gap;
     c.text(fb, x_right, base, "REC", theme_.cursor);
@@ -2209,15 +2240,16 @@ void App::draw_top_bar(Canvas& c) {
 
   // Current track: colour swatch, name, and engine if there's room.
   x += u(12);
-  if (!project_.tracks.empty()) {
-    const Track& t = project_.tracks[size_t(track_)];
+  const int display_track = performance_open() ? performance_track() : track_;
+  if (display_track >= 0 && display_track < int(project_.tracks.size())) {
+    const Track& t = project_.tracks[size_t(display_track)];
     const int d = int(u(10));
     // The name, shortened if it would run into the transport; with no room for a few letters
     // (a square screen), no swatch or name at all.
     std::string name = caps(t.name);
     const float room = x_right - name_gap - (x + d + u(6));
     if (room < fb.measure("KIC")) return;
-    c.fill(Rect{int(x), mid - d / 2, d, d}, track_colour(track_));
+    c.fill(Rect{int(x), mid - d / 2, d, d}, track_colour(display_track));
     while (name.size() > 1 && fb.measure(name.c_str()) > room) name.pop_back();
     x = c.text(fb, x + d + u(6), base, name.c_str(), theme_.text);
     const std::string engine = caps(sound_name(t));
@@ -2238,6 +2270,11 @@ void App::draw_hint_bar(Canvas& c) {
   std::vector<Hint> hints;
   if (notice_open()) {
     hints = {{"A", "OK"}};
+  } else if (performance_open()) {
+    if (performance_.control)
+      hints = {{"A", "set target"}, {"B", "pads"}, {"L1+Y", "browse"}, {"R1+Start", "stop all"}};
+    else
+      hints = {{"L1+A", "rec arm"}, {"L1+B", "control"}, {"L1+Y", "browse"}, {"R2", "launch"}};
   } else if (input_.held(kSelect)) {
     // Most important first: the bar drops what doesn't fit (a 640-pixel screen shows about four).
     hints = {{"Left/Right", "view"}, {"X", "settings"}, {"B", "undo"}, {"A", "redo"}};
@@ -2262,7 +2299,7 @@ void App::draw_hint_bar(Canvas& c) {
     if (input_.held(kR)) {
       hints = {{"L1", "mute next bar"}, {"Start", "stop transport"}, {"R2", "launch now"}};
     } else {
-      hints = {{"L1", "launch / cancel"}, {"X", "track / clip menu"}, {"Start", "launch row"},
+      hints = {{"L1", "tap to launch"}, {"L1+Y", "play pads"}, {"X", "track / clip menu"}, {"Start", "launch row"},
                {"A", "create / edit"}, {"L2/R2", "pages"}};
     }
   } else if (session_locked()) {

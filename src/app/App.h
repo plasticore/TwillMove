@@ -458,13 +458,45 @@ class App {
   const bool session_prototype_;
   SessionSlotKey session_editor_;
   int session_row_ = 0, session_column_ = 0;
+  SessionSlotKey session_launch_press_{};  // L1 tap: remember its cell while checking for L1+Y
   uint64_t synced_session_ = 0;
+  uint64_t session_layout_snapshot_ = 0;  // first submitted revision of this generation
+  // An ephemeral Session subview, not a sixth tab, a second sequencer or a stored project mode.
+  struct PerformancePad {
+    bool down = false;
+    uint8_t pitch = 0;
+    int track = -1;  // original destination; Note Off addresses the original owner's slot
+    Engine::SessionCaptureStamp onset{}, last{};  // last confirmed reading from that same run
+  };
+  struct Performance {
+    SessionSlotKey focus{};  // selected Session track; focus.scene is only the R2 launch target
+    uint64_t track_reset = 0, stop_generation = 0;
+    bool armed = false, was_playing = false, control = false;
+    uint32_t inhibited_buttons = 0;  // held pads must go up before use in a newly selected layer
+    uint32_t octave_taps = 0;        // shoulders alone change octave on release, never in a chord
+    int octave_reference = 60, kit_bank = 0;
+    std::array<PerformancePad, 8> pads{};
+  } performance_;
+  bool performance_open() const { return performance_.focus.epoch != 0; }
+  void open_performance(SessionSlotKey focus);
+  bool set_performance_focus(SessionSlotKey focus);
+  void set_performance_control(bool control);
+  void launch_performance_target();
+  void stop_performance_transport();
+  void leave_performance(bool finish_notes);
+  void release_performance(bool finish_notes);
+  void end_performance_note(PerformancePad& pad, const Engine::SessionCaptureStamp& end);
+  int performance_track() const;
+  uint8_t performance_pitch(int track, size_t pad) const;
+  void handle_performance(bool discontinuity);
+  void draw_performance(Canvas& canvas);
   uint64_t session_request_ = 0, session_seen_reply_ = 0;
   bool session_route_panel_ = false;  // the only Session inspector accepting input while playing
   std::array<uint16_t, SessionGrid::kColumns> session_seen_routes_{};
   bool session_seen_playing_ = false;
   bool session_locked() const;
   void handle_session();
+  void move_session_cursor(int rows, int columns);
   void open_session_editor(SessionSlotKey key);
   void open_session_cell_menu();
   void open_session_reference_menu(SessionSlotKey key);
@@ -473,6 +505,8 @@ class App {
   bool focus_session_slot(SessionSlotKey key);
   void play_session_editor();
   bool send_session(Engine::SessionAction action, bool immediate = false, bool cancel_cue = false);
+  bool send_session_at(SessionSlotKey target, Engine::SessionAction action,
+                       bool immediate = false, bool cancel_cue = false);
   void draw_session(Canvas& canvas);
   void pointer_session(const Gesture& gesture);
   void update_session_notice();
