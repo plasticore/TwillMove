@@ -476,7 +476,7 @@ void Engine::reconcile_session_pending(const Snapshot& next, const std::array<in
   if (cancelled) reply_session(cancelled, SessionResult::Stale);
 }
 
-void Engine::reconcile_session_snapshot(const Snapshot& next) {
+void Engine::reconcile_session_snapshot(const Snapshot& next, bool reconcile_voices) {
   const Snapshot& old = *snap_;
   // Every read of outgoing sources (and their note-offs) occurs before the old Snapshot is retired.
   // Compatible content/recording edits can ride the same runs; a changed Scene, route, clock or
@@ -544,10 +544,13 @@ void Engine::reconcile_session_snapshot(const Snapshot& next) {
       p.samples = 0;
     }
   }
-  for (auto& v : voices_) {
-    const bool pad = v->live_owner >= int(kTrackLiveKeys + kPerformanceInputStart);
-    if ((v->sequenced || pad || v->arp_source) && v->track >= 0 && v->track < int(old.tracks.size()) && old.tracks[v->track].track_id)
-      v->track = v->track < kMaxTracks ? to[v->track] : -1;
+  if (reconcile_voices) {
+    // Group routing uses its broader source map for *all* audio owners, exactly once.
+    for (auto& v : voices_) {
+      const bool pad = v->live_owner >= int(kTrackLiveKeys + kPerformanceInputStart);
+      if ((v->sequenced || pad || v->arp_source) && v->track >= 0 && v->track < int(old.tracks.size()) && old.tracks[v->track].track_id)
+        v->track = v->track < kMaxTracks ? to[v->track] : -1;
+    }
   }
   // Controller cache and hold duration follow the physical track across reordering.
   int16_t sent[kMaxTracks][2];

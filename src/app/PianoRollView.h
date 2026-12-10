@@ -156,6 +156,7 @@ class PianoRollView {
   bool pressed_empty_ = false;  // a finger went down on an empty cell: its tap adds a note
   bool pressed_lane_ = false;   // the press was in the lane strip
   int key_held_ = -1, key_track_ = -1;  // a key held down with the pointer: sounding, like a MIDI key
+  MixInputTarget key_mix_target_{};  // follows the original track during a touch/drag gesture
 };
 
 }  // namespace twill

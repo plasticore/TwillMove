@@ -306,13 +306,14 @@ void App::handle_performance(const InputState& state, uint64_t now) {
     message(audio_ok_ ? "Track layout updating; play the pad again" : "Audio unavailable", 2);
     return;
   }
+  const auto mix_target = mix_input_target(track);
   for (size_t i = 0; i < kPads.size(); ++i) {
     auto& pad = performance_.pads[i];
     if (pad.down || !pressed(kPads[i])) continue;
     const uint8_t pitch = performance_pitch(track, i);
     const bool arp_input = arp_matches_input(performance_.focus);
     if (!engine_->live_input(Engine::kPerformanceInputStart + i, track, pitch, kPadVelocity,
-                             performance_.focus, arp_input ? arp_.clip : 0)) {
+                             performance_.focus, arp_input ? arp_.clip : 0, mix_target)) {
       message("Audio command queue full", 2);
       continue;
     }

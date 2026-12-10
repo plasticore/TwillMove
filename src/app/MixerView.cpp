@@ -13,6 +13,13 @@ constexpr int kRows = 6;  // under the level: pan, three sends, mute, solo
 const char* const kRowNames[] = {"Level", "Pan", "Chorus", "Delay", "Reverb", "Mute", "Solo"};
 const char* const kMasterRowNames[] = {"Level", "EQ low", "EQ mid", "EQ high", "", "", ""};
 const char* const kMasterRowShort[] = {"Level", "Low", "Mid", "High", "", "", ""};  // narrow strips
+constexpr const char* kRoutingTitle = "Group routing";
+
+std::string destination_name(int id) {
+  if (id == 0) return "Direct";
+  if (id >= 1 && id <= kMixGroupCount) return "Group " + std::to_string(id);
+  return "Invalid output";
+}
 }  // namespace
 
 MixerView::Layout MixerView::layout() const {
@@ -63,6 +70,7 @@ ParamId MixerView::param_at(int strip, int row) const {
 void MixerView::open_effects() {
   App& app = app_;
   std::vector<InspectorField> fields;
+  fields.push_back({"Group routing", [] { return std::string("open"); }, nullptr, [this] { open_routing(); }});
   for (const ParamInfo& info : effect_params()) {
     const ParamId id = info.id;
     fields.push_back({info.name, [&app, id] { return format_param(id, app.project().mix.get(id)); },
@@ -78,6 +86,156 @@ void MixerView::open_effects() {
   app.open_inspector("Effects", std::move(fields));
 }
 
+bool MixerView::routing_open() const {
+  return app_.inspector_open() && app_.inspector_title() == kRoutingTitle;
+}
+
+void MixerView::forget_project() {
+  if (routing_open()) app_.close_inspector();
+  routing_index_ = -1;
+  routing_track_id_ = routing_revision_ = 0;
+  bus_id_ = 1;
+  bus_peaks_.fill(0);
+}
+
+void MixerView::select_routing_track(int index) {
+  const auto& tracks = app_.project().tracks;
+  routing_index_ = index >= 0 && index < int(tracks.size()) ? index : -1;
+  routing_track_id_ = routing_index_ >= 0 ? tracks[size_t(routing_index_)].session_id : 0;
+  routing_revision_ = app_.history().revision();
+  // Panel track selection is not an audition, an ARP target change or a transport command.
+  if (routing_index_ >= 0) strip_ = routing_index_;
+}
+
+int MixerView::routing_track() const {
+  const auto& tracks = app_.project().tracks;
+  if (!routing_track_id_)
+    return routing_revision_ == app_.history().revision() && routing_index_ >= 0 &&
+           routing_index_ < int(tracks.size()) ? routing_index_ : -1;
+  int found = -1;
+  for (size_t i = 0; i < tracks.size(); ++i) {
+    if (tracks[i].session_id != routing_track_id_) continue;
+    if (found >= 0) return -1;
+    found = int(i);
+  }
+  return found;
+}
+
+void MixerView::change_destination(int step) {
+  const int i = routing_track();
+  if (i < 0) { app_.message("Choose a track first"); return; }
+  const Track& t = app_.project().tracks[size_t(i)];
+  if (!track_supports_mix_group(t)) {
+    app_.message(t.instrument == InstrumentType::MidiOut ? "MIDI Out uses its MIDI port" : "Plugin output is Direct only");
+    return;
+  }
+  if (t.mix_group > kMixGroupCount) { app_.message("Invalid output; edit rejected"); return; }
+  if (app_.mix_transport_busy()) { app_.message("Stop playback and disarm recording to change the output", 3); return; }
+  if (i >= app_.platform().max_tracks()) { app_.message("This track is not played on this device"); return; }
+  const int id = std::clamp(int(t.mix_group) + step, 0, kMixGroupCount);
+  if (id == t.mix_group) return;
+  if (!app_.history().set_track_mix_group(i, id)) { app_.message("Output edit rejected"); return; }
+  routing_revision_ = app_.history().revision();
+  if (id) bus_id_ = id;
+}
+
+void MixerView::change_bus(BusControl control, int step, bool coarse, bool toggle) {
+  const bool keep_legacy_selection = routing_track() >= 0;
+  const auto& before = app_.project().mix_groups[size_t(bus_id_ - 1)];
+  auto next = before;
+  // Both are in linear percent. Integer step arithmetic makes unity and centre reachable
+  // without drift; the displayed value always describes the model, not a second UI copy.
+  const int delta = (coarse ? 10 : 1) * step;
+  switch (control) {
+    case BusControl::Level:
+      next.level = std::clamp(int(std::lround(before.level * 100)) + delta, 0,
+                              int(kMixGroupMaxLevel * 100)) / 100.0f; break;
+    case BusControl::Pan:
+      next.pan = std::clamp(int(std::lround(before.pan * 100)) + delta, -100, 100) / 100.0f; break;
+    case BusControl::Mute: next.mute = toggle ? !before.mute : step > 0; break;
+    case BusControl::Solo: next.solo = toggle ? !before.solo : step > 0; break;
+  }
+  if (next == before) return;
+  if (!app_.history().set_mix_group(bus_id_, next)) { app_.message("Group edit rejected"); return; }
+  if (keep_legacy_selection) routing_revision_ = app_.history().revision();
+}
+
+void MixerView::open_routing() {
+  select_routing_track(is_master(strip_) ? -1 : strip_);
+  const int i = routing_track();
+  if (i >= 0) {
+    const int id = app_.project().tracks[size_t(i)].mix_group;
+    if (id > 0 && id <= kMixGroupCount) bus_id_ = id;
+  }
+  // Discard peaks from before the inspector was opened (including a different song).
+  for (int bus = 0; bus < kMixGroupCount; ++bus) app_.engine().take_group_peak(bus);
+  bus_peaks_.fill(0);
+  bus_peaks_us_ = app_.platform().micros();
+  std::vector<InspectorField> f;
+  f.push_back({"Track", [this] {
+      const int i = routing_track();
+      return i < 0 ? std::string("Choose track") : std::to_string(i + 1) + " " + app_.project().tracks[size_t(i)].name;
+    }, [this](int step, bool) {
+      const int n = int(app_.project().tracks.size()), i = routing_track();
+      if (n > 0) select_routing_track(i < 0 ? (step > 0 ? 0 : n - 1) : (i + step + n) % n);
+    }});
+  f.push_back({"Output", [this] {
+      const int i = routing_track();
+      if (i < 0) return std::string("Select track");
+      const Track& t = app_.project().tracks[size_t(i)];
+      if (t.mix_group && (t.mix_group > kMixGroupCount || !track_supports_mix_group(t))) return std::string("Invalid output");
+      if (!track_supports_mix_group(t)) return std::string(t.instrument == InstrumentType::MidiOut ? "MIDI port" : "Direct only");
+      return destination_name(t.mix_group);
+    }, [this](int step, bool) { change_destination(step); }});
+  f.push_back({"Engine", [this] {
+      return std::string(routing_track() >= app_.platform().max_tracks() ? "Track not played here" : app_.mix_snapshot_status());
+    }, nullptr});
+  f.push_back({"GROUP BUS", nullptr, nullptr, nullptr, true});
+  f.push_back({"Edit bus", [this] { return destination_name(bus_id_); },
+    [this](int step, bool) { bus_id_ = std::clamp(bus_id_ + step, 1, kMixGroupCount); }});
+  f.push_back({"Members", [this] {
+      const auto& tracks = app_.project().tracks;
+      return std::to_string(std::count_if(tracks.begin(), tracks.end(), [this](const Track& t) {
+        return t.mix_group == bus_id_;
+      }));
+    }, nullptr});
+  f.push_back({"Level", [this] {
+      return std::to_string(std::lround(app_.project().mix_groups[size_t(bus_id_ - 1)].level * 100)) + "%";
+    }, [this](int step, bool coarse) { change_bus(BusControl::Level, step, coarse); }});
+  f.push_back({"Balance", [this] {
+      const int v = int(std::lround(app_.project().mix_groups[size_t(bus_id_ - 1)].pan * 100));
+      return !v ? std::string("Centre") : std::string(v < 0 ? "L " : "R ") + std::to_string(std::abs(v));
+    }, [this](int step, bool coarse) { change_bus(BusControl::Pan, step, coarse); }});
+  for (BusControl control : {BusControl::Mute, BusControl::Solo}) {
+    f.push_back({control == BusControl::Mute ? "Mute" : "Solo", [this, control] {
+        const auto& g = app_.project().mix_groups[size_t(bus_id_ - 1)];
+        return std::string((control == BusControl::Mute ? g.mute : g.solo) ? "On" : "Off");
+      }, [this, control](int step, bool) { change_bus(control, step, false); },
+      [this, control] { change_bus(control, 0, false, true); }});
+  }
+  f.push_back({"Dry peak", [this] {
+      if (!app_.audio_ok()) return std::string("Unavailable");
+      const float peak = bus_peaks_[size_t(bus_id_ - 1)];
+      if (!(peak > 0)) return std::string("-inf dBFS");
+      char text[32];
+      std::snprintf(text, sizeof text, "%+.1f dBFS", 20.0f * std::log10(peak));
+      return std::string(text);
+    }, nullptr});
+  f.push_back({"Song format", [this] {
+      return std::string(has_mix_routing(app_.project()) ? ".twill v2 (Move)" : ".twill v1");
+    }, nullptr});
+  app_.open_inspector(kRoutingTitle, std::move(f));
+}
+
+void MixerView::tick_routing() {
+  if (!routing_open()) return;
+  const uint64_t now = app_.platform().micros();
+  if (now - bus_peaks_us_ < 150000) return;
+  bus_peaks_us_ = now;
+  for (int i = 0; i < kMixGroupCount; ++i) bus_peaks_[size_t(i)] = app_.engine().take_group_peak(i);
+  app_.invalidate(app_.inspector_rect());  // includes queue / adoption status even while stopped
+}
+
 void MixerView::handle_input() {
   const InputTracker& in = app_.input();
   Project& p = app_.project();
@@ -87,7 +245,8 @@ void MixerView::handle_input() {
   bool changed = false;
 
   if (in.pressed(kX)) {
-    open_effects();
+    if (in.held(kL)) open_routing();
+    else open_effects();
     return;
   }
   // Y: hear the track (as in the sound view).
@@ -196,6 +355,14 @@ void MixerView::set_value(int strip, int row, float v) {
   else app_.history().set_track_param(strip, id, v);
 }
 
+bool MixerView::pointer_routing_button(const Gesture& g) {
+  if (g.kind != Gesture::Press || g.button != 1) return false;
+  const auto l = layout();
+  if (!Rect{l.labels.x, l.top, l.labels.w, l.name_h}.contains(g.x, g.y)) return false;
+  open_routing();
+  return true;
+}
+
 void MixerView::pointer(const Gesture& g) {
   const Layout l = layout();
   const Rect content = app_.content_rect();
@@ -271,6 +438,7 @@ void MixerView::pointer(const Gesture& g) {
 }
 
 void MixerView::tick() {
+  tick_routing();
   // Meters: rise at once, fall back slowly.
   const int n = int(app_.project().tracks.size());
   meters_.resize(size_t(n), 0.0f);
@@ -304,6 +472,7 @@ void MixerView::tick() {
 
 std::vector<Hint> MixerView::hints() const {
   const InputTracker& in = app_.input();
+  if (in.held(kL)) return {{"X", "group routing"}};
   if (in.held(kA)) return {{"D-pad", "change"}, {"R+", "bigger steps"}};
   if (!is_master(strip_) && (row_ == kMute || row_ == kSolo)) return {{"A", "switch"}, {"Y", "listen"}, {"X", "effects"}};
   if (is_master(strip_)) return {{"A+D-pad", "change"}, {"B", "reset"}, {"X", "effects"}, {"Start", "play"}};
@@ -326,6 +495,12 @@ void MixerView::draw(Canvas& c) {
 
   // Row labels, on a sheet like the arrangement's track headers.
   c.fill(l.labels, th.panel);
+  const int inset = std::max(1, int(app_.u(3)));
+  const Rect groups{l.labels.x + inset, l.top + inset, l.labels.w - 2 * inset, l.name_h - 2 * inset};
+  c.stroke_rect(groups, line, th.grid_bar);
+  const std::string groups_label = fit_text(label_f, "GROUPS", groups.w - 2 * inset);
+  c.text(label_f, groups.x + (groups.w - label_f.measure(groups_label.c_str())) / 2,
+         label_f.baseline_in(groups.y, groups.h), groups_label.c_str(), th.text);
   auto row_y = [&](int row) { return this->row_y(l, row); };
   auto row_h = [&](int row) { return row_height(l, row); };
   for (int row = 0; row < kNumRows; ++row) {
@@ -346,6 +521,10 @@ void MixerView::draw(Canvas& c) {
     // size first; only then is it cut short.
     c.fill(Rect{sr.x + pad, l.top + int(app_.u(4)), sr.w - 2 * pad, int(app_.u(4))}, col);
     std::string name = caps(master ? "Master" : p.tracks[size_t(s)].name);
+    if (!master && p.tracks[size_t(s)].mix_group) {
+      const int id = p.tracks[size_t(s)].mix_group;
+      name = (id > kMixGroupCount ? std::string("! ") : "G" + std::to_string(id) + " ") + name;
+    }
     const Font* nf = &name_f;
     for (float size = 12; size >= 10 && nf->measure(name.c_str()) > sr.w - pad; size -= 2)
       nf = &Font::get(FontFace::CondensedBold, app_.u(size));

@@ -22,6 +22,25 @@ struct SongAppendRecord {
   std::vector<Target> targets;
 };
 
+// Edit by stable identity in an installed Session. Arrangement-only routing may
+// use the legacy track index when neither the record nor current track has an ID.
+// The app clears history on project replacement, and moves undo/redo in order.
+Track* EditHistory::resolve_authored_track(const Edit& e, bool allow_uninstalled) {
+  const uint64_t epoch = session_ ? session_->epoch : 0;
+  if (e.slot_key.epoch != epoch || (session_ && !epoch && !allow_uninstalled)) return nullptr;
+  if (!e.slot_key.track)
+    return !epoch && e.track >= 0 && e.track < int(p_.tracks.size()) &&
+           !p_.tracks[size_t(e.track)].session_id ? &p_.tracks[size_t(e.track)] : nullptr;
+  if (session_ && !epoch) return nullptr;  // the grid cannot own identities yet
+  Track* target = nullptr;
+  for (Track& track : p_.tracks) {
+    if (track.session_id != e.slot_key.track) continue;
+    if (target) return nullptr;
+    target = &track;
+  }
+  return target;
+}
+
 bool EditHistory::apply(const Edit& e) {
   switch (e.kind) {
     case Edit::Kind::AddNote: {
@@ -137,30 +156,37 @@ bool EditHistory::apply(const Edit& e) {
       return true;
     }
     case Edit::Kind::SetTrackPerformanceArp: {
-      if (session_ && (session_->epoch != e.slot_key.epoch || !e.slot_key.track)) return false;
-      Track* target = nullptr;
-      if (e.slot_key.track) {
-        for (Track& track : p_.tracks) {
-          if (track.session_id != e.slot_key.track) continue;
-          if (target) return false;  // ambiguous identity is not an editable track
-          target = &track;
-        }
-      } else if (!session_ && e.track >= 0 && e.track < int(p_.tracks.size()) &&
-                 !p_.tracks[size_t(e.track)].session_id) {
-        target = &p_.tracks[size_t(e.track)];
-      }
+      Track* target = resolve_authored_track(e);
       if (!target || target->performance_arp != e.track_before.performance_arp ||
           !perf_arp_valid(e.track_after.performance_arp)) return false;
       target->performance_arp = e.track_after.performance_arp;
       return true;
     }
+    case Edit::Kind::SetTrackMixGroup: {
+      Track* t = resolve_authored_track(e, true);
+      if (!t || t->mix_group != e.before || e.after < 0 || e.after > kMixGroupCount ||
+          (e.after != 0 && !track_supports_mix_group(*t))) return false;
+      t->mix_group = uint8_t(e.after);
+      return true;
+    }
+    case Edit::Kind::SetMixGroup: {
+      if ((session_ && session_->epoch != e.slot_key.epoch) || e.track < 1 || e.track > kMixGroupCount ||
+          !mix_group_valid(e.group_after)) return false;
+      auto& group = p_.mix_groups[size_t(e.track - 1)];
+      if (group != e.group_before) return false;
+      group = e.group_after;
+      return true;
+    }
     case Edit::Kind::ChangeTrack: {
-      if (e.track < 0 || e.track >= int(p_.tracks.size())) return false;
+      if (e.track < 0 || e.track >= int(p_.tracks.size()) || e.track_after.mix_group > kMixGroupCount ||
+          (e.track_after.mix_group && !track_supports_mix_group(e.track_after))) return false;
       Track t = e.track_after;
       const Track& current = p_.tracks[size_t(e.track)];
       t.arrangement = current.arrangement;
       t.session_id = current.session_id;
       t.session_reset = current.session_reset + (e.track_before.session_reset != e.track_after.session_reset);
+      t.mix_track_id = current.mix_track_id;
+      t.mix_source_reset = current.mix_source_reset + e.reset_mix_source;
       p_.tracks[size_t(e.track)] = std::move(t);
       return true;
     }
@@ -197,6 +223,7 @@ Edit EditHistory::inverse(const Edit& e) {
     case Edit::Kind::MoveTrack:
     case Edit::Kind::SetSong:
     case Edit::Kind::AppendSong:
+    case Edit::Kind::SetTrackMixGroup:
       inv.before = e.after;
       inv.after = e.before;
       break;
@@ -208,6 +235,9 @@ Edit EditHistory::inverse(const Edit& e) {
       break;
     case Edit::Kind::SetSessionSlot:
       std::swap(inv.slot_before, inv.slot_after);
+      break;
+    case Edit::Kind::SetMixGroup:
+      std::swap(inv.group_before, inv.group_after);
       break;
     case Edit::Kind::SetPerformanceAxis:
       std::swap(inv.axes_before, inv.axes_after);
@@ -239,11 +269,14 @@ void EditHistory::record(const Edit& e) {
   }
   bool mergeable = e.kind == Edit::Kind::SetTrackParam || e.kind == Edit::Kind::SetTempo ||
                    e.kind == Edit::Kind::SetProjectParam || e.kind == Edit::Kind::SetSwing ||
-                   e.kind == Edit::Kind::SetTimeSig;
+                   e.kind == Edit::Kind::SetTimeSig ||
+                   (e.kind == Edit::Kind::SetMixGroup && e.param != kParamNone);
   if (mergeable && last_mergeable_ && !undo_.empty() && undo_.back().size() == 1) {
     Edit& last = undo_.back()[0];
-    if (last.kind == e.kind && last.track == e.track && last.param == e.param) {
-      last.after = e.after;
+    if (last.kind == e.kind && last.track == e.track && last.param == e.param &&
+        last.slot_key.epoch == e.slot_key.epoch) {
+      if (e.kind == Edit::Kind::SetMixGroup) last.group_after = e.group_after;
+      else last.after = e.after;
       return;
     }
   }
@@ -405,21 +438,60 @@ bool EditHistory::set_track_performance_arp(int track, const PerfArpSettings& se
   return true;
 }
 
+bool EditHistory::set_track_mix_group(int track, int group_id) {
+  if (track < 0 || track >= int(p_.tracks.size()) || group_id < 0 || group_id > kMixGroupCount)
+    return false;
+  const auto& t = p_.tracks[size_t(track)];
+  if (group_id && !track_supports_mix_group(t)) return false;
+  Edit e = Edit::of(Edit::Kind::SetTrackMixGroup);
+  e.track = track;
+  e.slot_key = {session_ ? session_->epoch : 0, 0, t.session_id};
+  e.before = float(t.mix_group);
+  e.after = float(group_id);
+  if (!apply(e)) return false;
+  if (e.before != e.after) record(e);
+  return true;
+}
+
+bool EditHistory::set_mix_group(int group_id, const MixGroupSettings& settings) {
+  if (group_id < 1 || group_id > kMixGroupCount || !mix_group_valid(settings)) return false;
+  const auto before = p_.mix_groups[size_t(group_id - 1)];
+  if (before == settings) return true;
+  Edit e = Edit::of(Edit::Kind::SetMixGroup);
+  e.track = group_id;
+  e.slot_key.epoch = session_ ? session_->epoch : 0;
+  e.group_before = before;
+  e.group_after = settings;
+  if (before.mute == settings.mute && before.solo == settings.solo) {
+    if (before.pan == settings.pan) e.param = kParamLevel;
+    else if (before.level == settings.level) e.param = kParamPan;
+  }
+  if (!apply(e)) return false;
+  record(e);
+  return true;
+}
+
 void EditHistory::change_track(int track, const Track& updated) {
+  change_track_settings(track, updated, false);
+}
+
+void EditHistory::change_track_settings(int track, const Track& updated, bool reset_mix_source) {
   if (track < 0 || track >= int(p_.tracks.size())) return;
   Track before = p_.tracks[size_t(track)];
   Track after = updated;
+  // A conversion must never silently disconnect a group: return to Direct first.
+  if (after.mix_group > kMixGroupCount || (after.mix_group && !track_supports_mix_group(after))) return;
   if (after.session_id != before.session_id) after.session_reset = before.session_reset;
   after.arrangement = before.arrangement;
-  if (after == before && after.session_reset == before.session_reset) return;
+  if (!reset_mix_source && after == before && after.session_reset == before.session_reset) return;
   before.arrangement.clear();  // not needed in the undo record
   after.arrangement.clear();
   Edit e = Edit::of(Edit::Kind::ChangeTrack);
   e.track = track;
   e.track_before = std::move(before);
   e.track_after = std::move(after);
-  apply(e);
-  record(e);
+  e.reset_mix_source = reset_mix_source;
+  if (apply(e)) record(e);
 }
 
 ClipId EditHistory::reserve_clip_id() {
@@ -775,6 +847,13 @@ void EditHistory::set_arrangement(int track, std::vector<Placement> placements) 
   record(e);
 }
 
+bool EditHistory::moves_routed_track(int from, int to) const {
+  const auto [first, last] = std::minmax(from, to);
+  if (first < 0 || last >= int(p_.tracks.size()) || first == last) return false;
+  return std::any_of(p_.tracks.begin() + first, p_.tracks.begin() + last + 1,
+                     [](const Track& t) { return t.mix_group != 0; });
+}
+
 void EditHistory::move_track(int from, int to) {
   const int n = int(p_.tracks.size());
   if (from < 0 || from >= n || to < 0 || to >= n || from == to) return;
@@ -801,7 +880,7 @@ void EditHistory::clear_track(int track) {
     ++fresh.session_reset;
   }
   set_arrangement(track, {});
-  change_track(track, fresh);
+  change_track_settings(track, fresh, true);
   end_group();
 }
 
@@ -811,6 +890,18 @@ void EditHistory::begin_group() {
 
 void EditHistory::end_group() {
   if (group_depth_ > 0) --group_depth_;
+}
+
+bool EditHistory::mix_destination_pending(bool redo) const {
+  const auto& stack = redo ? redo_ : undo_;
+  return !stack.empty() && std::any_of(stack.back().begin(), stack.back().end(), [this](const Edit& e) {
+    // Reversing a move reverses its endpoints, but not the span of shifted tracks.
+    // Without any route edit, the first move that shifts a routed track necessarily
+    // has a span containing that track in its current position.
+    return e.kind == Edit::Kind::SetTrackMixGroup ||
+           (e.kind == Edit::Kind::ChangeTrack && e.track_before.mix_group != e.track_after.mix_group) ||
+           (e.kind == Edit::Kind::MoveTrack && moves_routed_track(int(e.before), int(e.after)));
+  });
 }
 
 bool EditHistory::undo_removes_session_clip(const SessionGrid& grid) const {

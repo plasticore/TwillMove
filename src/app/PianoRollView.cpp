@@ -1760,6 +1760,7 @@ void PianoRollView::let_go() {
   if (key_held_ >= 0 && key_track_ >= 0 && key_track_ < int(app_.project().tracks.size()))
     app_.engine().live_note(key_track_, uint8_t(key_held_), 0);
   key_held_ = key_track_ = -1;
+  key_mix_target_ = {};
 }
 
 void PianoRollView::pointer(const Gesture& g) {
@@ -1821,7 +1822,8 @@ void PianoRollView::pointer(const Gesture& g) {
           cursor_pitch_ = input_pitch(rows_[size_t(r)]);
           key_held_ = cursor_pitch_;
           key_track_ = app_.track();
-          app_.engine().live_note(key_track_, uint8_t(key_held_), 100);
+          key_mix_target_ = app_.mix_input_target(key_track_);
+          app_.engine().live_note(key_track_, uint8_t(key_held_), 100, key_mix_target_);
           app_.invalidate(content);
         }
         return;
@@ -1967,7 +1969,7 @@ void PianoRollView::pointer(const Gesture& g) {
           if (sounded == key_held_) return;
           app_.engine().live_note(key_track_, uint8_t(key_held_), 0);
           key_held_ = cursor_pitch_ = sounded;
-          app_.engine().live_note(key_track_, uint8_t(key_held_), 100);
+          app_.engine().live_note(key_track_, uint8_t(key_held_), 100, key_mix_target_);
           app_.invalidate(content);
           return;
         }

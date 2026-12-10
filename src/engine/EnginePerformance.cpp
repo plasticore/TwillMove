@@ -96,11 +96,15 @@ void Engine::release_track_expression(int track) {
   }
 }
 
-void Engine::reconcile_performance_routes(const Snapshot& next) {
+void Engine::reconcile_performance_routes(const Snapshot& next, const MixTrackMatches* matched) {
   const auto& old = *snap_;
   const auto dest = [&](int i) {
-    if (i < 0 || i >= int(old.tracks.size()) || old.session.epoch != next.session.epoch) return -1;
+    if (i < 0 || i >= kMaxTracks || i >= int(old.tracks.size()) || old.session.epoch != next.session.epoch) return -1;
     const auto& was = old.tracks[i];
+    if (matched) {
+      const int j = matched->new_for_old[i];
+      return j >= 0 && same_route(was, next.tracks[j]) ? j : -1;
+    }
     for (int j = 0; j < int(next.tracks.size()) && j < kMaxTracks; ++j)
       if ((was.track_id ? next.tracks[j].track_id == was.track_id : j == i) && same_route(was, next.tracks[j]))
         return j;

@@ -7,6 +7,7 @@
 #include <string>
 #include <vector>
 
+#include "model/MixRouting.h"
 #include "model/PerformanceArpSettings.h"
 #include "model/Scale.h"
 
@@ -376,6 +377,10 @@ struct Track {
   // equality do not persist or compare either value.
   uint64_t session_id = 0;
   uint64_t session_reset = 0;
+  // Control-thread ownership for routing even on Arrangement-only builds, where
+  // Session never assigns IDs. Moves/copies retain it; files and content equality do not.
+  uint64_t mix_track_id = next_mix_track_id();
+  uint64_t mix_source_reset = 0;  // clear/undo advance it, never revive the old audio source
   std::string name;
   uint32_t colour = 0;  // index into the theme's track colours, kept when the track moves
   InstrumentType instrument = InstrumentType::Macro;
@@ -401,9 +406,13 @@ struct Track {
 #endif
   bool mute = false, solo = false;
   std::vector<Placement> arrangement;  // sorted by start
+  uint8_t mix_group = 0;               // 0 direct to Master, 1..kMixGroupCount; follows the track
   PerfArpSettings performance_arp{};   // track-owned authored defaults, never in a sound preset
 
   bool operator==(const Track& o) const;
+
+ private:
+  static uint64_t next_mix_track_id() noexcept;
 };
 
 // A track's sound, as a sound preset or kit keeps it: the instrument and everything on the sound
@@ -488,6 +497,7 @@ struct Project {
   ScaleContext scale_context() const { return {key, scale, scale_lock}; }
   PerformanceMapping performance_axes;     // project input assignment only (optional PROJ v12)
   MixSettings mix;                         // file version 3
+  std::array<MixGroupSettings, kMixGroupCount> mix_groups{};  // ID minus one; optional ROUT
   MidiClock midi_clock = MidiClock::Off;   // file version 4
   int swing = kSwingStraight;              // file version 10, with swing_grid
   SwingGrid swing_grid = SwingGrid::Sixteenths;

@@ -34,7 +34,7 @@ void App::handle_pointer() {
     }
     if (inspector_open() &&
         ((view_ == View::Session && !session_route_panel_ && (engine_->playing() || session_locked())) ||
-         (session_roll() && session_locked())))
+         (session_locked() && (session_roll() || (view_ == View::Mixer && !mixer_->routing_open())))))
       close_inspector();
     if (inspector_open()) {
       pointer_inspector(g);
@@ -48,6 +48,7 @@ void App::handle_pointer() {
 }
 
 void App::pointer_view(const Gesture& g) {
+  if (view_ == View::Mixer && mixer_->pointer_routing_button(g)) return;
   if (session_locked() && view_ != View::Session) return;
   switch (view_) {
     case View::Arrangement: arrangement_->pointer(g); break;

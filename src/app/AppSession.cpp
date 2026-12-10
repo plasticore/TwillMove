@@ -103,7 +103,8 @@ void App::handle_session() {
   const int track = session_grid_.track_index(project_, session_column_);
   if (input.pressed(kY) && !engine_->playing()) {
     const Clip* clip = project_.find_clip(slot->clip);
-    if (clip && !clip->notes.empty()) engine_->audition(track, clip->notes.front().pitch, 0.25f);
+    if (clip && !clip->notes.empty())
+      engine_->audition(track, clip->notes.front().pitch, 0.25f, mix_input_target(track));
   }
 
   const bool clear = input.held(kA | kB) && input.pressed(kA | kB);

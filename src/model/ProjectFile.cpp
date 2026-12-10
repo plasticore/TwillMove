@@ -8,7 +8,6 @@ namespace twill {
 
 namespace {
 
-constexpr uint32_t kFormatVersion = 1;
 constexpr uint16_t kProjVersion = 10, kProjVersionWithScaleLock = 11, kProjVersionWithPerformanceMapping = 12;
 constexpr uint16_t kTrakVersion = 14, kTrakVersionWithPerformanceArp = 15;
 constexpr uint16_t kClipVersion = 2, kClipVersionWithMutedNotes = 3;
@@ -105,10 +104,11 @@ std::vector<uint8_t> save_project(const Project& p) {
 }
 
 std::vector<uint8_t> save_project(const Project& p, const SessionFileLayout* session) {
-  if (session && !session->valid_song(p)) return {};
+  if (!valid_mix_routing(p) || (session && !session->valid_song(p))) return {};
+  const bool routed = has_mix_routing(p);
   Writer w;
   w.tag("TWIL");
-  w.u32(kFormatVersion);
+  w.u32(routed ? kProjectFormatRouting : kProjectFormatLegacy);
 
   size_t c = w.begin_chunk("PROJ");
   // Opt in only to tails the song actually needs. Legacy files and sound presets keep their
@@ -323,6 +323,19 @@ std::vector<uint8_t> save_project(const Project& p, const SessionFileLayout* ses
       w.end_chunk(c);
     }
   }
+  if (routed) {
+    c = w.begin_chunk("ROUT");
+    w.u16(kMixRoutingChunkVersion);
+    w.u8(kMixGroupCount);
+    w.u8(uint8_t(p.tracks.size()));
+    for (const auto& group : p.mix_groups) {
+      w.f32(group.level);
+      w.f32(group.pan);
+      w.u8(uint8_t(unsigned(group.mute) | (unsigned(group.solo) << 1)));
+    }
+    for (const auto& t : p.tracks) w.u8(t.mix_group);
+    w.end_chunk(c);
+  }
   return w.take();
 }
 
@@ -344,9 +357,12 @@ bool load_sound(const uint8_t* data, size_t size, Track& out, std::string& error
     return false;
   }
   Track t;
-  // A preset changes the instrument, never the target track's musical input defaults.
-  // Also applies when a project with a non-default TRAK v15 is passed as a sound.
+  // A preset changes the instrument, not the target's musical defaults or mix route,
+  // even if a whole project carrying TRAK v15/ROUT was passed as a sound.
   t.performance_arp = out.performance_arp;
+  t.mix_group = out.mix_group;
+  t.mix_track_id = out.mix_track_id;
+  t.mix_source_reset = out.mix_source_reset;
   copy_sound(p.tracks[0], t);
   t.name = p.tracks[0].name;
   out = t;
@@ -365,8 +381,9 @@ bool load_project(const uint8_t* data, size_t size, Project& out, std::string& e
     error = "not a project file";
     return false;
   }
-  uint32_t format = r.u32();
-  if (!r.ok() || format == 0 || format > kFormatVersion) {
+  const uint32_t format = r.u32();
+  if (!r.ok() || (format != kProjectFormatLegacy &&
+      (format != kProjectFormatRouting || std::memcmp(tag, "TWIL", 4) != 0))) {
     error = "project file is from a newer version of the app";
     return false;
   }
@@ -378,6 +395,8 @@ bool load_project(const uint8_t* data, size_t size, Project& out, std::string& e
   int layout_tracks = 0;
   bool have_standalone = false;
   bool have_song = false;
+  int route_tracks = -1;  // ROUT need not follow TRAK; bind its file-order IDs only after all tracks exist.
+  std::array<uint8_t, kMaxTracks> routes{};
   uint16_t proj_version = 0;
 #if TWILL_PLUGINS
   std::vector<std::pair<size_t, PluginSettings>> plugs;  // PLUG chunks, put on their tracks at the end
@@ -443,7 +462,33 @@ bool load_project(const uint8_t* data, size_t size, Project& out, std::string& e
         }
       }
       have_proj = true;
+    } else if (std::memcmp(tag, "ROUT", 4) == 0) {
+      const auto version = r.u16();
+      const int groups = r.u8(), tracks = r.u8();
+      if (!r.ok() || format != kProjectFormatRouting || route_tracks >= 0 ||
+          version != kMixRoutingChunkVersion || groups != kMixGroupCount || tracks > kMaxTracks ||
+          len != size_t(4 + kMixGroupCount * 9 + tracks)) {
+        error = "invalid or unsupported mix routing layout";
+        return false;
+      }
+      route_tracks = tracks;
+      for (auto& group : p.mix_groups) {
+        group.level = r.f32();
+        group.pan = r.f32();
+        const uint8_t flags = r.u8();
+        if ((flags & ~3u) || !mix_group_valid(group)) {
+          error = "invalid mix group settings";
+          return false;
+        }
+        group.mute = flags & 1u;
+        group.solo = flags & 2u;
+      }
+      for (int i = 0; i < tracks; ++i) routes[size_t(i)] = r.u8();
     } else if (std::memcmp(tag, "TRAK", 4) == 0) {
+      if (format == kProjectFormatRouting && p.tracks.size() >= size_t(kMaxTracks)) {
+        error = "too many tracks in routed project";
+        return false;
+      }
       Track t;
       const uint16_t version = r.u16();
       t.name = r.str();
@@ -680,6 +725,17 @@ bool load_project(const uint8_t* data, size_t size, Project& out, std::string& e
   if (!have_proj) {
     error = "project file has no project settings";
     return false;
+  }
+  if (format == kProjectFormatRouting) {
+    if (route_tracks != int(p.tracks.size())) {
+      error = "missing mix routing layout or track count mismatch";
+      return false;
+    }
+    for (size_t i = 0; i < p.tracks.size(); ++i) p.tracks[i].mix_group = routes[i];
+    if (!valid_mix_routing(p) || !has_mix_routing(p)) {
+      error = "invalid track mix group or empty routing feature";
+      return false;
+    }
   }
   if (proj_version < 9) {  // seven delay times then, 1/16 to 1/2: the same times among today's nine
     auto move = [](float v) { return float(std::max(0, std::min(6, int(v * 6 + 0.5f))) + 1) / (kDelayDivisions - 1); };

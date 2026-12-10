@@ -79,6 +79,7 @@ MacroParams macro_params_for(const MacroSettings& s, const ToneSettings& tone, f
 Engine::Engine(int max_voices, int max_synth_voices) : effects_(std::make_unique<Effects>()) {
   max_synth_voices_ = max_synth_voices > 0 && max_synth_voices < max_voices ? max_synth_voices : 0;
   reset_midi_cc();
+  for (auto& peak : group_peak_) peak.store(0.f, std::memory_order_relaxed);
   for (auto& off : urgent_off_) off.store(0, std::memory_order_relaxed);
   publish_session();
   max_voices_ = std::max(1, max_voices);
@@ -121,6 +122,16 @@ void Engine::sounding_zones(int track, std::vector<int>& out) const {
 
 bool Engine::submit(std::unique_ptr<Snapshot> snapshot) {
   collect_garbage();
+  // The usual producer is build_snapshot, but a direct engine client can also supply a projection.
+  // Never pass an untrusted bus subscript/gain to the callback or evict the last playable plan.
+  if (!snapshot || !snapshot->mix_routing_valid || snapshot->tracks.size() > kMaxTracks) return false;
+  for (const auto& t : snapshot->tracks)
+    if (t.mix_group && (!snapshot->mix_routing || t.mix_group > kMixGroupCount ||
+        (t.instrument != InstrumentType::Macro && t.instrument != InstrumentType::Sampler))) return false;
+  for (const auto& gain : snapshot->group_gains)
+    if (!(gain.left >= 0 && gain.left <= kMixGroupMaxLevel &&
+          gain.right >= 0 && gain.right <= kMixGroupMaxLevel)) return false;
+  snapshot->mix_command_watermark = command_sequence_;
   if (observer_) observer_->snapshot_event(Observer::SnapshotEvent::BeforeEnqueue, snapshot->revision);
   Snapshot* submitted = snapshot.release();
   if (incoming_.push(submitted)) return true;
@@ -166,16 +177,21 @@ void Engine::stop() { queue_command(Command{Command::Stop, 0, 0, 0, nullptr}); }
 void Engine::stop_song() { queue_command(Command{Command::StopSong, 0, 0, 0, nullptr}); }
 void Engine::set_tempo_override(double bpm) { queue_command(Command{Command::Tempo, 0, 0, bpm, nullptr}); }
 void Engine::locate(Tick t) { queue_command(Command{Command::Locate, 0, 0, double(t), nullptr}); }
-void Engine::audition(int track, uint8_t pitch, float seconds) {
-  queue_command(Command{Command::Audition, track, pitch, double(seconds), nullptr});
+void Engine::audition(int track, uint8_t pitch, float seconds, MixInputTarget mix) {
+  Command cmd{Command::Audition, track, pitch, double(seconds), nullptr};
+  cmd.mix_input = mix;
+  queue_command(cmd);
 }
-void Engine::live_note(int track, uint8_t pitch, uint8_t velocity) {
+void Engine::live_note(int track, uint8_t pitch, uint8_t velocity, MixInputTarget mix) {
   if (track < 0 || track >= kMaxTracks || pitch >= kMidiPitches) return;
-  queue_command(Command{velocity ? Command::LiveOn : Command::LiveOff, track, pitch,
-                        double(velocity), nullptr, 0, int(live_key(track, pitch))});
+  Command cmd{velocity ? Command::LiveOn : Command::LiveOff, track, pitch,
+              double(velocity), nullptr, 0, int(live_key(track, pitch))};
+  if (velocity) cmd.mix_input = mix;
+  queue_command(cmd);
 }
 
-bool Engine::live_input(size_t slot, int track, uint8_t pitch, uint8_t velocity, SessionSlotKey target, ClipId arp_intent) {
+bool Engine::live_input(size_t slot, int track, uint8_t pitch, uint8_t velocity, SessionSlotKey target,
+                        ClipId arp_intent, MixInputTarget mix) {
   if (slot >= kInputSlots || (velocity && (track < 0 || track >= kMaxTracks || pitch >= kMidiPitches ||
                                             bool(target.epoch) != bool(target.track) || (arp_intent && !target.track) || velocity > 127)))
     return false;
@@ -185,10 +201,37 @@ bool Engine::live_input(size_t slot, int track, uint8_t pitch, uint8_t velocity,
   cmd.session.track = target.track;
   cmd.session.scene = target.scene;
   cmd.arp_clip = arp_intent;
+  if (velocity) cmd.mix_input = mix;
   return queue_command(cmd);
 }
 
+bool Engine::has_authored_mix_target(const Command& c) const {
+  return c.mix_input.track_id && (c.mix_input.routed || group_mixer_.active());
+}
+
+int Engine::resolve_mix_input(const Command& c, int track, bool session_bound) const {
+  if (!snap_) return -1;
+  if (!has_authored_mix_target(c)) return track;  // preserve the all-direct legacy input path
+  const auto& key = c.mix_input;
+  if (key.project_generation != snap_->mix_project_generation) return -1;
+  int found = -1;
+  for (int i = 0; i < int(snap_->tracks.size()); ++i) {
+    const auto& t = snap_->tracks[i];
+    if (t.mix_track_id != key.track_id) continue;
+    if (found >= 0 || t.mix_source_reset != key.source_reset || t.mix_group != key.group ||
+        t.instrument != key.instrument) return -1;
+    found = i;
+  }
+  // A Scene's explicit live owner remains narrower than an audio source ID.
+  return session_bound && found != track ? -1 : found;
+}
+
 void Engine::apply_ordered_command(const Command& cmd) {
+  // Snapshots are adopted before the FIFO. Do not let an older unbound attack fall through to
+  // the new occupant/path when a grouped topology changed. Off has independent source ownership.
+  if ((cmd.kind == Command::Audition || (cmd.kind == Command::LiveOn && !cmd.session.track)) &&
+      !has_authored_mix_target(cmd) && cmd.track >= 0 && cmd.track < kMaxTracks &&
+      cmd.sequence <= stale_mix_index_[cmd.track]) return;
   if (session_mode_.load() && playing_.load() && (cmd.kind == Command::Play || cmd.kind == Command::Locate))
     return;
   switch (cmd.kind) {
@@ -489,16 +532,17 @@ void Engine::apply_command(const Command& c) {
       position_.store(Tick(tick_));
   elapsed_ticks_.store(elapsed_, std::memory_order_relaxed);
       break;
-    case Command::Audition:
-      if (snap_ && c.track >= 0 && c.track < int(snap_->tracks.size())) {
+    case Command::Audition: {
+      const int track = resolve_mix_input(c, c.track);
+      if (snap_ && track >= 0 && track < int(snap_->tracks.size())) {
         Note n;
         n.pitch = c.pitch;
         n.velocity = 102;  // 0.8 of full scale
-        const SnapTrack& t = snap_->tracks[size_t(c.track)];
+        const SnapTrack& t = snap_->tracks[size_t(track)];
         const int64_t gate = std::max<int64_t>(kSubBlock, int64_t(c.value * kSampleRate));
 #if TWILL_PLUGINS
         if (t.instrument == InstrumentType::Plugin) {
-          plugin_note(c.track, c.pitch, uint8_t(n.velocity), gate);
+          plugin_note(track, c.pitch, uint8_t(n.velocity), gate);
           break;
         }
 #endif
@@ -506,11 +550,12 @@ void Engine::apply_command(const Command& c) {
           midi_note(t, c.pitch, uint8_t(n.velocity), gate);
           break;
         }
-        if (start_multi(c.track, t, n, gate, -1)) break;
-        Voice* v = allocate(c.track, t, c.pitch);
-        start_voice(*v, c.track, n, gate, false);
+        if (start_multi(track, t, n, gate, -1)) break;
+        Voice* v = allocate(track, t, c.pitch);
+        start_voice(*v, track, n, gate, false);
       }
       break;
+    }
     case Command::Tempo:
       if (snap_) arp_reanchor_preview(tempo() * kTicksPerQuarter / (60.0 * kSampleRate));
       if (song_sequence_ && c.value != tempo_override_) finish_song(SessionResult::Stale);
@@ -535,7 +580,10 @@ void Engine::apply_command(const Command& c) {
       if (c.arp_clip) {
         const auto cutoff = std::max({arp_clear_sequence_, arp_input_barrier_,
                                       arp_latch_ ? arp_pressure_barrier_ : uint64_t(0)});
-        if (c.sequence > cutoff && arp_track_ >= 0 && c.arp_clip == arp_clip_ &&
+        const bool valid_source = arp_track_ >= 0 && (has_authored_mix_target(c)
+            ? resolve_mix_input(c, arp_track_, true) == arp_track_
+            : c.sequence > stale_mix_source_[arp_track_]);
+        if (c.sequence > cutoff && valid_source && c.arp_clip == arp_clip_ &&
             c.session.epoch == arp_key_.epoch && c.session.track == arp_key_.track &&
             (!arp_key_.scene || c.session.scene == arp_key_.scene) &&
             physical) {
@@ -558,7 +606,10 @@ void Engine::apply_command(const Command& c) {
         track = -1;
         for (const auto& column : snap_->session.columns)
           if (column.track == c.session.track) { track = column.render_index; break; }
+        if (track >= kMaxTracks || (track >= 0 && !has_authored_mix_target(c) &&
+                                   c.sequence <= stale_mix_source_[track])) break;
       }
+      track = resolve_mix_input(c, track, c.session.epoch != 0);
       if (snap_ && track >= 0 && track < int(snap_->tracks.size())) {
         const SnapTrack& t = snap_->tracks[size_t(track)];
         release_live(c.owner);
@@ -1614,6 +1665,93 @@ void Engine::render(float* out, int frames) {
   if (load > 1) late_.fetch_add(1, std::memory_order_relaxed);
 }
 
+void Engine::reconcile_mix_sources(const Snapshot& next, const MixTrackMatches& matched) {
+  const auto& old = *snap_;
+  const int old_count = int(old.tracks.size()), next_count = int(next.tracks.size());
+  bool topology_changed = false;
+  for (int i = 0; i < std::max(old_count, next_count); ++i) {
+    const bool moved_or_replaced = matched.old_for_new[i] != i;
+    topology_changed |= moved_or_replaced;
+    if (moved_or_replaced || old.tracks[i].mix_group != next.tracks[i].mix_group)
+      stale_mix_index_[i] = next.mix_command_watermark;
+  }
+  if (!topology_changed) return;  // fader/solo/mute/reroute is not a change of voice ownership
+  const auto previous_source_cutoffs = stale_mix_source_;
+  for (int i = 0; i < next_count; ++i) {
+    const int from = matched.old_for_new[i];
+    stale_mix_source_[i] = from >= 0 ? previous_source_cutoffs[from] : next.mix_command_watermark;
+  }
+
+  for (auto& holder : voices_) {
+    Voice& v = *holder;
+    if (v.track < 0 || v.track >= old_count) continue;
+    const int dest = matched.new_for_old[v.track];
+    if (dest == v.track) continue;
+    // Ambiguous/deleted sources have no destination. A legacy live_note(index, pitch) also has
+    // no stable owner capable of delivering its Off to a different index. MIDI input slots and
+    // performance pads are stable Off owners, so their voices can follow the actual track.
+    const bool index_owner = v.live_owner >= 0 && v.live_owner < int(kTrackLiveKeys);
+    if (dest < 0 || index_owner) {
+      if (arp_voice_ == &v) close_arp_pulse(arp_phase());
+      if (v.gate > 0) release(v);
+      v.track = -1;  // a release tail must not escape into the new source's group either
+    } else {
+      v.track = dest;
+    }
+  }
+
+  // A split callback can render a few frames before the next scheduler grid. Rehome the
+  // old lane/filter-modulation context or clear it; never use the preceding index occupant's.
+  // Fixed scratch, used only on source order/replacement, not in the steady render loop.
+  struct TrackState {
+    LaneValue lanes[kMaxLanesPerClip];
+    int lane_count;
+    float lfo_phase[kModulators], lfo_random[kModulators];
+    int seq_turn[kSeqGroups], seq_last[kSeqGroups];
+    int16_t cc[2];
+    uint64_t cc_until[2];
+  };
+  std::array<TrackState, kMaxTracks> cached;
+  for (int i = 0; i < old_count; ++i) {
+    auto& a = cached[i];
+    a.lane_count = lane_counts_[i];
+    std::copy_n(lane_values_[i], a.lane_count, a.lanes);
+    std::copy_n(track_lfo_phase_[i], kModulators, a.lfo_phase);
+    std::copy_n(track_lfo_random_[i], kModulators, a.lfo_random);
+    std::copy_n(seq_turn_[i], kSeqGroups, a.seq_turn);
+    std::copy_n(seq_last_[i], kSeqGroups, a.seq_last);
+    std::copy_n(cc_sent_[i], 2, a.cc);
+    std::copy_n(cc_held_until_[i], 2, a.cc_until);
+  }
+  for (int i = 0; i < std::max(old_count, next_count); ++i) {
+    const int from = matched.old_for_new[i];
+    if (from == i) continue;
+    const auto* a = from >= 0 ? &cached[from] : nullptr;
+    lane_counts_[i] = a ? a->lane_count : 0;
+    if (a) {
+      std::copy_n(a->lanes, a->lane_count, lane_values_[i]);
+      std::copy_n(a->lfo_phase, kModulators, track_lfo_phase_[i]);
+      std::copy_n(a->lfo_random, kModulators, track_lfo_random_[i]);
+      std::copy_n(a->seq_turn, kSeqGroups, seq_turn_[i]);
+      std::copy_n(a->seq_last, kSeqGroups, seq_last_[i]);
+    } else {
+      std::fill_n(track_lfo_phase_[i], kModulators, 0.f);
+      std::fill_n(track_lfo_random_[i], kModulators, 0.f);
+      std::fill_n(seq_turn_[i], kSeqGroups, 0);
+      std::fill_n(seq_last_[i], kSeqGroups, 0);
+    }
+    if (old.session.epoch) continue;  // Session already migrated its physical controller cache
+    // Timed MIDI Off and physical owner releases keep their original wire identity. This is
+    // only the per-index controller cache; never send Note Off to unrelated wire keys here.
+    for (int c = 0; c < 2; ++c) {
+      const bool same_wire = a && old.tracks[from].midi_channel == next.tracks[i].midi_channel &&
+          old.tracks[from].midi_cc[c] == next.tracks[i].midi_cc[c];
+      cc_sent_[i][c] = same_wire ? a->cc[c] : -1;
+      cc_held_until_[i][c] = same_wire ? a->cc_until[c] : 0;
+    }
+  }
+}
+
 void Engine::render_block(float* out, int frames) {
   // Consume the old route first: a coalesced frame preceding a rerouting snapshot must not
   // migrate to the new physical destination. An as-yet-unknown key gets another read after adoption.
@@ -1624,9 +1762,12 @@ void Engine::render_block(float* out, int frames) {
     Snapshot* s;
     if ((snap_ && !outgoing_.has_space()) || !incoming_.pop(s)) break;
     Snapshot* old = snap_;
+    const bool routed = old && (group_mixer_.active() || s->mix_routing);
+    const auto matches = routed ? match_mix_sources(old, *s) : MixTrackMatches{};
     if (old) reconcile_arp(*s);  // no pointers into the retired route escape this callback
-    if (old && old->session.epoch) reconcile_session_snapshot(*s);  // may release the old column
-    if (old) reconcile_performance_routes(*s);
+    if (old && old->session.epoch) reconcile_session_snapshot(*s, !routed);  // may release old column
+    if (old) reconcile_performance_routes(*s, routed ? &matches : nullptr);
+    if (routed) reconcile_mix_sources(*s, matches);
     // A tempo change takes effect from here: re-anchor the tick position.
     if (!snap_ || (tempo_override_ <= 0 && snap_->tempo != s->tempo)) {
       if (snap_) arp_reanchor_preview(tempo() * kTicksPerQuarter / (60.0 * kSampleRate));
@@ -1637,6 +1778,7 @@ void Engine::render_block(float* out, int frames) {
       anchor_tick_ = tick_;
       anchor_clock_ = clock_;
     }
+    group_mixer_.adopt(old, *s, matches);  // last old-plan reads precede publishing it to outgoing_
     snap_ = s;
     // Sampler voices on a sample the new snapshot doesn't use stop here, so it can be freed.
     for (auto& v : voices_) {
@@ -1686,6 +1828,7 @@ void Engine::render_block(float* out, int frames) {
   const float glide_step = 1.0f - std::exp(-float(kSubBlock) / (kGlideSeconds * kSampleRate));
   float bus_chorus[2 * kSubBlock], bus_delay[2 * kSubBlock], bus_reverb[2 * kSubBlock];
   float peaks[kMaxTracks] = {};
+  std::array<float, kMixGroupCount> group_peaks{};
   float master_peak = 0;
   int active = 0;
 
@@ -1821,17 +1964,25 @@ void Engine::render_block(float* out, int frames) {
     } else {
       for (int k = 0; k < n_jobs_; ++k) render_voice(*voices_[size_t(jobs_[k])], n, grid_start, grid_end, glide_step, job_out_[k]);
     }
+    const bool group_mix = group_mixer_.active();
+    const GroupMixer<kSubBlock>::Buses buses{out + 2 * pos, bus_chorus, bus_delay, bus_reverb};
+    if (group_mix) group_mixer_.begin();
     for (int k = 0; k < n_jobs_; ++k) {
       const VoiceOut& vo = job_out_[k];
-      float* o = out + 2 * pos;
-      for (int i = 0; i < n; ++i) {
-        const float l = vo.l[i], r = vo.r[i];
-        o[2 * i] += l;
-        o[2 * i + 1] += r;
-        if (vo.sends) {  // after the track's level and pan
-          bus_chorus[2 * i] += l * vo.send_c, bus_chorus[2 * i + 1] += r * vo.send_c;
-          bus_delay[2 * i] += l * vo.send_d, bus_delay[2 * i + 1] += r * vo.send_d;
-          bus_reverb[2 * i] += l * vo.send_r, bus_reverb[2 * i + 1] += r * vo.send_r;
+      if (group_mix) {
+        group_mixer_.add_voice(vo, buses, n);
+      } else {
+        // Compatibility path: no group or solo gate; retain the old voice sums and wet sends exactly.
+        float* o = out + 2 * pos;
+        for (int i = 0; i < n; ++i) {
+          const float l = vo.l[i], r = vo.r[i];
+          o[2 * i] += l;
+          o[2 * i + 1] += r;
+          if (vo.sends) {  // after the track's level and pan
+            bus_chorus[2 * i] += l * vo.send_c, bus_chorus[2 * i + 1] += r * vo.send_c;
+            bus_delay[2 * i] += l * vo.send_d, bus_delay[2 * i + 1] += r * vo.send_d;
+            bus_reverb[2 * i] += l * vo.send_r, bus_reverb[2 * i + 1] += r * vo.send_r;
+          }
         }
       }
       peaks[vo.tl] = std::max(peaks[vo.tl], vo.meter);
@@ -1861,16 +2012,22 @@ void Engine::render_block(float* out, int frames) {
       float* o = out + 2 * pos;
       float& meter = peaks[ti];
       for (int i = 0; i < n; ++i) {
-        const float l = pt.out[0][at + i] * gl, r = pt.out[1][at + i] * gr;
+        float l = pt.out[0][at + i] * gl, r = pt.out[1][at + i] * gr;
+        meter = std::max(meter, std::max(std::fabs(l), std::fabs(r)));  // track meter is pre-group
+        if (group_mix) {
+          const float gate = group_mixer_.direct_weight(ti, i);
+          l *= gate; r *= gate;
+        }
         o[2 * i] += l;
         o[2 * i + 1] += r;
         bus_chorus[2 * i] += l * send_c, bus_chorus[2 * i + 1] += r * send_c;
         bus_delay[2 * i] += l * send_d, bus_delay[2 * i + 1] += r * send_d;
         bus_reverb[2 * i] += l * send_r, bus_reverb[2 * i + 1] += r * send_r;
-        meter = std::max(meter, std::max(std::fabs(l), std::fabs(r)));
       }
     }
 #endif
+
+    if (group_mix) group_mixer_.finish(buses, n, group_peaks);
 
     // Effects returns. They run every block (their tails keep ringing after a send goes to zero);
     // with nothing sent their output is exactly zero.
@@ -1899,6 +2056,9 @@ void Engine::render_block(float* out, int frames) {
   comp_gr_.store(effects_->gain_reduction_db(), std::memory_order_relaxed);
   for (int t = 0; t < kMaxTracks; ++t)
     if (peaks[t] > track_peak_[t].load(std::memory_order_relaxed)) track_peak_[t].store(peaks[t]);
+  for (int g = 0; g < kMixGroupCount; ++g)
+    if (group_peaks[g] > group_peak_[g].load(std::memory_order_relaxed))
+      group_peak_[g].store(group_peaks[g], std::memory_order_relaxed);
   if (master_peak > master_peak_.load(std::memory_order_relaxed)) master_peak_.store(master_peak);
 
   position_.store(Tick(tick_));

@@ -76,6 +76,11 @@ class App {
   Engine& engine() { return *engine_; }
   ArrangementView& arrangement() { return *arrangement_; }
   const Theme& theme() const { return theme_; }
+  bool mix_transport_busy() const {
+    return engine_->playing() || input_.pressed(kStart) || session_locked() || sampling_ || recording_;
+  }
+  const char* mix_snapshot_status() const;  // accepted by the callback, not just edited in the UI
+  MixInputTarget mix_input_target(int track) const;  // author an indexed Note On against the live model
   // A track's own colour (it keeps it when moved), from the theme's set.
   Color track_colour(int track) const {
     return track >= 0 && track < int(project_.tracks.size()) ? theme_.track(int(project_.tracks[size_t(track)].colour))
@@ -248,10 +253,10 @@ class App {
   std::string portable_project_name() const;
   void new_project();
   bool render_song_to_wav();
-  // Each track that plays in the mix as its own 32-bit float WAV, with its share of the chorus,
-  // delay and reverb but none of the master section, so that they add up to the mix before it:
-  // renders/<song> stems/01 Drums.wav and so on, all the same length. Returns how many it wrote.
-  int render_stems();
+  // Each audible arrangement track rendered in isolation, as a 32-bit float WAV without the
+  // master section. Legacy files remain in "<song> stems"; grouped ones in "<song> solo tracks"
+  // are NOT additive stems of a processed group. Render to WAV is the full mix.
+  int render_stems(bool* complete = nullptr);
   std::vector<float> render_offline(const Project& song, bool master);  // the song's length + 3 s
   bool has_unsaved_changes();  // compared with its file in projects/ (true if it has none)
 
@@ -632,6 +637,7 @@ class App {
 
   uint64_t synced_revision_ = ~0ull;
   uint64_t transport_changes_ = 0, synced_transport_ = ~0ull, snapshot_counter_ = 0;
+  uint64_t mix_project_generation_ = 1;  // live project identity, even without a Session grid
   uint64_t saved_revision_ = 0, last_edit_us_ = 0;
   uint64_t last_revision_seen_ = 0;
   bool quit_ = false;

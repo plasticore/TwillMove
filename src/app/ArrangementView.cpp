@@ -184,12 +184,20 @@ void ArrangementView::open_track_settings(int track, int select_row) {
                       const int n = int(app.project().tracks.size());
                       const int to = coarse ? (step > 0 ? n - 1 : 0) : std::max(0, std::min(n - 1, track + step));
                       if (to == track) return;
+                      if (app.mix_transport_busy() && app.history().moves_routed_track(track, to)) {
+                        app.message("Stop and disarm recording before moving grouped tracks", 4);
+                        return;
+                      }
                       app.history().move_track(track, to);
                       app.set_track(to);
                       open_track_settings(to, position_row);  // last: this replaces the field
                     }});
   fields.push_back({"Clear track", [] { return std::string("press A"); }, nullptr,
                     [this, &app, track] {
+                      if (app.mix_transport_busy() && app.project().tracks[size_t(track)].mix_group) {
+                        app.message("Stop and disarm recording before clearing a grouped track", 4);
+                        return;
+                      }
                       const int row = app.inspector_selection();
                       app.history().clear_track(track);
                       open_track_settings(track, row);  // new name and sound; last, as above

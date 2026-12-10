@@ -1,6 +1,7 @@
 #include "model/Project.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -776,13 +777,39 @@ bool has_sound_preset(const Track& t) {
   return t.instrument == InstrumentType::Macro || t.instrument == InstrumentType::Sampler;
 }
 
+bool track_supports_mix_group(const Track& t) {
+  return t.instrument == InstrumentType::Macro || t.instrument == InstrumentType::Sampler;
+}
+
+bool valid_mix_routing(const Project& p) {
+  return p.tracks.size() <= kMaxTracks &&
+         std::all_of(p.mix_groups.begin(), p.mix_groups.end(), mix_group_valid) &&
+         std::all_of(p.tracks.begin(), p.tracks.end(), [](const Track& t) {
+           return !t.mix_group || (t.mix_group <= kMixGroupCount && track_supports_mix_group(t));
+         });
+}
+
+bool has_mix_routing(const Project& p) {
+  return std::any_of(p.mix_groups.begin(), p.mix_groups.end(),
+                     [](const MixGroupSettings& g) { return g != MixGroupSettings{}; }) ||
+         std::any_of(p.tracks.begin(), p.tracks.end(), [](const Track& t) { return t.mix_group != 0; });
+}
+
 bool is_kit(const Track& t) { return t.instrument == InstrumentType::Sampler && t.sampler.mode == SamplerMode::Kit; }
+
+uint64_t Track::next_mix_track_id() noexcept {
+  // Projects and presets can also be decoded on a background worker. This counter
+  // is never used to build or mutate anything in the audio callback.
+  static std::atomic<uint64_t> next{1};
+  return next.fetch_add(1, std::memory_order_relaxed);
+}
 
 bool Track::operator==(const Track& o) const {
   return name == o.name && colour == o.colour && instrument == o.instrument && voices == o.voices &&
          macro == o.macro && sampler == o.sampler && tone == o.tone && level == o.level && pan == o.pan &&
          send_chorus == o.send_chorus && send_delay == o.send_delay && send_reverb == o.send_reverb &&
          timing_ms == o.timing_ms && swing == o.swing && performance_arp == o.performance_arp &&
+         mix_group == o.mix_group &&
          std::equal(std::begin(mods), std::end(mods), std::begin(o.mods)) && midi_channel == o.midi_channel &&
          midi_cc[0] == o.midi_cc[0] && midi_cc[1] == o.midi_cc[1] &&
 #if TWILL_PLUGINS
@@ -795,7 +822,7 @@ bool Project::operator==(const Project& o) const {
   return name == o.name && tempo == o.tempo && time_sig_num == o.time_sig_num &&
          time_sig_den == o.time_sig_den && loop == o.loop && loop_start == o.loop_start &&
          loop_end == o.loop_end && key == o.key && scale == o.scale && scale_lock == o.scale_lock &&
-         performance_axes == o.performance_axes &&
+         performance_axes == o.performance_axes && mix_groups == o.mix_groups &&
          mix == o.mix && midi_clock == o.midi_clock && swing == o.swing && swing_grid == o.swing_grid &&
          tracks == o.tracks &&
          clips == o.clips && next_clip_id == o.next_clip_id;

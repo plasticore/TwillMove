@@ -206,10 +206,13 @@ bool portable_parse_manifest(const Bytes& bytes,const std::string& expected,Port
 }
 
 bool portable_source_supported(const Bytes& b,std::string& error) {
-  if (b.size()<8 || b.size()>kPortableMaxSongBytes || (!tag(b.data(),"TWIL") && !tag(b.data(),"FLUO")) ||
-      le32(b.data()+4)!=1) return fail(error,"Legacy source is outside the portable format or size limit");
+  if (b.size()<8 || b.size()>kPortableMaxSongBytes) return fail(error,"Legacy source is outside the portable size limit");
+  const auto format=le32(b.data()+4);
+  if ((!tag(b.data(),"TWIL") && !(format==kProjectFormatLegacy && tag(b.data(),"FLUO"))) ||
+      (format!=kProjectFormatLegacy && format!=kProjectFormatRouting))
+    return fail(error,"Unsupported project source for portable conversion");
   size_t tracks=0, clips=0, chunks=0;
-  bool project=false;
+  bool project=false, routing=false;
   for (size_t off=8;off<b.size();) {
     if (++chunks>1100 || b.size()-off<10) return fail(error,"Invalid or excessive legacy source chunks");
     const auto* type=b.data()+off;
@@ -230,15 +233,27 @@ bool portable_source_supported(const Bytes& b,std::string& error) {
       if (++clips>1024 || !version || version>3) return fail(error,"Unsupported legacy clip for portable conversion");
     } else if (tag(type,"SESS") || tag(type,"SONG")) {
       if (version!=1) return fail(error,"Unsupported legacy Session or Song data for portable conversion");
+    } else if (tag(type,"ROUT")) {
+      if (format!=kProjectFormatRouting || routing || version!=kMixRoutingChunkVersion)
+        return fail(error,"Unsupported project routing for portable conversion");
+      routing=true;
     } else return fail(error,"Unknown source chunk cannot be included in a portable project");
     off+=n;
   }
   if (!project) return fail(error,"Legacy source has no project header");
+  if (format==kProjectFormatRouting) {
+    // Do not silently flatten a malformed required feature; bind the same bounded ROUT
+    // payload/track order as the native reader rather than keeping a second parser.
+    Project checked;
+    if (!routing) return fail(error,"Missing required project mix routing");
+    if (!load_project(b.data(),b.size(),checked,error)) return false;
+  }
   error.clear(); return true;
 }
 
 bool portable_references(const Project& p,std::vector<PortableReference>& out,std::string& error) {
   if (p.tracks.size()>kMaxTracks) return fail(error,"Portable project has too many tracks");
+  if (!valid_mix_routing(p)) return fail(error,"Invalid portable project mix routing");
   std::vector<PortableReference> refs;
   for (size_t i=0; i<p.tracks.size(); ++i) {
     const auto& t = p.tracks[i];
@@ -297,8 +312,10 @@ namespace {
 // Legacy TWIL deliberately tolerates unknown chunks, instruments and future field tails. A
 // self-contained container cannot silently discard them: they could reference unlisted media.
 bool portable_envelope(const Bytes& b,std::string& error) {
-  if (b.size()<8 || !tag(b.data(),"TWIL") || le32(b.data()+4)!=1) return fail(error,"Unsupported portable song header");
-  size_t tracks=0, clips=0, projects=0, layouts=0, chains=0;
+  if (b.size()<8 || !tag(b.data(),"TWIL")) return fail(error,"Unsupported portable song header");
+  const auto format=le32(b.data()+4);
+  if (format!=kProjectFormatLegacy && format!=kProjectFormatRouting) return fail(error,"Unsupported portable song format");
+  size_t tracks=0, clips=0, projects=0, layouts=0, chains=0, routings=0;
   for (size_t off=8; off<b.size();) {
     if (b.size()-off<10) return fail(error,"Truncated portable song chunk");
     const auto* type=b.data()+off;
@@ -321,11 +338,15 @@ bool portable_envelope(const Bytes& b,std::string& error) {
       if (++layouts!=1 || ver!=1) return fail(error,"Unsupported portable Session layout");
     } else if (tag(type,"SONG")) {
       if (++chains!=1 || ver!=1) return fail(error,"Unsupported portable Song chain");
+    } else if (tag(type,"ROUT")) {
+      if (format!=kProjectFormatRouting || ++routings!=1 || ver!=kMixRoutingChunkVersion)
+        return fail(error,"Unsupported portable mix routing");
     } else {
       return fail(error,"Unknown portable song chunk");
     }
     off+=n;
   }
+  if (format==kProjectFormatRouting && routings!=1) return fail(error,"Missing required portable mix routing");
   return projects==1 || fail(error,"Missing portable project header");
 }
 

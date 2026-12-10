@@ -46,6 +46,8 @@ struct Edit {
     SetPerformanceAxis,               // a whole reversible mapping, including the axis swapped out
     SetSong, AppendSong,              // one immutable record shared by both Undo directions
     SetTrackPerformanceArp,           // slot_key epoch/track, track_before/after.performance_arp only
+    SetTrackMixGroup,                 // stable runtime track identity; before/after are route IDs
+    SetMixGroup,                      // track = fixed 1-based group ID; group_before/after
   };
   static Edit of(Kind k) {
     Edit e;
@@ -60,6 +62,7 @@ struct Edit {
   ParamId param = kParamNone;
   float before = 0, after = 0;  // SetTrackParam, SetTempo, SetKeyScale, SetTrackFlags
   PerformanceMapping axes_before, axes_after;
+  MixGroupSettings group_before, group_after;
   Clip clip, clip_after;
   SessionSlotKey slot_key;
   SessionSlot slot_before, slot_after;
@@ -67,6 +70,7 @@ struct Edit {
   std::shared_ptr<const SongAppendRecord> song_append;
   std::vector<Placement> placements, placements_after;
   Track track_before, track_after;
+  bool reset_mix_source = false;  // explicit track clear: a new generation in both directions
 };
 
 class EditHistory {
@@ -89,6 +93,10 @@ class EditHistory {
   // A narrow authored-settings transaction. Resolve the runtime track ID when bound;
   // an Arrangement-only history without Session identities uses its ordered track edits.
   bool set_track_performance_arp(int track, const PerfArpSettings& settings);
+  // Routes accept 0 (direct), 1 and 2; MIDI and plugins may only be direct. Group settings
+  // take a bus ID (1 or 2). Invalid requests leave project and undo history untouched.
+  bool set_track_mix_group(int track, int group_id);
+  bool set_mix_group(int group_id, const MixGroupSettings& settings);
   // The song's swing (kSwingStraight to kSwingMax) and its grid; consecutive changes merge.
   void set_swing(int swing, SwingGrid grid);
   void set_time_signature(int num, int den);  // clamped as Project::set_time_signature
@@ -98,6 +106,8 @@ class EditHistory {
   // Moves a track, with its clips and settings, to another position; the tracks between shift
   // over by one.
   void move_track(int from, int to);
+  // Moving a track shifts every intervening track; true if a routed track would shift.
+  bool moves_routed_track(int from, int to) const;
   // Empties a track: no clips, default sound and settings, named for its position. Keeps its
   // colour. One undo step.
   void clear_track(int track);
@@ -138,6 +148,9 @@ class EditHistory {
   bool can_redo() const { return !redo_.empty(); }
   bool undo();
   bool undo_removes_session_clip(const SessionGrid& grid) const;
+  // True if the next undo (redo=false) or redo would re-patch or reorder a routed track.
+  // The UI can guard these changes during playback without blocking gain/pan/mute/solo edits.
+  bool mix_destination_pending(bool redo) const;
   // Forgets all undo and redo steps (after loading or starting a project).
   void clear() {
     undo_.clear();
@@ -155,6 +168,8 @@ class EditHistory {
  private:
   using Group = std::vector<Edit>;
   bool apply(const Edit& e);
+  Track* resolve_authored_track(const Edit& e, bool allow_uninstalled = false);
+  void change_track_settings(int track, const Track& updated, bool reset_mix_source);
   bool apply_song_append(const SongAppendRecord& record, bool forward);
   static Edit inverse(const Edit& e);
   bool replay(const Group& group, bool reverse);

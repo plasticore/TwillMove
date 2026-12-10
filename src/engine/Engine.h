@@ -18,6 +18,7 @@
 
 #include "audio/SpscQueue.h"
 #include "engine/Effects.h"
+#include "engine/GroupMixer.h"
 #include "engine/PlaitsVoice.h"
 #include "engine/Sample.h"
 #include "engine/Snapshot.h"
@@ -29,6 +30,15 @@
 #endif
 
 namespace twill {
+
+// Optional UI-authored source. A pending/saturated snapshot queue cannot make an input
+// addressed to an edited song play the previous occupant of the same numeric index.
+struct MixInputTarget {
+  uint64_t project_generation = 0, track_id = 0, source_reset = 0;
+  uint8_t group = 0;
+  InstrumentType instrument = InstrumentType::Macro;
+  bool routed = false;
+};
 
 class Engine {
  public:
@@ -149,6 +159,11 @@ class Engine {
   uint32_t voices_stolen() const { return voices_stolen_.load(); }
   // Meters: the loudest sample since the last call, per track (after level and pan) and master.
   float take_track_peak(int track) { return track < kMaxTracks ? track_peak_[track].exchange(0) : 0; }
+  // Zero-based G1/G2. Exact peak of the summed stereo dry bus, post group fader/balance/mute,
+  // before a shared FX return or master processing. Reading consumes this UI meter only.
+  float take_group_peak(int group) {
+    return group >= 0 && group < kMixGroupCount ? group_peak_[group].exchange(0, std::memory_order_relaxed) : 0.f;
+  }
   float take_master_peak() { return master_peak_.exchange(0); }
   float compressor_reduction_db() const { return comp_gr_.load(); }  // the master compressor's, now
   // Audio load: the time a callback takes to make its block, as a share of the time the block lasts
@@ -159,13 +174,13 @@ class Engine {
   float load_highest() const { return load_max_.load(std::memory_order_relaxed); }
   uint32_t late_blocks() const { return late_.load(std::memory_order_relaxed); }
   // Plays a note on a track now, whether or not the transport is running.
-  void audition(int track, uint8_t pitch, float seconds);
+  void audition(int track, uint8_t pitch, float seconds, MixInputTarget mix = {});
   // Plays a sample as it is (the sample browser). The caller keeps it alive until it has finished
   // or preview(nullptr) has been called and a callback has passed.
   void preview(const SampleData* sample);
   // A note played live (a MIDI keyboard): velocity 0 releases it. On MIDI Out tracks it goes
   // straight out.
-  void live_note(int track, uint8_t pitch, uint8_t velocity);
+  void live_note(int track, uint8_t pitch, uint8_t velocity, MixInputTarget mix = {});
   // External MIDI and the eight performance keys use disjoint stable owner slots. The Off
   // follows the owner even after track/routing changes. Pass target on a performance On to
   // address its stable epoch/track (the scene is ignored). False means the On was not queued;
@@ -177,7 +192,7 @@ class Engine {
   // arp_intent explicitly claims this owner for the enabled Clip route. A stale claimed
   // On is dropped, never replayed as its raw chord. Zero retains normal live input.
   bool live_input(size_t slot, int track, uint8_t pitch, uint8_t velocity,
-                  SessionSlotKey target = {}, ClipId arp_intent = 0);
+                  SessionSlotKey target = {}, ClipId arp_intent = 0, MixInputTarget mix = {});
   // UI producer. A scene-less target addresses an Arrangement clip on that stable track.
   // Only the internal macro and single pitched sampler are supported. Empty/Off always
   // releases the old target, including under queue saturation.
@@ -239,6 +254,7 @@ class Engine {
     PerfArpSettings arp_settings{};
     uint64_t arp_reset = UINT64_MAX;
     bool arp_latch = false;
+    MixInputTarget mix_input{};
   };
   struct Voice {
     int track = -1;            // -1: free
@@ -287,6 +303,8 @@ class Engine {
   };
 
   void apply_command(const Command& c);
+  bool has_authored_mix_target(const Command& c) const;
+  int resolve_mix_input(const Command& c, int track, bool session_bound = false) const;
   // Starts the notes whose start falls in [t0, t1) ticks, at the current sub-block. A track with a
   // timing (SnapTrack::timing_ms) looks that much later or earlier in the song, wrapping at the loop.
   void schedule(double t0, double t1, double phase);
@@ -470,7 +488,7 @@ class Engine {
   void read_performance_axes(bool final_snapshot);
   void clear_performance_axes(bool all_tracks = true);
   void release_track_expression(int track);
-  void reconcile_performance_routes(const Snapshot& next);
+  void reconcile_performance_routes(const Snapshot& next, const MixTrackMatches* matched);
   void update_performance();
   // Physical MIDI ownership, not a second sequencer. Only wires we actually change get a reset;
   // a normal lock/lane taking ownership supersedes it. Retirements survive a full output FIFO.
@@ -511,6 +529,13 @@ class Engine {
   std::unique_ptr<std::atomic<int32_t>[]> voice_zones_;
   std::atomic<uint32_t> voices_stolen_{0};
   std::atomic<float> track_peak_[kMaxTracks] = {};
+  static_assert(std::atomic<float>::is_always_lock_free, "Group meters may not lock the audio callback");
+  std::array<std::atomic<float>, kMixGroupCount> group_peak_{};
+  GroupMixer<kSubBlock> group_mixer_;
+  void reconcile_mix_sources(const Snapshot& next, const MixTrackMatches& matched);
+  // Audio-thread sequence barriers: index-only attacks cannot go to a new index occupant.
+  // Stable Session attacks may follow a move but never attach to a retired source generation.
+  std::array<uint64_t, kMaxTracks> stale_mix_index_{}, stale_mix_source_{};
   std::atomic<float> master_peak_{0};
   std::atomic<float> comp_gr_{0};
   std::atomic<float> load_avg_{0}, load_peak_{0}, load_max_{0};
@@ -579,7 +604,7 @@ class Engine {
   void clear_session(bool keep_ownership = false);
   void leave_session();
   void reconcile_session_pending(const Snapshot& next, const std::array<int, kMaxTracks>& track_map);
-  void reconcile_session_snapshot(const Snapshot& next);
+  void reconcile_session_snapshot(const Snapshot& next, bool reconcile_voices);
   uint64_t session_run_for_track(int track) const;
   void session_trace(SessionEvent::Kind kind, uint64_t run, int id, float value, uint64_t sample,
                      uint64_t occurrence = 0);

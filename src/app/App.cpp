@@ -546,8 +546,16 @@ void App::free_unused_samples() {
   }
 }
 
+MixInputTarget App::mix_input_target(int track) const {
+  if (track < 0 || track >= int(project_.tracks.size())) return {};
+  const Track& t = project_.tracks[size_t(track)];
+  return {mix_project_generation_, t.mix_track_id, t.mix_source_reset, t.mix_group, t.instrument,
+          has_mix_routing(project_)};
+}
+
 void App::audition(int track, int pitch) {
-  if (!engine_->playing()) engine_->audition(track, uint8_t(std::max(0, std::min(127, pitch))), 0.3f);
+  if (!engine_->playing())
+    engine_->audition(track, uint8_t(std::clamp(pitch, 0, 127)), 0.3f, mix_input_target(track));
 }
 
 void App::listen(int track) {
@@ -782,7 +790,8 @@ void App::open_controls() {
       {"A + D-pad", "change"},
       {"B", "reset"},
       {"Y", "listen"},
-      {"X", "effects"},
+      {"X", "effects / routing"},
+      {"L1 + X", "group routing"},
       {"PANELS", ""},
       {"R1 + Left / Right", "bigger steps"},
       {"B or X", "close"},
@@ -853,10 +862,17 @@ void App::add_render_fields(std::vector<InspectorField>& fields) {
                       message("Rendering...");
                       if (render_song_to_wav()) message("Saved renders/" + file_safe(project_.name) + ".wav");
                     }});
-  fields.push_back({"Render stems", [] { return std::string("press A"); }, nullptr, [this] {
-                      message("Rendering stems...");
-                      const int n = render_stems();
-                      if (n > 0) message("Saved " + std::to_string(n) + " stems to renders/" + file_safe(project_.name) + " stems");
+  const bool grouped = has_mix_routing(project_);
+  fields.push_back({grouped ? "Export solo tracks" : "Render stems",
+                    [grouped] { return std::string(grouped ? "isolated WAVs" : "press A"); }, nullptr, [this] {
+                      const bool groups = has_mix_routing(project_);
+                      if (groups && !confirm_twice("isolated tracks", "Separate solos, not a summed mix. A again to export."))
+                        return;
+                      bool complete = false;
+                      const int n = render_stems(&complete);
+                      if (!complete) return;  // the failed path is already displayed
+                      if (n > 0) message("Saved " + std::to_string(n) + " WAVs to renders/" + file_safe(project_.name) +
+                                         (groups ? " solo tracks" : " stems"));
                       else message("No tracks to render");
                     }});
 }
@@ -944,7 +960,9 @@ bool App::save_project_file() {
   const std::string path = std::string(kProjectsFolder) + "/" + file_safe(project_.name) + ".twill";
   const auto bytes = song_bytes();
   if (bytes.empty()) {
-    show_notice("Project not saved", "Repair missing scenes in the Song chain before saving. The previous file was kept.");
+    show_notice("Project not saved", valid_mix_routing(project_)
+        ? "Repair missing scenes in the Song chain before saving. The previous file was kept."
+        : "Invalid group routing. The previous file was kept.");
     return false;
   }
   if (!p_.write_file(path.c_str(), bytes)) {
@@ -977,6 +995,7 @@ void App::install_song_grid(const SessionFileLayout& saved) {
 }
 
 void App::replace_project(Project p, const SessionFileLayout& saved, const AppPortableJob* verified) {
+  if (mixer_) mixer_->forget_project();
   clear_arp();
   song_open_ = false;
   song_cursor_ = song_scroll_ = 0;
@@ -993,6 +1012,7 @@ void App::replace_project(Project p, const SessionFileLayout& saved, const AppPo
 #endif
   reset_resource_scope();
   if (verified) install_portable_resources(*verified);
+  if (++mix_project_generation_ == 0) ++mix_project_generation_;  // 0 is reserved for standalone snapshots
   project_ = std::move(p);
   clip_clipboard_.reset();
   install_song_grid(saved);
@@ -1044,6 +1064,7 @@ void App::new_project() {
 
 std::vector<float> App::render_offline(const Project& song, bool master) {
   // Offline, on a separate engine: the whole song once, plus a few seconds for tails.
+  if (!valid_mix_routing(song)) { message("Render rejected: invalid group routing"); return {}; }
   const Tick end = std::max<Tick>(song.bar_ticks(), song.song_end());
   Project p = song;
   p.loop = false;
@@ -1074,7 +1095,7 @@ std::vector<float> App::render_offline(const Project& song, bool master) {
 #endif
   Engine e(std::max(16, p_.max_voices()));
   e.set_master_bypass(!master);
-  e.submit(build_snapshot(p, p_.max_tracks(), 1, [this](const std::string& path) { return load_sample(path).get(); },
+  if (!e.submit(build_snapshot(p, p_.max_tracks(), 1, [this](const std::string& path) { return load_sample(path).get(); },
                                  [this](const std::string& path) { return load_multisample(path); }
 #if TWILL_PLUGINS
                                  , [&offline](const Track& t) -> PluginInstance* {
@@ -1082,7 +1103,10 @@ std::vector<float> App::render_offline(const Project& song, bool master) {
                                    return it == offline.end() ? nullptr : it->second.get();
                                  }
 #endif
-                                 ));
+                                 ))) {
+    message("Render rejected: mix snapshot not accepted");
+    return {};
+  }
   e.locate(0);
   e.play();
   const double seconds = end / double(kTicksPerQuarter) * 60.0 / p.tempo + 3.0;
@@ -1092,22 +1116,34 @@ std::vector<float> App::render_offline(const Project& song, bool master) {
   return out;
 }
 
-int App::render_stems() {
+int App::render_stems(bool* complete) {
+  if (complete) *complete = false;
+  if (!valid_mix_routing(project_)) { message("Export rejected: invalid group routing"); return 0; }
+  const bool grouped = has_mix_routing(project_);
   const int n = std::min(int(project_.tracks.size()), p_.max_tracks());
   bool any_solo = false;
   for (int i = 0; i < n; ++i) any_solo |= project_.tracks[size_t(i)].solo;
-  const std::string folder = std::string(kRendersFolder) + "/" + file_safe(project_.name) + " stems";
+  for (const auto& bus : project_.mix_groups) any_solo |= bus.solo;
+  const std::string folder = std::string(kRendersFolder) + "/" + file_safe(project_.name) +
+                             (grouped ? " solo tracks" : " stems");
   int written = 0;
   for (int k = 0; k < n; ++k) {
     const Track& t = project_.tracks[size_t(k)];
     // Only what the mix plays: not muted (or left out by a solo), with clips, and making sound.
-    if (t.mute || (any_solo && !t.solo) || t.arrangement.empty() || t.instrument == InstrumentType::MidiOut) continue;
+    const auto* bus = t.mix_group ? &project_.mix_groups[size_t(t.mix_group - 1)] : nullptr;
+    if (t.mute || (bus && (bus->mute || bus->level == 0)) ||
+        (any_solo && !(t.solo || (bus && bus->solo))) || t.arrangement.empty() ||
+        t.instrument == InstrumentType::MidiOut) continue;
     Project p = project_;
+    // Audibility was resolved in the original graph above. Isolate one selected track, without
+    // letting another solo gate close it, but retain its own bus gain, balance and live sends.
+    for (auto& b : p.mix_groups) b.solo = false;
     for (int i = 0; i < int(p.tracks.size()); ++i) {
       p.tracks[size_t(i)].solo = false;
       p.tracks[size_t(i)].mute = i != k;
     }
     const std::vector<float> out = render_offline(p, false);
+    if (out.empty()) return written;
     if (written == 0) p_.make_dir(folder.c_str());
     char num[8];
     std::snprintf(num, sizeof num, "%02d ", k + 1);
@@ -1118,11 +1154,13 @@ int App::render_stems() {
     }
     ++written;
   }
+  if (complete) *complete = true;
   return written;
 }
 
 bool App::render_song_to_wav() {
   const std::vector<float> out = render_offline(project_, true);
+  if (out.empty()) return false;
   const int frames = int(out.size() / 2);
   p_.make_dir(kRendersFolder);
   const std::string path = std::string(kRendersFolder) + "/" + file_safe(project_.name) + ".wav";
@@ -1242,7 +1280,8 @@ void App::handle_midi(bool interrupt_arp_input) {
         const auto ch = uint8_t(held->output_channel);
         midi_sender_->send_live(MidiMessage{uint8_t(0x90 | ch), m.data1, m.data2}, m.source);
       } else if (!engine_->live_input(size_t(held - live_inputs_.begin()), track_, m.data1, m.data2,
-                                       arp_input ? input_target : SessionSlotKey{}, arp_input ? arp_.clip : 0)) {
+                                       arp_input ? input_target : SessionSlotKey{}, arp_input ? arp_.clip : 0,
+                                       mix_input_target(track_))) {
         *held = {};
         continue;  // no On accepted: neither a note to record nor an unpaid physical Off
       }
@@ -1661,6 +1700,10 @@ void App::step_sound(int track, int step) {
     if (i == kMidiOutSound + 1) t.instrument = InstrumentType::Plugin;
 #endif
   }
+  if (t.mix_group && !track_supports_mix_group(t)) {
+    message("Set the track output to Direct before choosing MIDI or a plugin", 4);
+    return;
+  }
   history_.change_track(track, t);
   if (t.instrument == InstrumentType::MidiOut) return;
   // A kit's first drum (the kick), else middle C.
@@ -1786,10 +1829,14 @@ void App::handle_global() {
     if (view_ == View::PianoRoll && in.pressed(kA | kB)) roll_->finish_edit();
     if (in.pressed(kB)) {
       if (!history_.can_undo()) message("Nothing to undo");
+      else if (mix_transport_busy() && history_.mix_destination_pending(false))
+        message("Stop and disarm recording before undoing group routing", 4);
       else message(history_.undo() ? "Undone" : "Undo blocked by a clip reference", 3);
     }
     if (in.pressed(kA)) {
       if (!history_.can_redo()) message("Nothing to redo");
+      else if (mix_transport_busy() && history_.mix_destination_pending(true))
+        message("Stop and disarm recording before redoing group routing", 4);
       else message(history_.redo() ? "Redone" : "Redo blocked by a clip reference", 3);
     }
     if (in.pressed(kLeft) || in.pressed(kRight)) step_view(in.pressed(kRight) ? 1 : -1);
@@ -1867,10 +1914,19 @@ void App::play_from(Tick position) {
   invalidate(top_bar_);
 }
 
+const char* App::mix_snapshot_status() const {
+  if (!valid_mix_routing(project_)) return "Invalid; not applied";
+  if (!audio_ok_) return "Audio unavailable";
+  if (history_.revision() != synced_revision_) return "Pending queue";
+  if (engine_->playing_revision() < snapshot_counter_) return "Awaiting audio";
+  return "Applied";
+}
+
 void App::sync_engine() {
   if (session_prototype_) session_grid_.refresh(project_, p_.max_tracks());
   if (history_.revision() == synced_revision_ && transport_changes_ == synced_transport_ &&
       loads_done_ == synced_loads_ && session_grid_.generation == synced_session_) return;
+  if (!valid_mix_routing(project_)) return;  // invalid proposal leaves the active snapshot in place
   const uint64_t next = snapshot_counter_ + 1;
   auto snapshot = build_snapshot(project_, p_.max_tracks(), next,
                                  [this](const std::string& path) {
@@ -1882,6 +1938,7 @@ void App::sync_engine() {
                                  , [this](const Track& t) { return plugin_instance(t); }
 #endif
                                  );
+  snapshot->mix_project_generation = mix_project_generation_;
   if (session_prototype_) project_session(*snapshot, project_, session_grid_);
   if (!engine_->submit(std::move(snapshot))) return;
   if (synced_session_ != session_grid_.generation) session_layout_snapshot_ = next;
@@ -1909,7 +1966,7 @@ void App::autosave(bool force) {
     // In particular: a stale Scene cannot be serialized as the new occupant of its row.
     // Keep the most recent playable autosave intact and back off; the user's next edit retries.
     last_edit_us_ = p_.micros();
-    message("Autosave paused: repair missing Song scenes", 3);
+    message(valid_mix_routing(project_) ? "Autosave paused: repair missing Song scenes" : "Autosave paused: invalid group routing", 3);
     return;
   }
   if (!p_.write_file(kAutosaveName, bytes)) {
@@ -2012,6 +2069,11 @@ bool App::frame(const InputState& state, Canvas& canvas) {
         else if (view_ == View::PianoRoll) roll_->handle_input();
         else if (view_ == View::Instrument) instrument_->handle_input();
         else mixer_->handle_input();
+      } else if (view_ == View::Mixer && !name_edit_) {
+        // Only this panel (bounded audio bus controls) stays usable during Session/Song.
+        // No arrangement/slot edits, new auditions, or transport ownership changes.
+        if (mixer_->routing_open()) handle_inspector();
+        else if (!inspector_open() && input_.held(kL) && input_.pressed(kX)) mixer_->open_routing();
       }
     }
   }
@@ -2520,6 +2582,7 @@ void App::draw_hint_bar(Canvas& c) {
     }
   } else if (session_locked()) {
     hints = {{"Start", "stop all"}, {"Sel+Left/Right", "view"}};
+    if (view_ == View::Mixer) hints.insert(hints.begin(), {"L1+X", "groups"});
   } else {
     hints = view_ == View::Arrangement ? arrangement_->hints()
             : view_ == View::PianoRoll ? roll_->hints()
@@ -2761,6 +2824,7 @@ uint32_t App::next_plugin_slot() const {
 
 void App::choose_plugin(int track, const PluginInfo& info) {
   if (track < 0 || track >= int(project_.tracks.size())) return;
+  if (project_.tracks[size_t(track)].mix_group) { message("Set the track output to Direct before choosing a plugin", 4); return; }
   capture_plugin_states();  // the one it played keeps its sound, for an undo
   Track t = project_.tracks[size_t(track)];
   t.instrument = InstrumentType::Plugin;

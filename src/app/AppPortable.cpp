@@ -237,7 +237,9 @@ bool App::begin_portable_save(const std::string& leaf, bool copy) {
   j->layout = current_file_layout(); j->with_layout = session_prototype_ || file_had_session_;
   j->captured_song = save_project(project_, j->with_layout ? &j->layout : nullptr);
   if (j->captured_song.empty() || j->captured_song.size() > kPortableMaxSongBytes) {
-    show_notice("Portable copy not saved", "Invalid or oversized song. Check that every Song scene exists."); return false;
+    show_notice("Portable copy not saved", valid_mix_routing(project_)
+        ? "Invalid or oversized song. Check that every Song scene exists."
+        : "Invalid group routing. The previous version was kept."); return false;
   }
   j->project = project_; j->aliases = p.aliases; j->origins = p.origins; j->imports = p.imports;
   auto remember = [&](const auto& sources) {

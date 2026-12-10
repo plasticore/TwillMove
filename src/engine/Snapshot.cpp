@@ -52,6 +52,18 @@ std::unique_ptr<Snapshot> build_snapshot(const Project& p, int max_tracks, uint6
   s->loop_start = p.loop_start;
   s->loop_end = p.loop_end;
   s->mix = p.mix;
+  s->mix_routing_valid = valid_mix_routing(p);
+  bool any_group_solo = false;
+  for (int g = 0; g < kMixGroupCount; ++g) {
+    const auto& group = p.mix_groups[g];
+    any_group_solo |= group.solo;
+    if (!mix_group_valid(group)) continue;  // producer rejects the complete invalid projection
+    const float level = group.mute ? 0.f : group.level;
+    // Stereo balance, not equal-power mono pan: unity centre leaves both source channels alone.
+    s->group_gains[g] = {level * (group.pan > 0.f ? 1.f - group.pan : 1.f),
+                         level * (group.pan < 0.f ? 1.f + group.pan : 1.f)};
+  }
+  s->mix_routing = any_group_solo;  // an empty solo Group can intentionally solo silence
 
   s->clips.reserve(p.clips.size());  // placements keep pointers into this vector
   for (const Clip& c : p.clips) {
@@ -91,6 +103,8 @@ std::unique_ptr<Snapshot> build_snapshot(const Project& p, int max_tracks, uint6
     SnapTrack st;
     st.track_id = t.session_id;
     st.track_reset = t.session_reset;
+    st.mix_track_id = t.mix_track_id;
+    st.mix_source_reset = t.mix_source_reset;
     st.instrument = t.instrument;
     st.voices = std::max(1, std::min(t.voices, kMaxVoicesPerTrack));
     st.legato = t.voices == 0;
@@ -169,7 +183,14 @@ std::unique_ptr<Snapshot> build_snapshot(const Project& p, int max_tracks, uint6
 #if TWILL_PLUGINS
     if (plugins && t.instrument == InstrumentType::Plugin) st.plugin = plugins(t);
 #endif
-    st.audible = !t.mute && (!any_solo || t.solo);
+    if (track_supports_mix_group(t) && t.mix_group <= kMixGroupCount) st.mix_group = t.mix_group;
+    s->mix_routing |= st.mix_group != 0;
+    // A grouped internal track keeps its phase while another track is solo: Group solo can
+    // then open it without retriggering a note or changing a Session/Song/MIDI owner.
+    // Direct tracks (including external MIDI) retain their original scheduler admission.
+    st.audible = !t.mute && (!any_solo || t.solo || st.mix_group != 0);
+    const bool own_group_solo = st.mix_group && p.mix_groups[st.mix_group - 1].solo;
+    st.mix_open = !t.mute && (!(any_solo || any_group_solo) || t.solo || own_group_solo);
     for (const Placement& pl : t.arrangement) {
       const SnapClip* c = snap_clip(pl.clip_id);
       if (!c || pl.length <= 0) continue;
@@ -194,6 +215,43 @@ std::unique_ptr<Snapshot> build_snapshot(const Project& p, int max_tracks, uint6
     if (track.instrument == InstrumentType::MidiOut)
       track.expression_channel_isolated = channel_users[track.midi_channel & 15] == 1;
   return s;
+}
+
+bool same_mix_project(const Snapshot* old, const Snapshot& next) {
+  // Legacy Arrangement has no Session epoch. App provides a generation even in that mode.
+  return old && old->mix_project_generation == next.mix_project_generation &&
+      old->session.epoch == next.session.epoch;
+}
+
+MixTrackMatches match_mix_sources(const Snapshot* old, const Snapshot& next) {
+  MixTrackMatches matched;
+  if (!same_mix_project(old, next)) return matched;
+  const int a_size = std::min(kMaxTracks, int(old->tracks.size()));
+  const int b_size = std::min(kMaxTracks, int(next.tracks.size()));
+  const auto session_id = [&](const SnapTrack& t) { return t.track_id && (next.session.epoch || !t.mix_track_id); };
+  const auto id = [&](const SnapTrack& t) { return session_id(t) ? t.track_id : t.mix_track_id; };
+  const auto same_id = [&](const SnapTrack& a, const SnapTrack& b) {
+    // Prefer the installed Session identity. Otherwise keep the two ID namespaces separate.
+    return session_id(a) == session_id(b) && id(a) && id(a) == id(b);
+  };
+  for (int i = 0; i < a_size; ++i) {
+    const auto& a = old->tracks[i];
+    if (!id(a) || std::count_if(old->tracks.begin(), old->tracks.begin() + a_size,
+        [&](const auto& track) { return same_id(a, track); }) != 1) continue;
+    int j = -1;
+    for (int k = 0; k < b_size; ++k) {
+      if (!same_id(a, next.tracks[k])) continue;
+      if (j >= 0) { j = -1; break; }  // a copied/ambiguous identity cannot inherit an old voice
+      j = k;
+    }
+    if (j < 0) continue;
+    const auto& b = next.tracks[j];
+    if (a.instrument != b.instrument || a.track_reset != b.track_reset ||
+        a.mix_source_reset != b.mix_source_reset) continue;
+    matched.new_for_old[i] = j;
+    matched.old_for_new[j] = i;
+  }
+  return matched;  // no match: fail closed, never pretend the occupant of the same index is the same source
 }
 
 bool session_cc_conflict(const Snapshot& snapshot, const std::array<int, SessionGrid::kColumns>& rows) {

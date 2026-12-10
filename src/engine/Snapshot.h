@@ -89,6 +89,7 @@ struct SnapPlacement {
 struct SnapTrack {
   uint64_t track_id = 0;      // runtime identity, never inferred from an array index
   uint64_t track_reset = 0;     // source replacement with the same stable track ID
+  uint64_t mix_track_id = 0, mix_source_reset = 0;  // audio-only identity, independent of Session
   int session_column = -1;    // reverse lookup in the immutable projection
   uint8_t arrangement_cc = 0; // controllers touched by any Arrangement placement
   InstrumentType instrument = InstrumentType::Macro;
@@ -112,7 +113,9 @@ struct SnapTrack {
   PluginInstance* plugin = nullptr;  // Plugin tracks: what plays them
 #endif
   bool expression_channel_isolated = true;  // MIDI bend and controllers affect every note on a channel
-  bool audible = true;  // mute and solo, already resolved
+  bool audible = true;  // scheduler admission; never controlled by a Group's fader/mute/solo
+  uint8_t mix_group = 0;  // dry+weighted sends: 0 Direct, 1..kMixGroupCount; never a MIDI address
+  bool mix_open = true;   // routed mixer gate: mute first, then union of track and group solos
   // Sorted unique clip IDs on this track. Built on the UI thread; route admission by the
   // audio thread never scans an arbitrarily large Arrangement. Pointers live in this snapshot.
   std::vector<const SnapClip*> arrangement_clips;
@@ -151,6 +154,12 @@ struct Snapshot {
   bool loop = false;
   Tick loop_start = 0, loop_end = 0;
   MixSettings mix;
+  uint64_t mix_project_generation = 0;  // optional producer identity, even without a Session grid
+  uint64_t mix_command_watermark = 0;    // set by Engine::submit before publication
+  bool mix_routing_valid = true;  // reject an invalid proposal on the producer, never silently flatten it
+  bool mix_routing = false;       // audible track destinations or a Group solo require the new mix path
+  struct GroupGain { float left = 1, right = 1; };
+  std::array<GroupGain, kMixGroupCount> group_gains{};  // post-group stereo balance, level and mute
   bool has_performance_lanes = false;
   std::vector<SnapClip> clips;    // placements point into this; never resized after building
   std::vector<SnapTrack> tracks;
@@ -165,6 +174,14 @@ std::unique_ptr<Snapshot> build_snapshot(const Project& p, int max_tracks, uint6
                                          , const PluginResolver& plugins = nullptr
 #endif
 );
+
+// Source (not index) ownership of internal voices, route ramps and cached track state.
+struct MixTrackMatches {
+  std::array<int, kMaxTracks> old_for_new, new_for_old;
+  MixTrackMatches() { old_for_new.fill(-1); new_for_old.fill(-1); }
+};
+bool same_mix_project(const Snapshot* old, const Snapshot& next);
+MixTrackMatches match_mix_sources(const Snapshot* old, const Snapshot& next);
 
 // Both manual cues and whole-Song preflight use the same physical MIDI-wire admission rule.
 bool session_cc_conflict(const Snapshot& snapshot, const std::array<int, SessionGrid::kColumns>& rows);
