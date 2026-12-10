@@ -1,7 +1,7 @@
 {
-"label":"Twill Studio",
-"icon":"",
-"icontop":"icon.png",
-"launch":"launch.sh",
-"description":"A piano-roll groovebox"
+  "label": "Twill Move",
+  "icon": "",
+  "icontop": "icon.png",
+  "launch": "launch.sh",
+  "description": "A piano-roll groovebox"
 }

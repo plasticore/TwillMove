@@ -1,5 +1,12 @@
 cmake_minimum_required(VERSION 3.20)
-project(TwillStudio VERSION 0.9.6 LANGUAGES CXX)
+# Fork version shared with the local packaging tools. Upstream tags are not fork releases.
+file(READ "${CMAKE_CURRENT_SOURCE_DIR}/TWILL_MOVE_VERSION" TWILL_MOVE_VERSION)
+string(STRIP "${TWILL_MOVE_VERSION}" TWILL_MOVE_VERSION)
+if(NOT TWILL_MOVE_VERSION MATCHES "^[0-9]+[.][0-9]+[.][0-9]+$")
+  message(FATAL_ERROR "TWILL_MOVE_VERSION must contain the numeric Twill Move product version (x.y.z)")
+endif()
+project(TwillMove VERSION ${TWILL_MOVE_VERSION} LANGUAGES CXX)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/TWILL_MOVE_VERSION")
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -168,6 +175,9 @@ add_executable(twill
   src/platform/sdl2/Sdl2Platform.cpp
   src/platform/sdl2/AlsaCapture.cpp
 )
+# Retain the long-lived build target and TWILL_* configuration API. Only the
+# external artifact gets the fork identity, including the Emscripten sidecars.
+set_target_properties(twill PROPERTIES OUTPUT_NAME "twill-move")
 if(EMSCRIPTEN)
   # The web build (web/): a page with the app in a canvas, its files kept in the browser's
   # IndexedDB, no MIDI yet. See BUILDING.md.
@@ -191,6 +201,12 @@ if(TWILL_SESSION_TEST_PAK)
     message(FATAL_ERROR "The Session test Pak requires the Linux SDL handheld target")
   endif()
   target_compile_definitions(twill PRIVATE TWILL_SESSION_TEST_PAK=1)
+endif()
+# An explicit, isolated native SDL Session opt-in. The serial Live Test Pak
+# retains its separate entry point; the web and sndstation have no such path.
+if(NOT EMSCRIPTEN AND NOT TWILL_SNDSTATION AND NOT TWILL_SESSION_TEST_PAK AND
+   (CMAKE_SYSTEM_NAME STREQUAL "Darwin" OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
+  target_compile_definitions(twill PRIVATE TWILL_NATIVE_SESSION_OPTION=1)
 endif()
 target_link_libraries(twill PRIVATE twill_core ${TWILL_SDL2_TARGET})
 if(TWILL_SNDSTATION)
@@ -244,7 +260,7 @@ target_compile_definitions(twill_tests PRIVATE TWILL_GOLDEN_DIR="${CMAKE_CURRENT
 enable_testing()
 add_test(NAME twill_tests COMMAND twill_tests)
 if(EMSCRIPTEN)
-  # Run with Node, on the real file system (the golden files): node build/web/twill_tests.js
+  # Run with Node, on the real file system (the golden files): node build/twill-move-web/twill_tests.js
   target_link_options(twill_tests PRIVATE -sNODERAWFS=1 -sENVIRONMENT=node -sALLOW_MEMORY_GROWTH=1)
 endif()
 

@@ -138,14 +138,6 @@ bool SndstationPlatform::init() {
   // Before the first joystick event: the pad layer maps it through the unit's calibration and the
   // SDK's gamepad database.
   sp::calLoad();
-  // Songs, samples and renders in the home folder, where the launcher's file browser and Storage
-  // page show them.
-  if (handheld_) {
-    const char* home = std::getenv("HOME");
-    data_dir_ = std::string(home && *home ? home : ".") + "/TwillStudio/";
-    if (!make_dir(data_dir_.c_str())) log("can't create %s", data_dir_.c_str());
-  }
-  log("data folder %s", data_dir_.c_str());
   return true;
 }
 

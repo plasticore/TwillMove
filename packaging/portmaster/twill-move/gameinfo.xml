@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<gameList>
+  <game>
+    <path>./Twill Move.sh</path>
+    <name>Twill Move</name>
+    <desc>Independent local groovebox fork based on Twill Studio by Liminal Kid. Arrange clips, edit notes and play synths and samples.</desc>
+    <genre>Music</genre>
+    <image>./twill-move/icon.png</image>
+  </game>
+</gameList>

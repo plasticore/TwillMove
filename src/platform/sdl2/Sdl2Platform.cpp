@@ -19,6 +19,9 @@
 
 #include <algorithm>
 #include <chrono>
+#ifdef __APPLE__
+#include <pwd.h>
+#endif
 
 #ifdef __EMSCRIPTEN__
 #include <emscripten.h>
@@ -29,11 +32,11 @@ namespace twill {
 
 namespace {
 
-// The web build keeps its files in the browser's IndexedDB, mounted at /twill (web/pre.js). A
+// The web build keeps its files in the browser's IndexedDB, mounted at /twill-move (web/pre.js). A
 // write lands in memory; this copies it to IndexedDB (web/pre.js runs one copy at a time).
 void persist() {
 #ifdef __EMSCRIPTEN__
-  EM_ASM({ if (Module.twillPersist) Module.twillPersist(); });
+  EM_ASM({ if (Module['twillMovePersist']) Module['twillMovePersist'](); });
 #endif
 }
 
@@ -210,7 +213,62 @@ Sdl2Platform::~Sdl2Platform() {
   SDL_Quit();
 }
 
+bool Sdl2Platform::init_storage() {
+#ifdef __EMSCRIPTEN__
+  // Only the mounted and successfully restored IDBFS is a valid web data root.
+  return EM_ASM_INT({ return Module['twillMoveStorageReady'] === true ? 1 : 0; }) &&
+         storage_.select("/twill-move", false);
+#else
+  if (const char* own = std::getenv("TWILL_DATA_DIR"))
+    return storage_.select(own);  // even an explicitly empty override fails closed
+#ifdef TWILL_SNDSTATION
+  const auto home = storage::absolute(std::getenv("HOME"));
+  return !home.empty() && storage_.select(home + "/TwillMove");
+#elif defined(TWILL_HANDHELD)
+  return false;  // packaging must name the mounted card or the isolated Live Test Pak
+#else
+  // SDL_GetPrefPath can create folders before returning. Check the native preference parent and
+  // pin both possible org/app components before calling it; a preexisting symlink is not a root.
+  const auto home = storage::absolute(std::getenv("HOME"));
+  std::string base, home_suffix;
+#ifdef __APPLE__
+  home_suffix = "Library/Application Support";
+#else
+  if (const char* xdg = std::getenv("XDG_DATA_HOME")) base = storage::absolute(xdg);
+  else home_suffix = ".local/share";
+#endif
+  if (!home_suffix.empty() && !home.empty()) base = home + "/" + home_suffix;
+  if (base.empty()) return false;
+  const auto single = base + "/TwillMove", nested = single + "/TwillMove";
+  // A legacy symlink might point to a presently missing preference ancestor. Rule that out
+  // BEFORE even creating Library/Application Support or .local/share in a fresh HOME.
+  if (!storage::dedicated(single) || !storage::dedicated(nested)) return false;
+  auto base_fd = home_suffix.empty() ? storage::open_abs_dir(base)
+                                     : storage::walk_dirs(storage::open_abs_dir(home), home_suffix, true);
+  if (!base_fd) return false;
+  auto org = storage::dir_child(base_fd.get(), "TwillMove", true);
+  if (!org || !storage::dir_child(org.get(), "TwillMove", true)) return false;
+#ifdef __APPLE__
+  // Apple's native resolver can ignore an explicitly redirected HOME. Do not invoke its eager
+  // creator in that case: a sandbox/temporary user home must never initialize the real account.
+  const struct passwd* pw = ::getpwuid(::geteuid());
+  if (!pw) return false;
+  if (storage::absolute(pw->pw_dir) != home) return storage_.select(nested, false);
+#endif
+  char* pref = SDL_GetPrefPath("TwillMove", "TwillMove");
+  const auto chosen = storage::absolute(pref);
+  SDL_free(pref);
+  return (chosen == single || chosen == nested) && storage_.select(chosen, false);
+#endif
+#endif
+}
+
 bool Sdl2Platform::init() {
+  if (!init_storage()) {
+    log("Twill Move: data directory unavailable, shared, linked or not writable. Set TWILL_DATA_DIR to a dedicated absolute path with an existing parent.");
+    return false;
+  }
+  log("data folder %s", data_dir().c_str());
 #ifndef TWILL_HANDHELD
   // Fingers come as fingers, not as a mouse as well (take_pointer).
   SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "0");
@@ -224,26 +282,6 @@ bool Sdl2Platform::init() {
     log("SDL_Init failed: %s", SDL_GetError());
     return false;
   }
-  // Handhelds keep data next to the app (the Ports folder); desktops use the per-user folder; the
-  // web build, the folder web/pre.js keeps in the browser's storage.
-#ifdef __EMSCRIPTEN__
-  data_dir_ = "/twill/";
-#else
-  // TWILL_DATA_DIR: another folder (for trying things without touching the usual one).
-  const char* own = std::getenv("TWILL_DATA_DIR");
-  char* pref = handheld_ || (own && *own) ? nullptr : SDL_GetPrefPath("Twill Studio", "Twill Studio");
-  if (own && *own) {
-    data_dir_ = own;
-    if (data_dir_.back() != '/') data_dir_ += '/';
-    mkdir(data_dir_.c_str(), 0755);
-  } else if (pref) {
-    data_dir_ = pref;
-    SDL_free(pref);
-  } else {
-    char cwd[4096];
-    data_dir_ = getcwd(cwd, sizeof cwd) ? std::string(cwd) + "/" : "./";
-  }
-#endif
   // The SDL running, which on a handheld is the system's own; the one built against, if different.
   SDL_version run;
   SDL_GetVersion(&run);
@@ -258,11 +296,11 @@ bool Sdl2Platform::init() {
     // Use the panel's own mode: the highest resolution the device offers.
     SDL_DisplayMode mode;
     SDL_GetDesktopDisplayMode(0, &mode);
-    window_ = SDL_CreateWindow("Twill Studio", SDL_WINDOWPOS_UNDEFINED, SDL_WINDOWPOS_UNDEFINED,
+    window_ = SDL_CreateWindow("Twill Move", SDL_WINDOWPOS_UNDEFINED, SDL_WINDOWPOS_UNDEFINED,
                                mode.w, mode.h, SDL_WINDOW_FULLSCREEN | SDL_WINDOW_SHOWN);
     name_ = "SDL2 handheld";
   } else {
-    window_ = SDL_CreateWindow("Twill Studio", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, 1280,
+    window_ = SDL_CreateWindow("Twill Move", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, 1280,
                                800, SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI | SDL_WINDOW_SHOWN);
 #ifdef __EMSCRIPTEN__
     name_ = "SDL2 web";
@@ -1256,8 +1294,12 @@ void Sdl2Platform::sdl_audio_callback(void* user, Uint8* stream, int len) {
 }
 
 bool Sdl2Platform::read_file(const char* name, std::vector<uint8_t>& out) {
-  FILE* f = std::fopen(resolve(name).c_str(), "rb");
+  auto fd = storage_.read(name);
+  struct stat st{};
+  if (!fd || ::fstat(fd.get(), &st) != 0 || !S_ISREG(st.st_mode)) return false;
+  FILE* f = ::fdopen(fd.get(), "rb");
   if (!f) return false;
+  fd.release();  // fclose owns the descriptor
   out.clear();
   uint8_t buf[65536];
   size_t n;
@@ -1268,30 +1310,26 @@ bool Sdl2Platform::read_file(const char* name, std::vector<uint8_t>& out) {
 }
 
 bool Sdl2Platform::write_file(const char* name, const std::vector<uint8_t>& data) {
-  // Write a temporary file, then rename it over the old one, so a crash or power loss mid-write
-  // never leaves a half-written file.
-  const std::string path = resolve(name), tmp = path + ".tmp";
-  FILE* f = std::fopen(tmp.c_str(), "wb");
-  if (!f) return false;
-  bool ok = std::fwrite(data.data(), 1, data.size(), f) == data.size();
-  ok = std::fflush(f) == 0 && ok;
-  ok = std::fclose(f) == 0 && ok;
-  if (ok) ok = std::rename(tmp.c_str(), path.c_str()) == 0;
-  if (!ok) std::remove(tmp.c_str());
+  const bool ok = storage_.replace(name, data);
   if (ok) persist();
   return ok;
 }
 
 bool Sdl2Platform::list_dir(const char* path, std::vector<DirEntry>& out) {
   out.clear();
-  DIR* d = opendir(resolve(path).c_str());
+  const bool external = storage_.is_external_read(path);
+  auto fd = external ? storage::Fd(::open(path, O_RDONLY | O_CLOEXEC | O_DIRECTORY))
+                     : storage_.directory(path, false);
+  if (!fd) return false;
+  DIR* d = ::fdopendir(fd.get());
   if (!d) return false;
-  const std::string base = resolve(path);
+  fd.release();  // closedir owns the descriptor
   while (dirent* e = readdir(d)) {
     std::string name = e->d_name;
     if (name == "." || name == ".." || name[0] == '.') continue;  // also skips macOS "._" files
     struct stat st;
-    bool is_dir = stat((base + "/" + name).c_str(), &st) == 0 && S_ISDIR(st.st_mode);
+    if (::fstatat(dirfd(d), name.c_str(), &st, external ? 0 : AT_SYMLINK_NOFOLLOW) != 0 || S_ISLNK(st.st_mode)) continue;
+    const bool is_dir = S_ISDIR(st.st_mode);
     out.push_back(DirEntry{name, is_dir});
   }
   closedir(d);
@@ -1303,13 +1341,13 @@ bool Sdl2Platform::list_dir(const char* path, std::vector<DirEntry>& out) {
 }
 
 bool Sdl2Platform::make_dir(const char* path) {
-  const std::string full = resolve(path);
-  for (size_t i = 1; i <= full.size(); ++i)
-    if (i == full.size() || full[i] == '/') {
-      const std::string part = full.substr(0, i);
-      struct stat st;
-      if (stat(part.c_str(), &st) != 0 && mkdir(part.c_str(), 0755) != 0) return false;
-    }
+  if (!storage_.directory(path, true)) return false;
+  persist();
+  return true;
+}
+
+bool Sdl2Platform::remove_file(const char* name) {
+  if (!storage_.remove(name)) return false;
   persist();
   return true;
 }
@@ -1334,35 +1372,39 @@ void Sdl2Platform::log(const char* fmt, ...) {
 #endif
 }
 
-// TWILL_KEEP_AWAKE, set by a handheld's launcher, names files (separated by ':') whose presence keeps
-// that system from dimming, muting or sleeping while nobody presses a button: KNULLI's battery
-// saver, for one, pauses while any /var/run/battery-saver/*.pause exists. Each holds Twill's process
-// id, which muOS checks is still running. They're there only while music plays, so the device still
-// saves its battery when Twill sits idle.
+// The only out-of-root writable OS object: KNULLI's private per-application inhibition marker.
+// Its built-in daemon expects this exact location. Never adopt, overwrite or remove another
+// process's marker, and never use an environment-supplied filename for an arbitrary write.
 void Sdl2Platform::keep_awake(bool on) {
-  const char* files = SDL_getenv("TWILL_KEEP_AWAKE");
-  if (!files || !*files || on == awake_held_) return;
-  awake_held_ = on;
-  std::string list = files;
-  size_t start = 0;
-  while (start <= list.size()) {
-    size_t end = list.find(':', start);
-    if (end == std::string::npos) end = list.size();
-    const std::string path = list.substr(start, end - start);
-    if (!path.empty()) {
-      if (on) {
-        if (FILE* f = std::fopen(path.c_str(), "w")) {
-          std::fprintf(f, "%d\n", int(getpid()));
-          std::fclose(f);
-        } else {
-          log("keep awake: can't create %s", path.c_str());
-        }
-      } else {
-        std::remove(path.c_str());
-      }
-    }
-    start = end + 1;
+#if defined(__linux__) && defined(TWILL_HANDHELD)
+  static constexpr char leaf[] = "twill-move.pause";
+  if (!on) {
+    if (!awake_marker_) return;
+    struct stat own{}, current{};
+    if (::fstat(awake_marker_.get(), &own) == 0 &&
+        ::fstatat(awake_dir_.get(), leaf, &current, AT_SYMLINK_NOFOLLOW) == 0 &&
+        S_ISREG(current.st_mode) && own.st_dev == current.st_dev && own.st_ino == current.st_ino)
+      ::unlinkat(awake_dir_.get(), leaf, 0);
+    awake_marker_ = storage::Fd{};
+    awake_dir_ = storage::Fd{};
+    return;
   }
+  if (awake_marker_) return;
+  const char* requested = SDL_getenv("TWILL_KEEP_AWAKE");
+  if (!requested || (std::strcmp(requested, "/run/battery-saver/twill-move.pause") &&
+                     std::strcmp(requested, "/var/run/battery-saver/twill-move.pause"))) return;
+  auto parent = storage::open_abs_dir("/run/battery-saver");
+  if (!parent) parent = storage::open_abs_dir("/var/run/battery-saver");  // only non-linked dirs
+  if (!parent) return;
+  storage::Fd file(::openat(parent.get(), leaf, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600));
+  if (!file) return;
+  awake_dir_ = std::move(parent);
+  awake_marker_ = std::move(file);
+  const std::string pid = std::to_string(::getpid()) + "\n";
+  if (!storage::write_all(awake_marker_.get(), pid.data(), pid.size())) keep_awake(false);
+#else
+  (void)on;
+#endif
 }
 
 // The battery: TWILL_BATTERY if set (to try the readout on a desktop); on Linux, the kernel's power

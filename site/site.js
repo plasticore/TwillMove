@@ -1,4 +1,4 @@
-// Twill Studio's site: the theme switch, the logo weaving itself, the playhead in the hero, the
+// Twill Move's local site: the theme switch, the logo weaving itself, the playhead in the hero, the
 // tabs following the scroll, the controls sheet, and keyboard shortcuts. No libraries.
 (function () {
   'use strict';
@@ -11,7 +11,7 @@
   var themeButtons = document.querySelectorAll('[data-set-theme]');
   function setTheme(t, remember) {
     root.setAttribute('data-theme', t);
-    if (remember) { try { localStorage.setItem('twill-theme', t); } catch (e) {} }
+    if (remember) { try { localStorage.setItem('twill-move-theme', t); } catch (e) {} }
     themeButtons.forEach(function (b) { b.setAttribute('aria-pressed', String(b.dataset.setTheme === t)); });
     drawMarks();
     drawWeave(weaveT);

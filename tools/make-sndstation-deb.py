@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Packages the sndstation build as a Debian package, twill-studio_<version>_sndstation_<arch>.deb, laid out the
-way sndstation apps are: the program and its start script in /usr/lib/twill-studio/, the launcher's
-entry in /usr/share/sndstation/apps/, the README and licences in /usr/share/doc/twill-studio/.
+"""Packages the sndstation build as a Debian package, twill-move_<version>_sndstation_<arch>.deb, laid out the
+way sndstation apps are: the program and its start script in /usr/lib/twill-move/, the launcher's
+entry in /usr/share/sndstation/apps/, the README and licences in /usr/share/doc/twill-move/.
 
     cmake --build --preset sndstation --target twill && tools/make-sndstation-deb.py [out-dir]
 
@@ -23,7 +23,7 @@ import tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # TWILL_BIN: a build elsewhere than build/sndstation (one made through another CMake project).
-BIN = os.environ.get("TWILL_BIN") or os.path.join(ROOT, "build", "sndstation", "twill")
+BIN = os.environ.get("TWILL_BIN", os.path.join(ROOT, "build", "sndstation", "twill-move"))
 
 
 def sdk_dir():
@@ -38,42 +38,36 @@ def sdk_dir():
 
 
 SDK = sdk_dir()
-PKG = "twill-studio"
+PKG = "twill-move"
 MTIME = 0  # every file dated the same, so two builds of the same commit give the same package
 
 
 def version():
-    # TWILL_DEB_VERSION for a test build between releases ("0.7.0+git1.500fa1e" sorts above 0.7.0, and a later
-    # build between them needs a higher gitN, as apt compares the hash as text).
-    if os.environ.get("TWILL_DEB_VERSION"):
-        return os.environ["TWILL_DEB_VERSION"]
-    with open(os.path.join(ROOT, "CMakeLists.txt")) as f:
-        m = re.search(r"project\(TwillStudio VERSION ([0-9.]+)", f.read())
-    return m.group(1)
+    with open(os.path.join(ROOT, "TWILL_MOVE_VERSION"), encoding="ascii") as f:
+        v = f.read().strip()
+    if not re.fullmatch(r"[0-9]+(?:\.[0-9]+){2}", v):
+        sys.exit("Invalid fork TWILL_MOVE_VERSION (expected MAJOR.MINOR.PATCH)")
+    return v
 
 
 # ELF e_machine -> Debian's name for it
-ARCHES = {183: "arm64", 62: "amd64", 40: "armhf", 3: "i386", 243: "riscv64"}
+ARCHES = {183: "arm64", 62: "amd64", 243: "riscv64"}
 
 
 def arch():
-    # The program's, from its ELF header: what it runs on, whatever machine packaged it (a Mac
-    # packages a cross build). TWILL_DEB_ARCH overrides it.
-    if os.environ.get("TWILL_DEB_ARCH"):
-        return os.environ["TWILL_DEB_ARCH"]
+    # Derive the architecture from the ELF, never from a caller-supplied filename.
     with open(BIN, "rb") as f:
         head = f.read(20)
-    if head[:4] != b"\x7fELF":
-        sys.exit(f"{BIN} is not an ELF program: set TWILL_DEB_ARCH")
-    machine = int.from_bytes(head[18:20], "little" if head[5] == 1 else "big")
+    if len(head) != 20 or head[:6] != b"\x7fELF\x02\x01":
+        sys.exit(f"{BIN} is not a 64-bit little-endian ELF")
+    machine = int.from_bytes(head[18:20], "little")
     if machine not in ARCHES:
-        sys.exit(f"{BIN}: ELF machine {machine} has no Debian name here: set TWILL_DEB_ARCH")
+        sys.exit(f"{BIN}: unsupported ELF machine {machine}")
     return ARCHES[machine]
 
 
-def files():
+def files(lic):
     """(path in the package, source file, mode), plus the licences gathered into a temp folder."""
-    lic = tempfile.mkdtemp()
     subprocess.run([os.path.join(ROOT, "tools", "copy-licenses.sh"), lic], check=True)
     # The SDK is linked into the program, with the libraries it carries.
     for name, src in [("sndstation", "LICENSE"), ("nlohmann-json", "third_party/nlohmann/LICENSE.MIT"),
@@ -84,17 +78,18 @@ def files():
         with open(path, "rb") as f, open(os.path.join(lic, f"LICENSE.{name}.txt"), "wb") as o:
             o.write(f.read())
     out = [
-        (f"usr/lib/{PKG}/twill", BIN, 0o755),
-        (f"usr/lib/{PKG}/twill-studio.sh", os.path.join(ROOT, "packaging/sndstation/twill-studio.sh"), 0o755),
-        (f"usr/share/sndstation/apps/{PKG}.json", os.path.join(ROOT, "packaging/sndstation/twill-studio.json"), 0o644),
+        (f"usr/lib/{PKG}/twill-move", BIN, 0o755),
+        (f"usr/lib/{PKG}/twill-move-data-root.sh", os.path.join(ROOT, "packaging/common/data-root.sh"), 0o644),
+        (f"usr/lib/{PKG}/twill-move.sh", os.path.join(ROOT, "packaging/sndstation/twill-move.sh"), 0o755),
+        (f"usr/share/sndstation/apps/{PKG}.json", os.path.join(ROOT, "packaging/sndstation/twill-move.json"), 0o644),
         (f"usr/share/doc/{PKG}/README.md", os.path.join(ROOT, "packaging/sndstation/README.md"), 0o644),
     ]
     for name in sorted(os.listdir(lic)):
         out.append((f"usr/share/doc/{PKG}/licenses/{name}", os.path.join(lic, name), 0o644))
     # The cheat sheet (tools/make-cheatsheet.sh), when it has been built.
-    pdf = os.path.join(ROOT, "build", "cheatsheet", "Twill-Studio-Cheat-Sheet.pdf")
+    pdf = os.path.join(ROOT, "build", "twill-move-cheatsheet", "Twill-Move-Cheat-Sheet.pdf")
     if os.path.exists(pdf):
-        out.append((f"usr/share/doc/{PKG}/Twill-Studio-Cheat-Sheet.pdf", pdf, 0o644))
+        out.append((f"usr/share/doc/{PKG}/Twill-Move-Cheat-Sheet.pdf", pdf, 0o644))
     elif os.environ.get("TWILL_REQUIRE_CHEATSHEET") == "1":
         sys.exit(f"{pdf} is missing: run tools/make-cheatsheet.sh first")
     else:
@@ -161,7 +156,9 @@ def ar(members):
 
 
 def main():
-    if not os.path.exists(BIN):
+    if not os.path.isabs(BIN) or os.path.basename(BIN) != "twill-move" or os.path.islink(BIN):
+        sys.exit("TWILL_BIN must point directly to an absolute /path/to/twill-move")
+    if not os.path.isfile(BIN):
         sys.exit("Build first: cmake --preset sndstation && cmake --build --preset sndstation --target twill")
     v = version()
     a = arch()
@@ -170,20 +167,21 @@ def main():
 
     data_entries, sums, size = [("", None, 0o755)], [], 0
     folders = set()
-    for path, src, mode in files():
-        parts = path.split("/")
-        for i in range(1, len(parts)):
-            d = "/".join(parts[:i])
-            if d not in folders:
-                folders.add(d)
-                data_entries.append((d, None, 0o755))
-        with open(src, "rb") as f:
-            data = f.read()
-        if src == BIN:
-            data = drop_run_path(data)
-        data_entries.append((path, data, mode))
-        sums.append(f"{hashlib.md5(data).hexdigest()}  {path}\n")
-        size += len(data)
+    with tempfile.TemporaryDirectory(prefix="twill-move-licenses-") as lic:
+        for path, src, mode in files(lic):
+            parts = path.split("/")
+            for i in range(1, len(parts)):
+                d = "/".join(parts[:i])
+                if d not in folders:
+                    folders.add(d)
+                    data_entries.append((d, None, 0o755))
+            with open(src, "rb") as f:
+                data = f.read()
+            if src == BIN:
+                data = drop_run_path(data)
+            data_entries.append((path, data, mode))
+            sums.append(f"{hashlib.md5(data).hexdigest()}  {path}\n")
+            size += len(data)
 
     control = f"""Package: {PKG}
 Version: {v}
@@ -191,23 +189,30 @@ Section: sound
 Priority: optional
 Architecture: {a}
 Depends: sndstation, libc6 (>= 2.27), libsdl2-2.0-0 (>= 2.0.20), libasound2t64 | libasound2
-Maintainer: Liminal Kid <liminalkid17@gmail.com>
+Maintainer: Twill Move local build <build@localhost.invalid>
 Installed-Size: {(size + 1023) // 1024}
-Homepage: https://github.com/LiminalKid/TwillStudio
 Sndstation-Kind: app
 Description: Piano-roll groovebox for sndstation handhelds
- Twill Studio makes songs with synths, drums and samples: eight tracks, a piano
+ Twill Move, a local fork of Twill Studio by Liminal Kid, makes songs with synths, drums and samples: eight tracks, a piano
  roll, an arranger and a mixer, all played from the handheld's buttons or a
  MIDI keyboard. Listed in the sndstation launcher once installed; songs,
- samples and renders are kept in ~/TwillStudio.
+ samples and renders are kept in ~/TwillMove.
 """
     control_tar = tar_gz([("", None, 0o755), ("control", control.encode(), 0o644),
                           ("md5sums", "".join(sums).encode(), 0o644)])
     deb = ar([("debian-binary", b"2.0\n"), ("control.tar.gz", control_tar),
               ("data.tar.gz", tar_gz(data_entries))])
     path = os.path.join(out_dir, f"{PKG}_{v}_sndstation_{a}.deb")
-    with open(path, "wb") as f:
-        f.write(deb)
+    if os.path.islink(path) or (os.path.lexists(path) and not os.path.isfile(path)):
+        sys.exit(f"Refusing nonregular package destination: {path}")
+    with tempfile.NamedTemporaryFile(dir=out_dir, prefix=".twill-move-deb-", delete=False) as f:
+        try:
+            f.write(deb)
+            f.flush()
+            os.replace(f.name, path)
+        finally:
+            if os.path.exists(f.name):
+                os.unlink(f.name)
     print(f"{path}: {len(deb) // 1024} KB, {len(sums)} files")
     for line in sums:
         print("  /" + line.split("  ", 1)[1].rstrip())

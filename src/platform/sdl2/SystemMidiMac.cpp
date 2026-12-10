@@ -23,10 +23,10 @@ class CoreMidi : public MidiPort {
  public:
   CoreMidi() {
     parsed_.reserve(kParseChunk);  // no allocation in CoreMIDI's read callback
-    MIDIClientCreate(CFSTR("Twill Studio"), &CoreMidi::notify, this, &client_);
+    MIDIClientCreate(CFSTR("Twill Move"), &CoreMidi::notify, this, &client_);
     if (!client_) return;
-    MIDIInputPortCreate(client_, CFSTR("in"), &CoreMidi::read, this, &in_);
-    MIDIOutputPortCreate(client_, CFSTR("out"), &out_);
+    MIDIInputPortCreate(client_, CFSTR("Twill Move In"), &CoreMidi::read, this, &in_);
+    MIDIOutputPortCreate(client_, CFSTR("Twill Move Out"), &out_);
     connect_all();
   }
   ~CoreMidi() override {

@@ -1,15 +1,56 @@
 #!/bin/sh
-# Standalone NextUI test. All application writes stay inside this Pak.
+# Deliberately standalone: test Paks use their own binary, data and append-only log.
 set -eu
-pak=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-data="$pak/data"
-mkdir -p "$data"
+logical=$(CDPATH= cd -L "$(dirname "$0")" && pwd -L)
+pak=$(CDPATH= cd -P "$(dirname "$0")" && pwd -P)
+[ "$logical" = "$pak" ] || { echo "Refusing an aliased Live Test Pak" >&2; exit 1; }
+case "${pak##*/}" in
+  'Twill Move Live Test.pak') other='Twill Move V1A Isolation Test.pak';;
+  'Twill Move V1A Isolation Test.pak') other='Twill Move Live Test.pak';;
+  *) echo "Twill Move: wrong Live Test Pak directory" >&2; exit 1;;
+esac
+case "$(printf '%s/' "$pak" | LC_ALL=C tr '[:upper:]' '[:lower:]')" in
+  */twillstudio/*|*/twill-studio/*|*/twill\ studio/*|*/twill\ studio.pak/*|*/ports/twill/*|*/apps/twill/*|*/fluorescent/*)
+    echo "Upstream directory is not a Live Test Pak" >&2; exit 1;;
+esac
+data="$pak/data"; log="$data/live-test.log"; bin="$pak/twill-move-live.aarch64"
+single_link() { n=$(stat -c %h "$1" 2>/dev/null || stat -f %l "$1" 2>/dev/null); [ "$n" = 1 ]; }
+writable() {
+  [ -w "$1" ] || return 1
+  m=$(stat -c %a "$1" 2>/dev/null || stat -f %Lp "$1" 2>/dev/null) || return 1
+  case "$m" in ''|*[!0-7]*) return 1;; esac
+  [ $((0$m & 0222)) -ne 0 ]
+}
+inode() { stat -L -c '%d:%i' "$1" 2>/dev/null || stat -L -f '%d:%i' "$1" 2>/dev/null; }
+[ ! -L "$data" ] && [ ! -L "$log" ] && [ ! -L "$bin" ] && [ -f "$bin" ] && single_link "$bin" || exit 1
+# Both named Pak slots must stay independent, including a reverse alias from the
+# old/production root back into this one. Never redirect an existing log target.
+for old in "${pak%/*}/$other/data" /mnt/SDCARD/TwillStudio /mnt/SDCARD/TwillMove; do
+  if [ -L "$old" ] && [ ! -d "$old" ]; then exit 1; fi
+  [ -d "$old" ] || continue
+  real=$(CDPATH= cd -P "$old" && pwd -P) || exit 1
+  case "$data/" in "$real/"*) exit 1;; esac
+  case "$real/" in "$data/"*) exit 1;; esac
+  if [ -d "$data" ] && [ "$data" -ef "$old" ]; then exit 1; fi
+done
+[ -d "$data" ] || { writable "$pak" && mkdir "$data"; }
+writable "$data" || exit 1
+[ "$(CDPATH= cd -P "$data" && pwd -P)" = "$data" ] || exit 1
+if [ -e "$log" ]; then [ -f "$log" ] && single_link "$log" && writable "$log" || exit 1
+else (set -C; : >"$log") || exit 1; fi
+if [ ! -x "$bin" ]; then chmod +x "$bin" || exit 1; fi
 cd "$data"
-exec >> "$data/live-test.log" 2>&1
+# Keep append semantics while binding output to the checked inode, not a second
+# later pathname lookup. No app/log output before the descriptor check.
+expected=$(inode "$log") || exit 1
+exec 3>>"$log"
+if [ -e /proc/self/fd/3 ]; then actual=$(inode /proc/self/fd/3)
+else actual=$(stat -f '%d:%i' <&3); fi  # BSD stat with no filename uses fstat(stdin).
+[ ! -L "$log" ] && single_link "$log" && [ "$actual" = "$expected" ] || exit 1
+exec >&3 2>&1 3>&-
 printf 'Twill Move Live Test · %s\n' "$(date)"
 export TWILL_DATA_DIR="$data"
 export TWILL_THREADS=0 TWILL_CAPTURE=0 TWILL_SELECT_START_QUITS=1
 unset TWILL_KEEP_AWAKE TWILL_SLEEP_FILE
 export LD_LIBRARY_PATH="/usr/trimui/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-chmod +x "$pak/twill-move-live.aarch64"
-exec "$pak/twill-move-live.aarch64" "$@"
+exec "$bin" "$@"

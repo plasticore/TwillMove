@@ -1,40 +1,16 @@
 #!/bin/sh
-# Builds the PortMaster package from the KNULLI build: a zip in the layout PortMaster installs (the
-# launcher and the twill/ folder at the top, the metadata inside the folder).
-#
-#   cmake --build --preset knulli --target twill && tools/make-portmaster-zip.sh [out.zip]
-#
-# Default output: build/portmaster/twill.zip. The package's files are in packaging/portmaster/;
-# the licences come from tools/copy-licenses.sh.
+# Build a local archive; no store, install or upload. Optional argument: full output filename.
 set -eu
-ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-OUT="${1:-$ROOT/build/portmaster/twill.zip}"
-BIN="$ROOT/build/knulli/twill"
+ROOT="$(CDPATH= cd "$(dirname "$0")/.." && pwd -P)"
+. "$ROOT/tools/native-package-common.sh"
+tm_begin_archive "${1:-$ROOT/build/portmaster/twill-move.zip}" "twill-move.zip"
 PKG="$ROOT/packaging/portmaster"
-[ -f "$BIN" ] || { echo "Build first: cmake --preset knulli && cmake --build --preset knulli"; exit 1; }
-
-STAGE="$(mktemp -d)"
-trap 'rm -rf "$STAGE"' EXIT
-GAME="$STAGE/twill"
-mkdir -p "$GAME"
-
-cp "$PKG/Twill Studio.sh" "$STAGE/"
-chmod 755 "$STAGE/Twill Studio.sh"
-for f in port.json gameinfo.xml README.md testing_thread.txt screenshot.png cover.png; do
-  [ -f "$PKG/twill/$f" ] && cp "$PKG/twill/$f" "$GAME/"
-done
-cp "$BIN" "$GAME/twill.aarch64"  # already stripped (the toolchain links with -s)
-chmod 755 "$GAME/twill.aarch64"
-
-"$ROOT/tools/copy-licenses.sh" "$GAME/licenses"
-"$ROOT/tools/copy-cheatsheet.sh" "$GAME"
-
-[ -z "$(find "$STAGE" -type l)" ] || { echo "Symlinks in the package"; exit 1; }
-[ -f "$GAME/screenshot.png" ] || echo "Note: no screenshot.png yet (packaging/portmaster/twill/); PortMaster needs one before a PR."
-
-mkdir -p "$(dirname "$OUT")"
-rm -f "$OUT"
-# The game folder goes into the zip first: PortMaster puts top-level metadata into the first folder.
-(cd "$STAGE" && zip -qrX "$OUT" twill "Twill Studio.sh")
-echo "$OUT: $(find "$STAGE" -type f | wc -l | tr -d ' ') files"
-unzip -l "$OUT"
+GAME="$STAGE/twill-move"
+mkdir "$GAME"
+cp "$PKG/Twill Move.sh" "$STAGE/"
+chmod 755 "$STAGE/Twill Move.sh"
+for f in port.json gameinfo.xml README.md testing_thread.txt; do cp "$PKG/twill-move/$f" "$GAME/"; done
+# Use the unlettered swatch, not the upstream-branded cover or historical screenshot.
+cp "$ROOT/packaging/trimui/icon.png" "$GAME/icon.png"
+tm_bundle_files "$GAME"
+tm_end_archive twill-move "Twill Move.sh"

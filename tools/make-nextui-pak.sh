@@ -1,34 +1,21 @@
 #!/bin/sh
-# Builds the NextUI pak from the handheld build: a zip of the pak folder's contents (launch.sh, the
-# program, the README and the licences), which the Pak Store unzips into
-# Tools/<platform>/Twill Studio.pak/. Its name is pak.json's release_filename.
-#
-#     cmake --build --preset knulli --target twill && tools/make-nextui-pak.sh [out.zip]
-#
-# Default output: build/nextui/TwillStudio.pak.zip. The pak's own files are in packaging/nextui/.
+# Build a local archive; no store, install or upload. Optional argument: full output filename.
 set -eu
-ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-OUT="${1:-$ROOT/build/nextui/TwillStudio.pak.zip}"
-BIN="$ROOT/build/knulli/twill"
-PKG="$ROOT/packaging/nextui"
-[ -f "$BIN" ] || { echo "Build first: cmake --preset knulli && cmake --build --preset knulli"; exit 1; }
-
-# pak.json must name this file and carry the version being built, or the Pak Store won't find it.
-v=$(sed -n 's/^project(TwillStudio VERSION \([0-9.]*\).*/\1/p' "$ROOT/CMakeLists.txt")
-grep -q "\"version\": \"v$v\"" "$ROOT/pak.json" || { echo "pak.json's version isn't v$v (CMakeLists.txt)"; exit 1; }
-grep -q "\"release_filename\": \"$(basename "$OUT")\"" "$ROOT/pak.json" || echo "Note: pak.json's release_filename isn't $(basename "$OUT")"
-
-STAGE="$(mktemp -d)"
-trap 'rm -rf "$STAGE"' EXIT
-cp "$PKG/launch.sh" "$PKG/README.md" "$STAGE/"
-cp "$BIN" "$STAGE/twill.aarch64"  # already stripped (the toolchain links with -s)
-chmod 755 "$STAGE/launch.sh" "$STAGE/twill.aarch64"
-"$ROOT/tools/copy-licenses.sh" "$STAGE/licenses"
-"$ROOT/tools/copy-cheatsheet.sh" "$STAGE"
-[ -z "$(find "$STAGE" -type l)" ] || { echo "Symlinks in the package"; exit 1; }
-
-mkdir -p "$(dirname "$OUT")"
-rm -f "$OUT"
-(cd "$STAGE" && zip -qrX "$OUT" .)
-echo "$OUT: $(find "$STAGE" -type f | wc -l | tr -d ' ') files"
-unzip -l "$OUT"
+ROOT="$(CDPATH= cd "$(dirname "$0")/.." && pwd -P)"
+. "$ROOT/tools/native-package-common.sh"
+tm_begin_archive "${1:-$ROOT/build/nextui/TwillMove.pak.zip}" "TwillMove.pak.zip"
+# The store expects loose files; this private archive instead has its own Pak folder.
+python3 - "$ROOT/pak.json" "$ROOT/TWILL_MOVE_VERSION" <<'PYMETA'
+import json, sys
+from pathlib import Path
+m = json.loads(Path(sys.argv[1]).read_text())
+v = Path(sys.argv[2]).read_text().strip()
+if (m.get("name"), m.get("version"), m.get("release_filename")) != ("Twill Move", "v"+v, "TwillMove.pak.zip") or "repo_url" in m:
+    sys.exit("Update private pak.json to match the fork TWILL_MOVE_VERSION; do not set an updater URL.")
+PYMETA
+APP="$STAGE/Twill Move.pak"
+mkdir "$APP"
+cp "$ROOT/packaging/nextui/launch.sh" "$ROOT/packaging/nextui/README.md" "$ROOT/pak.json" "$APP/"
+chmod 755 "$APP/launch.sh"
+tm_bundle_files "$APP"
+tm_end_archive "Twill Move.pak"

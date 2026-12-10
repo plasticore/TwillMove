@@ -3484,7 +3484,7 @@ void test_ui_menu_opens_project() {
   ui.tap(twill::kMenu);
   CHECK(ui.go_to_row("About"));
   ui.tap(twill::kA);
-  CHECK_MSG(ui.app.inspector_title() == "About Twill Studio", "panel \"%s\"", ui.app.inspector_title().c_str());
+  CHECK_MSG(ui.app.inspector_title() == "About Twill Move", "panel \"%s\"", ui.app.inspector_title().c_str());
   ui.tap(twill::kMenu);  // from the About panel too
   CHECK(!ui.app.inspector_open());
 

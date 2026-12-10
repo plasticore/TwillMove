@@ -1,0 +1,35 @@
+{
+  "version": 4,
+  "name": "twill-move.zip",
+  "items": [
+    "Twill Move.sh",
+    "twill-move"
+  ],
+  "items_opt": [],
+  "attr": {
+    "title": "Twill Move",
+    "porter": [
+      "Twill Move (local fork)"
+    ],
+    "desc": "Independent local groovebox fork, based on Twill Studio by Liminal Kid. Sequence clips and play synths or samples, then arrange, mix and render.",
+    "desc_md": null,
+    "inst": "Self-contained local package. User samples: ports/twill-move/samples. No migration from the original.",
+    "inst_md": null,
+    "genres": [
+      "other"
+    ],
+    "image": "icon.png",
+    "rtr": true,
+    "exp": false,
+    "runtime": [],
+    "store": [],
+    "availability": "full",
+    "reqs": [
+      "!lowres"
+    ],
+    "arch": [
+      "aarch64"
+    ],
+    "min_glibc": "2.27"
+  }
+}

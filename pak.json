@@ -1,16 +1,11 @@
 {
-  "name": "Twill Studio",
-  "version": "v0.9.6",
+  "name": "Twill Move",
+  "version": "v0.8.1",
   "type": "TOOL",
-  "description": "A piano-roll groovebox: write songs note by note with the d-pad on eight tracks, with twenty-four synth engines and a sampler, then arrange, mix and render them to WAV or stems. Songs and samples are kept in TwillStudio/ on the SD card, outside the pak.",
-  "author": "Liminal Kid",
-  "repo_url": "https://github.com/LiminalKid/TwillStudio",
-  "release_filename": "TwillStudio.pak.zip",
-  "screenshots": [
-    "site/images/screens/arrangement-dark.png",
-    "site/images/screens/roll-dark.png",
-    "site/images/screens/sound-dark.png",
-    "site/images/screens/mixer-dark.png"
-  ],
-  "platforms": ["tg5040"]
+  "description": "Local independent groovebox fork. Songs, samples and renders stay in TwillMove/ at the root of the SD card.",
+  "author": "Twill Move local project; based on Twill Studio by Liminal Kid",
+  "release_filename": "TwillMove.pak.zip",
+  "platforms": [
+    "tg5040"
+  ]
 }

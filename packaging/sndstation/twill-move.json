@@ -1,0 +1,6 @@
+{
+  "name": "Twill Move",
+  "description": "Local groovebox: Session, piano roll, synths and samples",
+  "exec": ["/usr/lib/twill-move/twill-move.sh"],
+  "order": 50
+}

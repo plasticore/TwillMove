@@ -7,13 +7,6 @@
 #include <memory>
 #include <string>
 
-#if defined(__APPLE__)
-#include <TargetConditionals.h>
-#if TARGET_OS_OSX && !defined(TWILL_SNDSTATION) && !defined(__EMSCRIPTEN__)
-#define TWILL_MAC_SESSION_OPTION 1
-#endif
-#endif
-
 #ifdef __EMSCRIPTEN__
 #include <emscripten.h>
 #endif
@@ -27,12 +20,12 @@
 #endif
 
 namespace {
-#ifdef TWILL_MAC_SESSION_OPTION
-// Session uses serial rendering. The opt-in keeps SDL audio and CoreMIDI; the legacy
-// desktop mode and the isolated handheld Pak use their original platform policies.
-class MacSessionPlatform final : public twill::Sdl2Platform {
+#ifdef TWILL_NATIVE_SESSION_OPTION
+// Session uses serial rendering. Both native desktop and production Linux handhelds keep their
+// normal SDL audio, real MIDI and capture backends; the separate Live Test Pak remains isolated.
+class NativeSessionPlatform final : public twill::Sdl2Platform {
  public:
-  explicit MacSessionPlatform(bool enabled) : enabled_(enabled) {}
+  explicit NativeSessionPlatform(bool enabled) : enabled_(enabled) {}
   bool allows_serial_session() const override { return enabled_ || Sdl2Platform::allows_serial_session(); }
  private:
   bool enabled_;
@@ -49,16 +42,19 @@ class SessionPakPlatform final : public twill::Sdl2Platform {
 #endif
 
 // Writes the canvas as a binary PPM (for TWILL_SCREENSHOT test captures).
-bool write_ppm(const twill::Canvas& c, const char* path) {
-  FILE* f = std::fopen(path, "wb");
-  if (!f) return false;
-  std::fprintf(f, "P6 %d %d 255\n", c.width(), c.height());
-  for (int i = 0; i < c.width() * c.height(); ++i) {
-    uint32_t p = c.pixels()[i];
-    unsigned char rgb[3] = {uint8_t(p >> 16), uint8_t(p >> 8), uint8_t(p)};
-    std::fwrite(rgb, 1, 3, f);
+bool write_ppm(twill::Sdl2Platform& platform, const twill::Canvas& c, const char* path) {
+  const std::string header = "P6 " + std::to_string(c.width()) + " " + std::to_string(c.height()) + " 255\n";
+  std::vector<uint8_t> out(header.begin(), header.end());
+  out.reserve(out.size() + size_t(c.width()) * size_t(c.height()) * 3);
+  for (int y = 0; y < c.height(); ++y) {
+    const uint32_t* row = c.pixels() + size_t(y) * c.stride();
+    for (int x = 0; x < c.width(); ++x) {
+      out.push_back(uint8_t(row[x] >> 16));
+      out.push_back(uint8_t(row[x] >> 8));
+      out.push_back(uint8_t(row[x]));
+    }
   }
-  return std::fclose(f) == 0;
+  return platform.write_file(path, out);  // diagnostics cannot bypass the data root
 }
 
 // The app's frame loop, one frame at a time: desktops and handhelds call it in a loop, a browser
@@ -72,6 +68,7 @@ struct Loop {
   const char* screenshot;
   twill::InputState input;
   int frames = 0, frames_shown = 0, idle_frames = 0;
+  bool shot_saved = false;
 
   // False once the app has quit.
   bool step() {
@@ -88,7 +85,8 @@ struct Loop {
 
     if (!app.frame(input, canvas)) return false;
     if (screenshot && ++frames == 60) {
-      platform.log(write_ppm(canvas, screenshot) ? "saved %s" : "could not write %s", screenshot);
+      shot_saved = write_ppm(platform, canvas, screenshot);
+      platform.log(shot_saved ? "saved %s" : "could not write %s", screenshot);
       return false;
     }
     const uint64_t t2 = platform.micros();
@@ -151,10 +149,33 @@ void web_frame(void* user) {
 }  // namespace
 
 int main(int argc, char** argv) {
+  bool session_enabled = false;
+  for (int i = 1; i < argc; ++i) {
+    session_enabled |= std::strcmp(argv[i], "--session") == 0;
+    if (std::strcmp(argv[i], "--session-smoke") == 0) {
 #ifndef TWILL_SESSION_TEST_PAK
-  (void)argc;
-  (void)argv;
+      std::fputs("--session-smoke is only available in the isolated Session test Pak.\n", stderr);
+      return 2;  // never turn a dry test command into an ordinary interactive/audio launch
+#else
+      if (argc != 2) {
+        std::fputs("Use --session-smoke by itself in the isolated Session test Pak.\n", stderr);
+        return 2;
+      }
 #endif
+    }
+  }
+  if (session_enabled) {
+#ifdef TWILL_NATIVE_SESSION_OPTION
+    const char* dir = std::getenv("TWILL_DATA_DIR");
+    if (!dir || dir[0] != '/') {
+      std::fputs("--session requires TWILL_DATA_DIR set to an absolute, dedicated data directory.\n", stderr);
+      return 2;  // init_storage validates isolation and writability before touching any backend
+    }
+#else
+    std::fputs("--session is not available in this build.\n", stderr);
+    return 2;
+#endif
+  }
 #ifdef __EMSCRIPTEN__
   Web* web = new Web;  // lives as long as the page
   if (!web->platform.init()) return 1;
@@ -169,22 +190,13 @@ int main(int argc, char** argv) {
   twill::SndstationPlatform platform;
 #elif defined(TWILL_SESSION_TEST_PAK)
   SessionPakPlatform platform;
-#elif defined(TWILL_MAC_SESSION_OPTION)
-  bool session_enabled = false;
-  for (int i = 1; i < argc; ++i) session_enabled |= std::strcmp(argv[i], "--session") == 0;
-  if (session_enabled) {
-    const char* dir = std::getenv("TWILL_DATA_DIR");
-    if (!dir || dir[0] != '/') {
-      std::fputs("--session requires TWILL_DATA_DIR set to an absolute, dedicated data directory.\n", stderr);
-      return 2;  // never fall back to the normal Twill autosave when opting into Session
-    }
-  }
-  MacSessionPlatform platform(session_enabled);
+#elif defined(TWILL_NATIVE_SESSION_OPTION)
+  NativeSessionPlatform platform(session_enabled);
 #else
   twill::Sdl2Platform platform;
 #endif
   if (!platform.init()) return 1;
-  // Test hook: TWILL_SCREENSHOT=<file.ppm> saves a frame after about a second, then quits.
+  // Test hook: TWILL_SCREENSHOT names a PPM inside the selected data root, never an external output.
   const char* screenshot = std::getenv("TWILL_SCREENSHOT");
 
   // The splash, while the app starts (loading the factory kit and the last song), and for at least
@@ -234,7 +246,7 @@ int main(int argc, char** argv) {
     app.stop();
     return tab && launched && stopped && returned && serial ? 0 : 1;
   }
-#elif defined(TWILL_MAC_SESSION_OPTION)
+#elif defined(TWILL_NATIVE_SESSION_OPTION)
   twill::App app(platform, session_enabled);
   app.start();
 #else
@@ -259,6 +271,6 @@ int main(int argc, char** argv) {
     if (spent < 15000) SDL_Delay(Uint32((16667 - spent) / 1000));
   }
   app.stop();
-  return 0;
+  return screenshot && !loop.shot_saved ? 1 : 0;
 #endif
 }

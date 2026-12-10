@@ -1,29 +1,14 @@
-TWILL STUDIO FOR KNULLI
+TWILL MOVE · LOCAL KNULLI PACKAGE
 
-A piano-roll groovebox. It needs nothing else installed (not PortMaster).
+TwillMove-KNULLI.zip contains "Twill Move.sh" and "twill-move/". The intended parent is
+the KNULLI roms/ports directory. No PortMaster is required. This is not an updater and
+must not be extracted over the upstream Twill Studio application.
 
-INSTALL
-1. Unzip TwillStudio-KNULLI.zip and copy what's inside, the file "Twill Studio.sh" and the folder
-   "twill", into roms/ports on the card's SHARE partition (on the handheld that is
-   /userdata/roms/ports). If it asks about existing files, choose merge and replace.
-2. On the handheld: Start > Game Settings > Update Gamelists.
-3. Start Twill Studio from Ports.
+projects/, autosave.twill, samples/, renders/ and log.txt stay inside roms/ports/twill-move/.
+No previous data is scanned, shared or migrated. The optional battery-saver marker is
+twill-move.pause, never the original app's marker. The launcher does not change CPU policy.
+KNULLI standalone and PortMaster are alternative launchers for this same local fork slot.
 
-QUIT
-Select + Start, Menu + Start, or Quit Twill at the end of the main menu. The song is saved.
-
-UPDATE
-Unzip the new version over the old one. Your songs stay. (If Twill Studio was installed through
-PortMaster, this replaces the program and its launcher and keeps your songs.)
-
-YOUR FILES, in roms/ports/twill
-projects/   saved songs (the one you're working on is also saved as autosave.twill)
-samples/    your own samples
-renders/    songs rendered to WAV, and stems
-log.txt     what happened on the last run, for bug reports
-
-Every control: https://liminalkid.github.io/TwillStudio/
-Source, bug reports and requests: https://github.com/LiminalKid/TwillStudio
-
-Free software under the GNU GPL, version 3 (see twill/licenses). The built-in drum kit is public
-domain (CC0), and the music you make is yours.
+Upstream: Twill Studio by Liminal Kid, https://github.com/LiminalKid/TwillStudio
+Upstream reference manual: https://liminalkid.github.io/TwillStudio/
+GNU GPL v3; factory samples CC0; see licenses/. No deployment or release is implied.

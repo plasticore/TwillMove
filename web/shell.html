@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Play Twill Studio</title>
+<title>Play Twill Move</title>
 <link rel="icon" href="../favicon.png" sizes="64x64">
 <link rel="icon" href="../favicon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="../apple-touch-icon.png">
@@ -11,7 +11,7 @@
   // The site's theme (site/site.js keeps it), else the system's. The app has its own, in its settings.
   (function () {
     var t = null;
-    try { t = localStorage.getItem('twill-theme'); } catch (e) {}
+    try { t = localStorage.getItem('twill-move-theme'); } catch (e) {}
     if (t !== 'light' && t !== 'dark') t = matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
     document.documentElement.setAttribute('data-theme', t);
   })();
@@ -57,7 +57,7 @@
 <body>
 <div class="page">
   <header class="bar">
-    <a href="../">← TWILL STUDIO</a>
+    <a href="../">← TWILL MOVE</a>
     <span class="where">PLAY IN YOUR BROWSER</span>
   </header>
   <main>
@@ -72,12 +72,12 @@
       <span><kbd>Q</kbd><kbd>W</kbd>L1 / R1</span><span><kbd>1</kbd><kbd>2</kbd>L2 / R2</span>
       <span><kbd>Enter</kbd>Start</span><span><kbd>Tab</kbd>Select</span><span><kbd>Esc</kbd>Menu</span>
     </div>
-    <div class="note">A game controller works too. Your songs are kept in this browser.</div>
+    <div class="note">A game controller works too. Twill Move projects stay in this browser, separate from Twill Studio.</div>
   </main>
 </div>
 <script>
   // The build these files belong to; tools/make-site.sh fills it in, so a browser can't pair a cached
-  // twill.wasm from one build with twill.js from another. Left as is, it's a local build.
+  // twill-move.wasm from one build with twill-move.js from another. Left as is, it's a local build.
   var TWILL_BUILD = '@TWILL_BUILD@';
   var TWILL_STAMP = TWILL_BUILD.charAt(0) === '@' ? '' : '?v=' + TWILL_BUILD;
 
@@ -91,7 +91,7 @@
     Tracked.prototype = AC.prototype;
     window.AudioContext = Tracked;
     window.webkitAudioContext = Tracked;
-    window.twillResumeAudio = function () {
+    window.twillMoveResumeAudio = function () {
       made.forEach(function (c) { if (c.state !== 'running') c.resume(); });
     };
   })();
@@ -101,12 +101,12 @@
   var statusEl = document.getElementById('status');
   function begin() {
     start.hidden = true;
-    window.twillResumeAudio && window.twillResumeAudio();
+    window.twillMoveResumeAudio && window.twillMoveResumeAudio();
     canvas.focus();
   }
   start.addEventListener('click', begin);
   canvas.addEventListener('pointerdown', begin);
-  window.addEventListener('keydown', function () { window.twillResumeAudio && window.twillResumeAudio(); });
+  window.addEventListener('keydown', function () { window.twillMoveResumeAudio && window.twillMoveResumeAudio(); });
 
   var Module = {
     canvas: canvas,
@@ -121,7 +121,7 @@
       start.hidden = false;
     },
     twillStopped: function () {
-      statusEl.textContent = 'Twill Studio has stopped. Reload the page to start it again.';
+      statusEl.textContent = 'Twill Move has stopped. Reload the page to start it again.';
     },
   };
   // Show what went wrong, so a report can say.

@@ -665,7 +665,8 @@ void App::open_about() {
   // Free software: the GPL asks an interactive program to say so, and that there's no warranty.
   fields.push_back(row("License", "GPL-3.0, no warranty"));
   fields.push_back(row("Factory kit", "CC0, public domain"));
-  open_inspector("About Twill Studio", std::move(fields));
+  fields.push_back(row("Based on", "Twill Studio (upstream)"));
+  open_inspector("About Twill Move", std::move(fields));
   inspector_live_ = true;
 }
 
@@ -2090,7 +2091,7 @@ void App::draw_quit_menu(Canvas& c) {
   c.fill(Rect{r.x + int(u(4)), r.y + int(u(4)), r.w, r.h}, Color::rgb(0).with_alpha(60));
   c.fill(r, theme_.panel);
   c.stroke_rect(r, std::max(1, int(u(1))), theme_.text);
-  c.text(tf, r.x + pad, r.y + int(u(26)), "TWILL STUDIO", theme_.text, u(kCapsSpacing));
+  c.text(tf, r.x + pad, r.y + int(u(26)), "TWILL MOVE", theme_.text, u(kCapsSpacing));
   c.fill(Rect{r.x + pad, r.y + int(u(34)), r.w - 2 * pad, std::max(1, int(u(1)))}, theme_.text);
   int y = r.y + int(u(42));
   for (size_t i = 0; i < quit_items_.size(); ++i) {

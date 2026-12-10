@@ -3,12 +3,11 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Twill Studio: a piano-roll groovebox for handhelds</title>
+<title>Twill Move: a piano-roll groovebox for handhelds</title>
 <meta name="description" content="A free, open-source piano-roll groovebox for PortMaster handhelds and your browser: 24 synth engines, a sampler, chorus, delay and reverb, written note by note with a d-pad.">
-<meta property="og:title" content="Twill Studio">
+<meta property="og:title" content="Twill Move">
 <meta property="og:description" content="A free, open-source piano-roll groovebox for handhelds and your browser.">
-<meta property="og:image" content="https://liminalkid.github.io/TwillStudio/images/logo/twill-logo-dark-social-1280x640.png">
-<meta name="twitter:card" content="summary_large_image">
+<meta name="robots" content="noindex,nofollow">
 <link rel="icon" href="favicon.png" sizes="64x64">
 <link rel="icon" href="favicon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="apple-touch-icon.png">
@@ -16,7 +15,7 @@
 <script>
   (function () {
     var t = null;
-    try { t = localStorage.getItem('twill-theme'); } catch (e) {}
+    try { t = localStorage.getItem('twill-move-theme'); } catch (e) {}
     if (t !== 'light' && t !== 'dark') t = matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
     document.documentElement.setAttribute('data-theme', t);
   })();
@@ -27,15 +26,14 @@
 <a class="skip" href="#main">Skip to content</a>
 
 <div class="strip">
-  <span class="chip">NEW</span>
-  <span>Version @VERSION@: a download for muOS, installed from its Archive Manager.</span>
-  <a href="https://github.com/LiminalKid/TwillStudio/releases/tag/v@VERSION@">What's new →</a>
+  <span class="chip">LOCAL BUILD</span>
+  <span>Twill Move @VERSION@ · independently maintained fork of Twill Studio.</span>
 </div>
 
 <header class="topbar">
-  <a class="brand" href="#top" aria-label="Twill Studio, top of the page">
+  <a class="brand" href="#top" aria-label="Twill Move, top of the page">
     <canvas class="mark" width="29" height="29" aria-hidden="true"></canvas>
-    <span>TWILL STUDIO</span>
+    <span>TWILL MOVE</span>
   </a>
   <nav class="tabs" aria-label="Sections">
     <a href="#arrange">ARRANGE</a>
@@ -43,7 +41,7 @@
     <a href="#sound">SOUND</a>
     <a href="#mix">MIX</a>
     <a href="#controls">CONTROLS</a>
-    <a href="#get">GET IT</a>
+    <a href="#get">BUILD</a>
   </nav>
   <div class="transport" aria-hidden="true">
     <span class="play-glyph">▶</span><span class="pos">1.1</span><span class="bpm">100 BPM</span>
@@ -59,19 +57,16 @@
 <section class="hero-wrap" id="top">
 <div class="hero">
   <div class="hero-copy">
-    <canvas class="weave" aria-label="The Twill Studio logo: a swatch of twill weave above the words Twill Studio" role="img"></canvas>
-    <p class="eyebrow">FREE · OPEN SOURCE · VERSION @VERSION@</p>
-    <h1>A piano-roll groovebox for handhelds.</h1>
-    <p class="lede">Twenty-four synth engines, a sampler, chorus, delay and reverb, written note by
-      note with a d-pad. For KNULLI, muOS, PortMaster and TrimUI handhelds, and right here in your browser.</p>
+    <p class="eyebrow">LOCAL FORK · @VERSION@</p>
+    <h1>Twill Move</h1>
+    <p class="lede">A piano-roll and step-sequencer groovebox for the TrimUI Brick Pro.
+      This page runs the local web build. It does not install a handheld package or open Twill Studio's projects.</p>
     <div class="ctas">
-      <a class="button primary" href="play/"><kbd>X</kbd>Play in your browser</a>
-      <a class="button" href="#get"><kbd>↓</kbd>Download for your handheld</a>
+      <a class="button primary" href="play/"><kbd>X</kbd>Open local web build</a>
+      <a class="button" href="#get">Local builds and files</a>
     </div>
-    <p class="fine">About 2 MB · 64-bit handhelds, 640×480 and up ·
-      <a href="https://github.com/LiminalKid/TwillStudio">Source on GitHub</a> ·
-      <a href="https://liminalkid.itch.io/twill-studio">Also on itch.io</a> ·
-      <a href="https://youtu.be/x4hyt8XKBQg">Watch a song being made</a></p>
+    <p class="fine">Based on <a href="https://github.com/LiminalKid/TwillStudio">Twill Studio by Liminal Kid (upstream)</a>.
+      This fork has no public download or issue tracker.</p>
   </div>
   <div class="hero-device">
     <div class="device" aria-hidden="true">
@@ -87,7 +82,7 @@
         <div class="face"><i>X</i><i>Y</i><i>A</i><i>B</i></div>
       </div>
     </div>
-    <p class="caption">The demo song, playing in the arrangement.</p>
+    <p class="caption">Inherited Arrangement view, shown with the upstream demo song.</p>
   </div>
 </div>
 </section>
@@ -186,7 +181,7 @@
   <div class="band-head">
     <p class="eyebrow"><span class="num">05</span> CONTROLS</p>
     <h2>One set of moves, every screen.</h2>
-    <p class="lede">A adds and selects, B deletes, Y copies, X opens; hold a button and use the
+    <p class="lede">In the Arrangement and Piano Roll, A adds and selects, B deletes and X opens; hold a button and use the
       d-pad to change what it holds. The hint bar at the bottom of the screen always shows what's
       possible.</p>
     <div class="switch" role="group" aria-label="Show the controls as">
@@ -195,23 +190,23 @@
     </div>
   </div>
   <div class="control-sheet" id="control-sheet"></div>
-  <p class="lede"><a href="cheatsheet/">The whole app on one page: the cheat sheet</a>
-    (<a href="cheatsheet/Twill-Studio-Cheat-Sheet.pdf">PDF to print</a>). It also comes with every download.</p>
+  <p class="lede" data-optional-cheatsheet><a href="cheatsheet/">Arrangement and Piano Roll quick reference</a>
+    (<a href="cheatsheet/Twill-Move-Cheat-Sheet.pdf">PDF to print</a>). Included when built locally.</p>
 </section>
 
 <section class="band try" id="play">
   <div class="band-copy">
     <p class="eyebrow"><span class="num">06</span> TRY IT</p>
     <h2>Play it in your browser.</h2>
-    <p class="lede">The same app, compiled for the web. Nothing to install: use the keyboard, or
+    <p class="lede">This local browser build uses the SDL editor. Nothing to install: use the keyboard, or
       plug in a game controller. Your songs are kept in this browser.</p>
     <div class="ctas">
-      <a class="button primary" href="play/"><kbd>X</kbd>Open Twill Studio</a>
+      <a class="button primary" href="play/"><kbd>X</kbd>Open Twill Move</a>
     </div>
-    <p class="fine">Works in current Chrome, Edge, Firefox and Safari on a computer. Sound starts
+    <p class="fine">Requires WebAssembly and writable browser storage. Sound starts
       when you click.</p>
   </div>
-  <a class="shot link" href="play/" aria-label="Open Twill Studio in your browser">
+  <a class="shot link" href="play/" aria-label="Open Twill Move in your browser">
     <img class="on-light" src="images/screens/roll-light.png" alt="" loading="lazy">
     <img class="on-dark" src="images/screens/roll-dark.png" alt="" loading="lazy">
     <span class="play-badge"><kbd>X</kbd>PLAY</span>
@@ -220,131 +215,40 @@
 
 <section class="band wide" id="get">
   <div class="band-head">
-    <p class="eyebrow"><span class="num">07</span> GET IT</p>
-    <h2>On a handheld.</h2>
-    <p class="lede">One download per system. Find the one your handheld runs.</p>
+    <p class="eyebrow">LOCAL BUILDS</p>
+    <h2>Build from the private checkout.</h2>
+    <p class="lede">The CMake target is <code>twill</code>; the program it produces is
+      <code>twill-move</code>. Follow <code>BUILDING.md</code> in this checkout.
+      No Pak Store, PortMaster listing or hosted download is configured for Twill Move.</p>
   </div>
   <dl class="spec">
-    <div><dt>KNULLI</dt><dd><a href="https://github.com/LiminalKid/TwillStudio/releases/latest/download/TwillStudio-KNULLI.zip">TwillStudio-KNULLI.zip</a>: unzip it into <code>roms/ports</code> on the card's SHARE partition, update the gamelists and start it from Ports. Nothing else to install. <a href="https://youtu.be/c9Al1mPP7PQ">Watch how, in one minute</a>.</dd></div>
-    <div><dt>MUOS</dt><dd><a href="https://github.com/LiminalKid/TwillStudio/releases/latest/download/TwillStudio-muOS.muxapp">TwillStudio-muOS.muxapp</a>: copy it into <code>ARCHIVE</code> on the card, choose it in Archive Manager and start it from Applications. Nothing else to install.</dd></div>
-    <div><dt>NEXTUI</dt><dd>Install Twill Studio from the Pak Store, or unzip <a href="https://github.com/LiminalKid/TwillStudio/releases/latest/download/TwillStudio.pak.zip">TwillStudio.pak.zip</a> into <code>Tools/tg5040/Twill Studio.pak/</code></dd></div>
-    <div><dt>TRIMUI STOCK</dt><dd><a href="https://github.com/LiminalKid/TwillStudio/releases/latest/download/TwillStudio-TrimUI.zip">TwillStudio-TrimUI.zip</a>: unzip it at the top of the card and start it from Apps</dd></div>
-    <div><dt>PORTMASTER</dt><dd>ROCKNIX, dArkOS, AmberELEC and others: find Twill Studio in PortMaster, or put the newest <a href="https://github.com/LiminalKid/TwillStudio/releases/latest/download/twill.zip">twill.zip</a> in its <i>autoinstall</i> folder and open PortMaster</dd></div>
-  </dl>
-  <p class="fine">Quit from the end of the main menu, or with Menu + Start. Songs stay when you update.</p>
-  <dl class="spec">
-    <div><dt>NEEDS</dt><dd>A 64-bit (AArch64) handheld with a screen of 640×480 or more</dd></div>
-    <div><dt>TESTED ON</dt><dd>TrimUI Brick Pro and Anbernic RG28XX (KNULLI), Anbernic RG28XX (muOS), Retroid Pocket 5 (ROCKNIX)</dd></div>
-    <div><dt>SAVES</dt><dd>Autosave next to the app; projects in <code>projects/</code>, WAV renders in <code>renders/</code></dd></div>
-    <div><dt>SAMPLES</dt><dd>WAV files in <code>samples/</code>, next to the app</dd></div>
-    <div><dt>DESKTOP</dt><dd>Builds on macOS and Linux from the <a href="https://github.com/LiminalKid/TwillStudio/blob/main/BUILDING.md">source</a></dd></div>
+    <div><dt>LOCAL WEB</dt><dd>Browser projects and settings belong to the
+      <code>/twill-move</code> IndexedDB mount on this origin. Theme preferences use
+      <code>twill-move-theme</code>. A fresh install does not import upstream data.</dd></div>
+    <div><dt>BACKUP</dt><dd>Clearing browser storage for this origin can erase
+      saved projects. The web build does not back them up to a server.</dd></div>
+    <div><dt>REPORT ISSUES</dt><dd>Keep fork build notes and reports in the local project;
+      do not send Twill Move issues to the upstream project.</dd></div>
   </dl>
 </section>
-
-<section class="band wide" id="status">
-  <div class="band-head">
-    <p class="eyebrow"><span class="num">08</span> STATUS</p>
-    <h2>Where it is.</h2>
-  </div>
-  <div class="status">
-    <div>
-      <h3><span class="dot ok"></span>WORKS TODAY</h3>
-      <ul>
-        <li>Arrangement, piano roll, sound and mixer</li>
-        <li>24 synth engines, the sampler and kits</li>
-        <li>Sound presets and saved kits</li>
-        <li>Modulators, automation and parameter locks</li>
-        <li>Chorus, delay, reverb, master EQ and limiter</li>
-        <li>Projects, autosave and WAV renders</li>
-        <li>MIDI in and out on handhelds and desktops</li>
-        <li>The browser version</li>
-      </ul>
-    </div>
-    <div>
-      <h3><span class="dot next"></span>NEXT</h3>
-      <ul>
-        <li>In the browser: songs, samples and renders in and out</li>
-        <li>More handhelds, as people try it</li>
-      </ul>
-    </div>
-    <div>
-      <h3><span class="dot no"></span>NOT PROMISED</h3>
-      <ul>
-        <li>Dates</li>
-        <li>MIDI in the browser</li>
-        <li>Touch screens</li>
-      </ul>
-    </div>
-  </div>
-</section>
-
-<section class="band wide" id="faq">
-  <div class="band-head">
-    <p class="eyebrow"><span class="num">09</span> QUESTIONS</p>
-    <h2>Asked, answered.</h2>
-  </div>
-  <div class="faq">
-    <details>
-      <summary>Is it free?</summary>
-      <p>Yes, and open source under the GNU GPL, version 3. The built-in drum kit's samples are
-        public domain (CC0). Music you make with Twill Studio is yours.</p>
-    </details>
-    <details>
-      <summary>What does it run on?</summary>
-      <p>64-bit Linux handhelds (KNULLI, muOS, NextUI, the stock TrimUI system, and others through PortMaster), with a screen of 640×480 or larger; current
-        web browsers on a computer; and macOS or Linux if you build it yourself.</p>
-    </details>
-    <details>
-      <summary>Do I need a controller in the browser?</summary>
-      <p>No. The keyboard works: arrows move, X is A, Z is B, S is X, A is Y, Q and W are L1 and
-        R1, 1 and 2 are L2 and R2, Enter is Start, Tab is Select and Esc is Menu. A game
-        controller works too.</p>
-    </details>
-    <details>
-      <summary>Where are my songs?</summary>
-      <p>On a handheld, next to the app: the last song autosaves, and saved projects go to
-        <code>projects/</code>. In the browser, they're kept in that browser's storage for this
-        site, so clearing the site's data clears them. A way to take them in and out of the
-        browser is next on the list.</p>
-    </details>
-    <details>
-      <summary>Can I use my own samples?</summary>
-      <p>Yes. Put WAV files in the <code>samples/</code> folder next to the app and choose them
-        from the sound view.</p>
-    </details>
-    <details>
-      <summary>Does it do MIDI?</summary>
-      <p>On handhelds and desktops: a MIDI keyboard plays and records the current track, a track
-        can play an outboard synth instead of its own sound, and the clock can go out. Not in the
-        browser yet.</p>
-    </details>
-    <details>
-      <summary>Where do I report a bug or ask for something?</summary>
-      <p>On <a href="https://github.com/LiminalKid/TwillStudio/issues">GitHub</a>.</p>
-    </details>
-  </div>
-</section>
-
 </main>
 
 <footer class="foot">
   <div class="foot-brand">
     <canvas class="mark" width="29" height="29" aria-hidden="true"></canvas>
-    <span>TWILL STUDIO</span>
+    <span>TWILL MOVE</span>
   </div>
-  <p>Free software under the GNU GPL, version 3. Version @VERSION@.</p>
+  <p>Free software under GNU GPL version 3 or later. Local build @VERSION@.</p>
   <p class="credits">Synth engines and reverb adapted from Emilie Gillet's open-source eurorack
     code (MIT). Fonts: Barlow Condensed and Inter (SIL Open Font License). WAV reading:
     dr_wav (public domain).</p>
   <p class="links">
-    <a href="https://github.com/LiminalKid/TwillStudio">GitHub</a>
-    <a href="https://github.com/LiminalKid/TwillStudio/releases">Releases</a>
-    <a href="https://github.com/LiminalKid/TwillStudio/issues">Issues</a>
-    <a href="play/">Play in your browser</a>
-    <a href="cheatsheet/">Cheat sheet</a>
-    <a href="https://liminalkid.itch.io/twill-studio">itch.io</a>
+    <a href="play/">Local web build</a>
+    <a href="https://github.com/LiminalKid/TwillStudio">Upstream Twill Studio source</a>
+    <a href="https://liminalkid.github.io/TwillStudio/">Upstream Twill Studio website</a>
+    <a href="https://liminalkid.itch.io/twill-studio">Upstream Twill Studio on itch.io</a>
   </p>
-  <p class="fine">© 2026 Liminal Kid</p>
+  <p class="fine">Upstream Twill Studio © 2026 Liminal Kid. The factory kit is CC0 1.0.</p>
 </footer>
 
 <div class="hintbar" aria-hidden="true">

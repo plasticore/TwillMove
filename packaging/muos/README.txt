@@ -1,28 +1,11 @@
-TWILL STUDIO FOR MUOS
+TWILL MOVE · LOCAL muOS PACKAGE
 
-A piano-roll groovebox. It needs nothing else installed (not PortMaster).
+TwillMove-muOS.muxapp contains the "Twill Move/" application. The launcher accepts only
+the mounted first SD card reported by muOS: <SD1>/TwillMove/. There is no second-card scan,
+PortMaster import, or fallback into the installation folder. An unavailable or aliased
+mount is a launch error. This fork does not overwrite muOS shared sleep-inhibitor files.
+Select + Start quits. Projects, samples, renders and log.txt belong to the fork.
 
-INSTALL
-1. Copy TwillStudio-muOS.muxapp, as it is, into ARCHIVE on the SD card.
-2. On the handheld, open Archive Manager from Applications and choose it.
-3. Start Twill Studio from Applications.
-
-QUIT
-Select + Start, Menu + Start, or Quit Twill at the end of the main menu. The song is saved.
-
-UPDATE
-Install the new version the same way. Your songs stay.
-
-YOUR FILES, in TwillStudio at the top of the first SD card
-projects/   saved songs (the one you're working on is also saved as autosave.twill)
-samples/    your own samples
-renders/    songs rendered to WAV, and stems
-log.txt     what happened on the last run, for bug reports
-(If Twill Studio was already installed through PortMaster and has songs, they stay in ports/twill
-and both versions use them.)
-
-Every control: https://liminalkid.github.io/TwillStudio/
-Source, bug reports and requests: https://github.com/LiminalKid/TwillStudio
-
-Free software under the GNU GPL, version 3 (see licenses). The built-in drum kit is public domain
-(CC0), and the music you make is yours.
+Upstream: Twill Studio by Liminal Kid, https://github.com/LiminalKid/TwillStudio
+Upstream reference manual: https://liminalkid.github.io/TwillStudio/
+GNU GPL v3; factory samples CC0; see licenses/. This package has not been validated on muOS.

@@ -1,17 +1,7 @@
-# Twill Studio for sndstation
+# Twill Move · local sndstation package
 
-Twill Studio is a piano-roll groovebox: synths, drums and samples on eight tracks, with a piano
-roll, an arranger and a mixer, played from the handheld's buttons or a MIDI keyboard.
+The Debian package `twill-move` uses `/usr/lib/twill-move/` and the launcher entry `/usr/share/sndstation/apps/twill-move.json`. Default projects, samples, renders, `log.txt` and `sdk-log.txt` stay under `$HOME/TwillMove/`; an explicitly supplied absolute `TWILL_DATA_DIR` is validated by the runtime, with diagnostics remaining on stderr/stdout. A missing HOME has no CWD fallback.
 
-Start it from the sndstation launcher. Songs, samples and renders are kept in `~/TwillStudio`,
-which the launcher's Storage page and file browser show as Home; the log of the last run is
-`~/TwillStudio/log.txt`.
+The SDK handles the device's configured sound and MIDI. Packaging is offline when a compatible prebuilt binary and the SDK licence files already exist; it does not install the package. Handheld execution is unverified.
 
-Twill plays through the unit's own sound settings: the output, buffer size and volume chosen in the
-launcher's Audio page, and the MIDI ports chosen in its MIDI page. Vol+ and Vol- change the volume
-as everywhere else. If the sound clicks now and then, choose a larger buffer size in Audio.
-
-Menu + Start quits back to the launcher. On a handheld without a Menu key, a stick click is Menu.
-
-Twill Studio is free software under the GPL-3.0: https://github.com/LiminalKid/TwillStudio.
-The factory kit samples are public domain (CC0). The other licences are in `licenses/`.
+Based on upstream [Twill Studio by Liminal Kid](https://github.com/LiminalKid/TwillStudio). GPL v3; factory kit CC0; third-party notices in `licenses/`.

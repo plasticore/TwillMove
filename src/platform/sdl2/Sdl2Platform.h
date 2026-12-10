@@ -11,6 +11,7 @@
 
 #include "platform/Platform.h"
 #include "platform/sdl2/OutputCompressor.h"
+#include "platform/sdl2/AppStorage.h"
 
 namespace twill {
 
@@ -26,7 +27,7 @@ class Sdl2Platform : public Platform {
  public:
   Sdl2Platform();
   ~Sdl2Platform() override;
-  bool init();  // false if no window could be created
+  bool init();  // false if storage cannot be isolated or the display cannot be opened
 
   const char* name() const override { return name_; }
 
@@ -61,8 +62,8 @@ class Sdl2Platform : public Platform {
   bool write_file(const char* path, const std::vector<uint8_t>& data) override;
   bool list_dir(const char* path, std::vector<DirEntry>& out) override;
   bool make_dir(const char* path) override;
-  bool remove_file(const char* path) override { return std::remove(resolve(path).c_str()) == 0; }
-  std::string data_dir() const override { return data_dir_; }
+  bool remove_file(const char* path) override;
+  std::string data_dir() const override { return storage_.root().empty() ? "" : storage_.root() + "/"; }
   MidiPort* midi() override { return midi_.get(); }
   void keep_awake(bool on) override;
   PowerInfo power_info() override;
@@ -104,7 +105,6 @@ class Sdl2Platform : public Platform {
   int capture_channels() const { return capture_info_.channels; }
 
   const char* name_ = "SDL2";
-  std::string data_dir_;  // ends with a slash
   bool handheld_ = false;
   size_t sample_budget_ = 0;
 
@@ -126,9 +126,12 @@ class Sdl2Platform : public Platform {
   void read_sticks(InputState& out, bool axis_boundary) const;
   // A mouse or a finger's event into pointer_, in display pixels (not on handhelds).
   void take_pointer(const SDL_Event& e);
-  std::string resolve(const char* path) const { return path[0] == '/' ? path : data_dir_ + path; }
+  bool init_storage();
+  storage::AppStorage storage_;
 
-  bool awake_held_ = false;  // keep_awake's files are in place
+#if defined(__linux__) && defined(TWILL_HANDHELD)
+  storage::Fd awake_dir_, awake_marker_;  // only our own KNULLI inhibitor, if acquired
+#endif
 #ifdef __linux__
   // Audio thread only: real-time scheduling, and the frames in a row that were late or in time.
   bool audio_rt_tried_ = false, audio_rt_ = false;

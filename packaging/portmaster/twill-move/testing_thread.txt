@@ -1,0 +1,5 @@
+Twill Move · local build, no public testing thread or download URL.
+Archive identity: twill-move.zip. Launcher: Twill Move.sh. Data: ports/twill-move/.
+Do not submit this package to a public catalogue. Historical upstream device results are
+not tests of this fork. Device compatibility and installation are NOT TESTED for V1A.
+Upstream attribution: Twill Studio by Liminal Kid, https://github.com/LiminalKid/TwillStudio.
