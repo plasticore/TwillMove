@@ -322,6 +322,9 @@ void Engine::send_cc(int track, int which, int value) {
   if (track < kMaxTracks && cc_sent_[track][which] == value) return;
   const uint8_t controller = uint8_t(t.midi_cc[which] & 127);
   if (midi_out(MidiMessage{uint8_t(0xB0 | (t.midi_channel & 15)), controller, uint8_t(value)}, clock_)) {
+    // A real lane or step lock took over this physical wire. Never issue a delayed reset over it.
+    auto& wire = expression_wires_[(t.midi_channel & 15) * 129 + controller];
+    if (wire.listed) { wire.owned = false; wire.last = -1; wire.wanted_grid = 0; }
     if (track < kMaxTracks) cc_sent_[track][which] = int16_t(value);
     if (observer_ && session_mode_.load())
       session_trace(SessionEvent::Control, session_run_for_track(track), controller, float(value), clock_);
@@ -336,6 +339,12 @@ void Engine::update_midi_cc() {
       if (lv.id != kParamMidiCcA && lv.id != kParamMidiCcB) continue;
       const int which = lv.id - kParamMidiCcA;
       if (clock_ < cc_held_until_[ti][which]) continue;
+      const auto& t = snap_->tracks[ti];
+      const int cc = t.midi_cc[which] & 127;
+      // Mod wheel / macros override regular automation temporarily, but never a P-lock.
+      if (expression_wires_[(t.midi_channel & 15) * 129 + cc].wanted_grid == expression_grid_) continue;
+      // While a performance lane uses an alias, don't let its ordinary A/B sibling undo a lock.
+      if ((t.midi_cc[1 - which] & 127) == cc && clock_ < cc_held_until_[ti][1 - which]) continue;
       send_cc(ti, which, int(std::lround(lv.value)));
     }
   }
@@ -388,6 +397,10 @@ void Engine::apply_command(const Command& c) {
       anchor_clock_ = clock_;
       break;
     case Command::Stop:
+      clear_performance_axes();
+      performance_ = {};
+      have_performance_ = false;
+      for (size_t i = 0; i < expression_count_; ++i) retire_expression(expression_keys_[i]);
       if (playing_.load() && snap_ && snap_->midi_clock_out) midi_out(MidiMessage{0xFC, 0, 0}, clock_);
       playing_.store(false);
       // A stopped transport also ends handheld performance keys. Keep the external keyboard's
@@ -1220,7 +1233,19 @@ void Engine::render_voice(Voice& v, int n, bool grid_start, bool grid_end, float
   send_c = std::min(1.0f, send_c + v.send_add[0]);
   send_d = std::min(1.0f, send_d + v.send_add[1]);
   send_r = std::min(1.0f, send_r + v.send_add[2]);
-  float pitch_offset = 0;
+  float pitch_offset = current ? performance_[tl].pitch : 0.f;
+  if (current && have_performance_) {
+    const auto& axis = performance_[tl].values;
+    for (int j = 0; j < 2; ++j) {
+      const float amount = axis[2 + j];
+      if (amount == 0) continue;
+      const ParamId param = performance_macro_param(t.instrument,
+          j == 0 ? PerformanceTarget::Macro1 : PerformanceTarget::Macro2);
+      if (param == kParamNone || v.note.lock(param)) continue;  // a P1 note lock stays authoritative
+      const float base = get_param(set, param);  // already includes a regular automation lane
+      set_param(set, param, base + amount * (amount < 0 ? base : 1.f - base));
+    }
+  }
   for (int m = 0; m < kModulators; ++m) {
     const Modulator& mod = t.mods[m];
     if (mod.type == ModType::Off || mod.dest == kParamNone) continue;
@@ -1487,13 +1512,17 @@ void Engine::render(float* out, int frames) {
 }
 
 void Engine::render_block(float* out, int frames) {
+  // Consume the old route first: a coalesced frame preceding a rerouting snapshot must not
+  // migrate to the new physical destination. An as-yet-unknown key gets another read after adoption.
+  if (snap_) read_performance_axes(false);
   // Leave the incoming snapshot queued until there is room to retire the old one.
   // The callback is the only producer of outgoing_, so this reserves its next slot.
   for (size_t adopted = 0; adopted < kSnapshotQueueSize; ++adopted) {
     Snapshot* s;
     if ((snap_ && !outgoing_.has_space()) || !incoming_.pop(s)) break;
     Snapshot* old = snap_;
-    if (old && old->session.epoch) reconcile_session_snapshot(*s);
+    if (old && old->session.epoch) reconcile_session_snapshot(*s);  // may release the old column
+    if (old) reconcile_performance_routes(*s);
     // A tempo change takes effect from here: re-anchor the tick position.
     if (!snap_ || (tempo_override_ <= 0 && snap_->tempo != s->tempo)) {
       if (snap_ && playing_.load()) {
@@ -1532,6 +1561,7 @@ void Engine::render_block(float* out, int frames) {
   // Commands after the snapshot, so an audition plays the newest settings.
   retry_midi_offs();
   drain_commands();
+  if (snap_) read_performance_axes(true);
   // A snapshot may move, mute or remove a track even in a split callback with no new grid tick.
   publish_session_captures();
   callbacks_.fetch_add(1);
@@ -1616,12 +1646,11 @@ void Engine::render_block(float* out, int frames) {
       }
     }
     if (grid_start) {
-      if (playing) {
-        update_lanes(tick_);
-        update_midi_cc();
-      } else if (!playing) {
-        std::fill(std::begin(lane_counts_), std::end(lane_counts_), 0);
-      }
+      if (playing) update_lanes(tick_);
+      else std::fill(std::begin(lane_counts_), std::end(lane_counts_), 0);
+      update_performance();                       // Session / Arrangement share this projection
+      if (playing) update_midi_cc();              // native P-lock > live > ordinary lane
+      if (expression_count_) flush_expression();  // retry a release even when transport is stopped
       // The effects and master: the project's settings, then any lane for them on any track.
       update_track_lfos(playing);
       mix_ = snap_->mix;

@@ -176,6 +176,7 @@ void Engine::apply_session(const SessionRequest& request, uint64_t sequence) {
   }
   // STOP and return while stopped change only the selected owner; neither starts transport.
   if (!running && !scene && (stop || give_back)) {
+    release_track_expression(grid.columns[target].render_index);
     session_pending_[target] = {};
     session_runs_[target] = {};
     if (stop) session_runs_[target].scene = kMute;
@@ -228,6 +229,7 @@ void Engine::apply_session(const SessionRequest& request, uint64_t sequence) {
     // Triggering a STOP cell (including a STOP-only scene) arms silence without pressing Play.
     for (int col = 0; col < kColumns; ++col) {
       if (candidate[col].sequence != sequence) continue;
+      release_track_expression(grid.columns[col].render_index);
       session_runs_[col] = {};
       session_runs_[col].scene = kMute;
       session_pending_[col] = {};
@@ -297,7 +299,9 @@ void Engine::release_session(int column) {
   const auto& source = session_runs_[column];
   const auto& binding = snap_->session.columns[column];
   const int track = binding.render_index;
-  if (track < 0 || source.scene == kMute) return;
+  if (track < 0) return;
+  release_track_expression(track);
+  if (source.scene == kMute) return;
   // run == 0 is Arrangement only for sequenced owners. Never touch live/preview/other tracks.
   for (auto& v : voices_)
     if (v->track == track && v->sequenced && v->session_run == source.run && v->gate > 0)
@@ -327,6 +331,7 @@ void Engine::clear_session(bool keep_ownership) {
 }
 
 void Engine::leave_session() {
+  if (axis_track_ >= 0) release_track_expression(axis_track_);
   clear_session();
   session_mode_.store(false);
   // The Arrangement clock never stopped. Do not seek, restart or re-send MIDI Start.

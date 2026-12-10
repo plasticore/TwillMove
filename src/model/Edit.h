@@ -24,6 +24,7 @@ struct Edit {
     SetSwing,                         // before/after = swing + 100 * swing grid
     SetTimeSig,                       // before/after = top number + 100 * bottom
     SetScaleLock,                     // before/after = input lock off/on; no clip notes changed
+    SetPerformanceAxis,               // a whole reversible mapping, including the axis swapped out
   };
   static Edit of(Kind k) {
     Edit e;
@@ -37,6 +38,7 @@ struct Edit {
   int track = 0;
   ParamId param = kParamNone;
   float before = 0, after = 0;  // SetTrackParam, SetTempo, SetKeyScale, SetTrackFlags
+  PerformanceMapping axes_before, axes_after;
   Clip clip, clip_after;
   SessionSlotKey slot_key;
   SessionSlot slot_before, slot_after;
@@ -60,6 +62,7 @@ class EditHistory {
   void set_project_param(ParamId id, float value);
   void set_key_scale(int key, ScaleType scale);
   void set_scale_lock(bool locked);
+  bool set_performance_axis(int axis, PerformanceTarget target);
   // The song's swing (kSwingStraight to kSwingMax) and its grid; consecutive changes merge.
   void set_swing(int swing, SwingGrid grid);
   void set_time_signature(int num, int den);  // clamped as Project::set_time_signature

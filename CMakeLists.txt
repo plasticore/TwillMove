@@ -64,6 +64,7 @@ add_library(twill_core STATIC
   src/engine/Effects.cpp
   src/engine/Engine.cpp
   src/engine/EngineSession.cpp
+  src/engine/EnginePerformance.cpp
   src/engine/Sample.cpp
   src/engine/PlaitsVoice.cpp
   src/engine/Resampler.cpp
@@ -81,6 +82,8 @@ add_library(twill_core STATIC
   src/app/App.cpp
   src/app/AppSession.cpp
   src/app/AppPerformance.cpp
+  src/app/AppPerformanceAxes.cpp
+  src/app/PerformanceAutomation.cpp
   src/app/AppClipClipboard.cpp
   src/app/PresetLoader.cpp
   src/app/MidiSender.cpp

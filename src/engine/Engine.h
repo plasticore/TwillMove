@@ -166,6 +166,10 @@ class Engine {
   static constexpr size_t kPerformanceInputStart = kExternalInputSlots;
   static constexpr size_t kPerformanceInputCount = 8;
   bool live_input(size_t slot, int track, uint8_t pitch, uint8_t velocity, SessionSlotKey target = {});
+  // UI producer: one coalesced frame for the stable epoch/track (scene is not an address).
+  // Destinations, not physical sticks: pitch bend, mod wheel, macro 1, macro 2. Signed [-1,1],
+  // zero releases that destination back to its current automation. An empty key releases all.
+  void set_performance_axes(SessionSlotKey target, const std::array<float, 4>& values);
   // MIDI the engine wants sent (MIDI Out tracks), oldest first. UI thread.
   // MIDI out, stamped with the sample it belongs to (the engine's clock), oldest first. Each callback
   // also adds an anchor: the sample it started at and the time it ran (steady clock, microseconds),
@@ -351,6 +355,43 @@ class Engine {
   void send_cc(int track, int which, int value);
   void update_midi_cc();
   void reset_midi_cc();
+
+  // The UI publishes four signed 16-bit destination values as one atomic word. All seqlock
+  // words are atomic; a preempted producer costs the audio thread no more than one missed read.
+  struct AxisMailbox {
+    std::atomic<uint64_t> stamp{0}, epoch{0}, track{0}, packed{0};
+  } axis_mailbox_;
+  uint64_t axis_seen_ = 0;
+  uint64_t axis_retired_epoch_ = 0, axis_retired_track_ = 0, axis_retired_through_ = 0;
+  int axis_track_ = -1;                           // resolved stable key in the current Snapshot
+  std::array<float, 4> axis_live_{};
+  struct PerformanceFrame {
+    std::array<float, 4> values{};                // effective semantic values at this scheduler grid
+    float pitch = 0;                             // bend + wheel vibrato, shared by every held voice
+  };
+  std::array<PerformanceFrame, kMaxTracks> performance_{};
+  bool have_performance_ = false;
+  void read_performance_axes(bool final_snapshot);
+  void clear_performance_axes(bool all_tracks = true);
+  void release_track_expression(int track);
+  void reconcile_performance_routes(const Snapshot& next);
+  void update_performance();
+  // Physical MIDI ownership, not a second sequencer. Only wires we actually change get a reset;
+  // a normal lock/lane taking ownership supersedes it. Retirements survive a full output FIFO.
+  static constexpr int kWireBend = 128, kExpressionWireCount = 16 * 129;
+  struct ExpressionWire {
+    uint64_t wanted_grid = 0;
+    int16_t track = -1, last = -1, value = 0, base = 0;
+    bool listed = false, owned = false;
+  };
+  std::array<ExpressionWire, kExpressionWireCount> expression_wires_{};
+  std::array<uint16_t, kExpressionWireCount> expression_keys_{};
+  size_t expression_count_ = 0;
+  uint64_t expression_grid_ = 0;
+  void request_expression(int track, int controller, int value, int base);
+  bool send_expression(int key, int value);
+  void retire_expression(int key);
+  void flush_expression();
 
   // Shared.
   static constexpr size_t kSnapshotQueueSize = 16;

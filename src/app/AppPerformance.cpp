@@ -15,11 +15,6 @@ constexpr uint8_t kPadVelocity = 100;
 constexpr Tick kCaptureGrid = kTicksPerQuarter / 4;
 static_assert(kPads.size() == Engine::kPerformanceInputCount, "Each pad needs an independent live owner");
 
-bool same_take(const Engine::SessionCaptureStamp& a, const Engine::SessionCaptureStamp& b) {
-  return a.run && a.run == b.run && a.epoch == b.epoch && a.track == b.track &&
-         a.scene == b.scene && a.clip == b.clip && a.length == b.length;
-}
-
 // Nearest cyclic grid onset; a downbeat anticipated by a few ticks records at zero, not at the
 // previous sixteenth. The final interval can be shorter than a grid unit. All gates stay in-clip.
 Tick grid_onset(Tick local, Tick length, Tick grid) {
@@ -52,6 +47,7 @@ bool App::set_performance_focus(SessionSlotKey key) {
   if (!focus_session_slot(key)) return false;
   const int track = session_grid_.track_index(project_, session_column_);
   if (track < 0) return false;
+  if (performance_open() && performance_.focus.track != key.track) release_performance(true);
   performance_.focus = key;
   performance_.track_reset = project_.tracks[size_t(track)].session_reset;
   invalidate_all();
@@ -77,6 +73,7 @@ void App::open_performance(SessionSlotKey key) {
 void App::set_performance_control(bool control) {
   if (performance_.control == control) return;
   release_performance(true);
+  if (inspector_open()) close_inspector();
   performance_.control = control;
   performance_.octave_taps = 0;
   // Existing presses cannot acquire a different action in the new layer. Keep L1 itself down:
@@ -111,9 +108,9 @@ void App::end_performance_note(PerformancePad& pad, const Engine::SessionCapture
   const auto start = pad.onset;
   // A launch/STOP between UI polls provides no exact old-run end stamp. Retain the last actually
   // observed old-run tick, never extrapolate into the next Clip or discard a valid held phrase.
-  const auto released_at = same_take(start, end) ? end : pad.last;
+  const auto released_at = same_performance_run(start, end) ? end : pad.last;
   pad.onset = pad.last = {};  // disarm + physical release cannot duplicate the note
-  if (!same_take(start, released_at) || released_at.elapsed < start.elapsed || start.elapsed < 0 ||
+  if (!same_performance_run(start, released_at) || released_at.elapsed < start.elapsed || start.elapsed < 0 ||
       start.length <= 0 || start.local < 0 || start.local >= start.length ||
       performance_.focus.track != start.track || performance_track() < 0) return;
   const auto slot = session_grid_.slot({start.epoch, start.scene, start.track});
@@ -138,6 +135,7 @@ void App::release_performance(bool finish_notes) {
   const auto end = finish_notes
       ? engine_->session_capture(session_grid_.column_for_track(performance_.focus.track))
       : Engine::SessionCaptureStamp{};
+  release_performance_axes(finish_notes, end);
   for (size_t i = 0; i < performance_.pads.size(); ++i) {
     auto& pad = performance_.pads[i];
     if (!pad.down) continue;
@@ -151,6 +149,7 @@ void App::release_performance(bool finish_notes) {
 void App::leave_performance(bool finish_notes) {
   if (!performance_open()) return;
   release_performance(finish_notes);
+  if (inspector_open()) close_inspector();
   performance_.focus = {};
   performance_.armed = performance_.control = false;
   performance_.inhibited_buttons = performance_.octave_taps = 0;
@@ -158,15 +157,17 @@ void App::leave_performance(bool finish_notes) {
   invalidate_all();
 }
 
-void App::handle_performance(bool discontinuity) {
+void App::handle_performance(const InputState& state, uint64_t now) {
   const auto& in = input_;
   const bool playing = engine_->playing();
   const uint64_t stop = engine_->stop_generation();
   const bool transport_stopped = stop != performance_.stop_generation || (performance_.was_playing && !playing);
   performance_.stop_generation = stop;
   performance_.was_playing = playing;
-  if (discontinuity || transport_stopped) {
+  if (state.input_discontinuity || transport_stopped) {
     release_performance(true);
+    performance_.axes.source = state.stick_source;
+    performance_.axes.present = state.stick_source ? uint8_t(state.stick_axis_mask & 15) : 0;
     performance_.inhibited_buttons = performance_.octave_taps = 0;
     input_.wait_for_neutral();
     return;
@@ -199,11 +200,14 @@ void App::handle_performance(bool discontinuity) {
   }
   const int col = session_grid_.column_for_track(performance_.focus.track);
   const auto stamp = engine_->session_capture(col);
+  update_performance_axes(state, now, track, stamp, !modifiers && !performance_.control && audio_ok_ &&
+                          synced_session_ == session_grid_.generation &&
+                          engine_->playing_revision() >= session_layout_snapshot_);
   for (size_t i = 0; i < kPads.size(); ++i) {
     auto& pad = performance_.pads[i];
     if (!pad.down) continue;
     if (pad.onset.run) {
-      if (same_take(pad.onset, stamp)) pad.last = stamp;
+      if (same_performance_run(pad.onset, stamp)) pad.last = stamp;
       else end_performance_note(pad, stamp);  // this physical voice may still be held across a switch
     }
     if (in.raw() & kPads[i]) continue;
@@ -227,14 +231,18 @@ void App::handle_performance(bool discontinuity) {
     performance_.octave_taps &= ~uint32_t(kL);
     if (exit) { leave_performance(true); return; }
     if (layer) { set_performance_control(!performance_.control); return; }
-    if (performance_.armed)
+    if (performance_.armed) {
+      finish_performance_automation(true, stamp);
       for (auto& pad : performance_.pads)
         if (pad.down) end_performance_note(pad, stamp);
+    }
     performance_.armed = !performance_.armed;
     invalidate_all();
     return;
   }
   if (performance_.control) {
+    if (inspector_open()) { handle_inspector(); return; }
+    if (pressed(kX)) { open_performance_axis_menu(); return; }
     move_session_cursor(int(repeat(kDown)) - int(repeat(kUp)), int(repeat(kRight)) - int(repeat(kLeft)));
     if (pressed(kB)) { set_performance_control(false); return; }
     if (pressed(kA) && !set_performance_focus(session_grid_.slot_key(session_row_, session_column_)))
@@ -314,7 +322,9 @@ void App::draw_performance(Canvas& c) {
       : std::string(key_name(project_.key)) + " " + scale_name(project_.scale) +
         " / OCT " + std::to_string(performance_.octave_reference / 12 - 1);
   c.text(body, x, y + u(53), layout.c_str(), th.text_secondary);
-  const int top = y + int(u(61)), gap = int(u(4));
+  const std::string axes = performance_axes_status();
+  c.text(body, x, y + u(68), axes.c_str(), performance_.axes.touched ? th.note : th.text_secondary);
+  const int top = y + int(u(76)), gap = int(u(4));
   const int bottom = content_.bottom() - int(u(56));
   const int width = content_.w - 2 * margin, height = std::max(4, bottom - top);
   for (size_t i = 0; i < kPads.size(); ++i) {

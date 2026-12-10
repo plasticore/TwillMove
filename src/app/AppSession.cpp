@@ -357,7 +357,7 @@ void App::draw_session(Canvas& c) {
   const int y = content_.y;
   const bool control = performance_open() && performance_.control;
   c.text(title, x, y + int(u(17)), control ? "PERFORMANCE / CONTROL" : "SESSION", th.text);
-  c.text(body, x, y + int(u(30)), control ? "DPAD: SELECT   A: SET TARGET   B: PADS" : "X: TRACK / CLIP MENU",
+  c.text(body, x, y + int(u(30)), control ? "DPAD: SELECT   A: TARGET   X: STICKS   B: PADS" : "X: TRACK / CLIP MENU",
          th.text_secondary);
   const char* mode = engine_->playing() ? "TRANSPORT: PLAYING" : "TRANSPORT: STOPPED";
   c.text(body, content_.right() - u(8) - body.measure(mode), y + int(u(17)), mode, th.text);

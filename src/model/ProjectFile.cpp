@@ -9,7 +9,7 @@ namespace twill {
 namespace {
 
 constexpr uint32_t kFormatVersion = 1;
-constexpr uint16_t kProjVersion = 10, kProjVersionWithScaleLock = 11;
+constexpr uint16_t kProjVersion = 10, kProjVersionWithScaleLock = 11, kProjVersionWithPerformanceMapping = 12;
 constexpr uint16_t kTrakVersion = 14, kClipVersion = 2, kClipVersionWithMutedNotes = 3;
 
 class Writer {
@@ -108,8 +108,12 @@ std::vector<uint8_t> save_project(const Project& p, const SessionFileLayout* ses
   w.u32(kFormatVersion);
 
   size_t c = w.begin_chunk("PROJ");
-  // Do not change a legacy song's bytes just by opening and saving it with the lock off.
-  w.u16(p.scale_lock ? kProjVersionWithScaleLock : kProjVersion);
+  // Opt in only to tails the song actually needs. Legacy files and sound presets keep their
+  // old bytes until the project uses a new setting.
+  const bool custom_axes = p.performance_axes != PerformanceMapping{};
+  const uint16_t version = custom_axes ? kProjVersionWithPerformanceMapping :
+                           p.scale_lock ? kProjVersionWithScaleLock : kProjVersion;
+  w.u16(version);
   w.str(p.name);
   w.f32(p.tempo);
   w.u8(uint8_t(p.time_sig_num));
@@ -133,7 +137,9 @@ std::vector<uint8_t> save_project(const Project& p, const SessionFileLayout* ses
   w.f32(p.mix.delay_width);  // version 8
   w.u8(uint8_t(p.swing));  // version 10
   w.u8(uint8_t(p.swing_grid));
-  if (p.scale_lock) w.u8(1);  // v11 tail; older readers skip it to the next chunk
+  if (version >= kProjVersionWithScaleLock) w.u8(p.scale_lock ? 1 : 0);
+  if (custom_axes)
+    for (int axis = 0; axis < kPerformanceAxisCount; ++axis) w.u8(uint8_t(p.performance_axes.target(axis)));
   w.end_chunk(c);
 
   for (const Track& t : p.tracks) {
@@ -393,6 +399,19 @@ bool load_project(const uint8_t* data, size_t size, Project& out, std::string& e
         p.swing_grid = r.u8() == 1 ? SwingGrid::Eighths : SwingGrid::Sixteenths;
       }
       p.scale_lock = version >= kProjVersionWithScaleLock && r.u8() != 0;
+      p.performance_axes = PerformanceMapping{};
+      if (version >= kProjVersionWithPerformanceMapping) {
+        // Unknown future assignments are Off, not an unrelated sound. For malformed duplicates
+        // keep the first axis only. Never load a mapping that applies two live values to one target.
+        for (int axis = 0; axis < kPerformanceAxisCount; ++axis) p.performance_axes.assign(axis, PerformanceTarget::Off);
+        std::array<bool, kPerformanceTargetCount> seen{};
+        for (int axis = 0; axis < kPerformanceAxisCount; ++axis) {
+          const uint8_t raw = r.u8();
+          if (!raw || raw >= kPerformanceTargetCount || seen[raw]) continue;
+          seen[raw] = true;
+          p.performance_axes.assign(axis, PerformanceTarget(raw));
+        }
+      }
       have_proj = true;
     } else if (std::memcmp(tag, "TRAK", 4) == 0) {
       Track t;
@@ -515,11 +534,13 @@ bool load_project(const uint8_t* data, size_t size, Project& out, std::string& e
         for (int li = 0; li < lanes && r.ok(); ++li) {
           Lane lane;
           lane.param = ParamId(r.u16());
+          const bool performance = performance_target(lane.param) != PerformanceTarget::Off;
           const uint32_t pts = r.u32();
           for (uint32_t k = 0; k < pts && r.ok(); ++k) {
             LanePoint pt;
             pt.tick = r.i32();
             pt.value = r.f32();
+            if (performance) pt.value = performance_value(pt.value);
             lane.points.push_back(pt);
           }
           if (li < kMaxLanesPerClip) cl.lanes.push_back(std::move(lane));

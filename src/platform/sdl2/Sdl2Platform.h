@@ -121,6 +121,9 @@ class Sdl2Platform : public Platform {
   void update_size();
   bool pad_map_from_frontend(const char* joystick_name);
   uint32_t read_pad() const;
+  void close_stick_fallback();
+  void configure_sticks();
+  void read_sticks(InputState& out, bool axis_boundary) const;
   // A mouse or a finger's event into pointer_, in display pixels (not on handhelds).
   void take_pointer(const SDL_Event& e);
   std::string resolve(const char* path) const { return path[0] == '/' ? path : data_dir_ + path; }
@@ -177,10 +180,13 @@ class Sdl2Platform : public Platform {
   // Handhelds: the inputs SDL lists, and of those, the ones that opened when tried.
   std::vector<std::string> capture_listed_, capture_usable_;
 
-  SDL_Joystick* joystick_ = nullptr;
+  SDL_Joystick* joystick_ = nullptr;  // borrowed from controller_ if SDL has a mapping
   SDL_GameController* controller_ = nullptr;
   PadMap pad_map_;
   bool has_pad_map_ = false;
+  uint8_t stick_mask_ = 0;  // valid analog stick bindings on this open device
+  SDL_JoystickID stick_instance_ = -1;
+  SDL_GameController* stick_fallback_ = nullptr;  // optional axes only; never reads its buttons
   int raw_presses_logged_ = 0;  // the first few raw button numbers go to the log
   uint32_t keys_ = 0;
   bool input_focused_ = true;  // some single-window handheld drivers never emit focus events

@@ -76,8 +76,65 @@ const std::vector<ParamInfo> kMidiParams = {
     {kParamMidiCcA, "CC A", 0, 127, 64, true},
     {kParamMidiCcB, "CC B", 0, 127, 64, true},
 };
+// Indexed by PerformanceTarget minus 1. Unlike the instrument's base parameters, the value of a
+// gesture at rest is always zero. Static storage also permits use from the render thread.
+constexpr std::array<ParamInfo, kPerformanceTargetCount - 1> kPerformanceParams{{
+    {kParamPerformanceModWheel, "Mod wheel", -1, 1, 0, false},
+    {kParamPerformancePitchBend, "Pitch bend", -1, 1, 0, false},
+    {kParamPerformanceMacro1, "Macro 1", -1, 1, 0, false},
+    {kParamPerformanceMacro2, "Macro 2", -1, 1, 0, false},
+}};
 const char* const kNoteNames[12] = {"C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"};
 }  // namespace
+
+ParamId performance_param(PerformanceTarget target) {
+  const int i = int(target) - 1;
+  return i >= 0 && i < int(kPerformanceParams.size()) ? kPerformanceParams[size_t(i)].id : kParamNone;
+}
+
+PerformanceTarget performance_target(ParamId id) {
+  if (id < kParamPerformanceModWheel || id > kParamPerformanceMacro2) return PerformanceTarget::Off;
+  for (size_t i = 0; i < kPerformanceParams.size(); ++i)
+    if (kPerformanceParams[i].id == id) return PerformanceTarget(i + 1);
+  return PerformanceTarget::Off;
+}
+
+const char* performance_target_name(PerformanceTarget target) {
+  const int i = int(target) - 1;
+  return i >= 0 && i < int(kPerformanceParams.size()) ? kPerformanceParams[size_t(i)].name : "Off";
+}
+
+bool performance_supported(InstrumentType instrument, PerformanceTarget target) {
+  return performance_param(target) != kParamNone &&
+         (instrument == InstrumentType::Macro || instrument == InstrumentType::Sampler || instrument == InstrumentType::MidiOut);
+}
+
+ParamId performance_macro_param(InstrumentType instrument, PerformanceTarget target) {
+  if (target != PerformanceTarget::Macro1 && target != PerformanceTarget::Macro2) return kParamNone;
+  const bool first = target == PerformanceTarget::Macro1;
+  if (instrument == InstrumentType::Macro) return first ? kParamTimbre : kParamMorph;
+  if (instrument == InstrumentType::Sampler) return first ? kParamCutoff : kParamDrive;
+  if (instrument == InstrumentType::MidiOut) return first ? kParamMidiCcA : kParamMidiCcB;
+  return kParamNone;
+}
+
+float performance_value(float value) {
+  return std::isfinite(value) ? std::max(-1.0f, std::min(value, 1.0f)) : 0.0f;
+}
+
+PerformanceTarget PerformanceMapping::target(int axis) const {
+  return axis >= 0 && axis < kPerformanceAxisCount ? axes_[size_t(axis)] : PerformanceTarget::Off;
+}
+
+bool PerformanceMapping::assign(int axis, PerformanceTarget next) {
+  if (axis < 0 || axis >= kPerformanceAxisCount || int(next) >= kPerformanceTargetCount) return false;
+  const auto old = axes_[size_t(axis)];
+  if (next == old) return false;
+  if (next != PerformanceTarget::Off)
+    for (auto& mapped : axes_) if (mapped == next) { mapped = old; break; }
+  axes_[size_t(axis)] = next;
+  return true;
+}
 
 const char* mod_type_name(ModType t) {
   switch (t) {
@@ -235,6 +292,10 @@ std::string format_param(ParamId id, float v) {
     else std::snprintf(b, sizeof b, "%.2f s", seconds);
   };
   switch (id) {
+    case kParamPerformanceModWheel:
+      std::snprintf(b, sizeof b, "%.0f%%", std::max(0.0f, performance_value(v)) * 100); return b;
+    case kParamPerformancePitchBend: case kParamPerformanceMacro1: case kParamPerformanceMacro2:
+      std::snprintf(b, sizeof b, "%+.0f%%", performance_value(v) * 100); return b;
     case kParamCompThreshold:
       if (v <= 0) return "Off";
       std::snprintf(b, sizeof b, "%.0f dB", comp_threshold_db(v));
@@ -363,6 +424,8 @@ void ToneSettings::set(ParamId id, float v) {
 }
 
 const ParamInfo* param_info(ParamId id) {
+  const PerformanceTarget gesture = performance_target(id);
+  if (gesture != PerformanceTarget::Off) return &kPerformanceParams[size_t(gesture) - 1];
   for (const auto* list : {&kMacroParams, &kSamplerParams, &kToneParams, &kMidiParams, &kMixerParams, &kMasterParams,
                            &kEffectParams})
     for (const ParamInfo& p : *list)
@@ -430,6 +493,7 @@ float Lane::value_at(Tick t) const {
 }
 
 void Lane::set_point(Tick t, float value) {
+  if (performance_target(param) != PerformanceTarget::Off) value = performance_value(value);
   auto it = std::lower_bound(points.begin(), points.end(), t,
                              [](const LanePoint& p, Tick x) { return p.tick < x; });
   if (it != points.end() && it->tick == t) it->value = value;
@@ -496,6 +560,13 @@ Steps steps_of(const Track& t, ParamId id) {
 }  // namespace
 
 std::string format_track_param(const Track& t, ParamId id, float v) {
+  if (id == kParamPerformancePitchBend && (t.instrument == InstrumentType::Macro || t.instrument == InstrumentType::Sampler)) {
+    char text[24];
+    std::snprintf(text, sizeof text, "%+.2f st", performance_value(v) * kPerformanceBendSemitones);
+    return text;
+  }
+  if (id == kParamPerformanceModWheel && t.instrument == InstrumentType::MidiOut)
+    return std::to_string(int(std::max(0.0f, performance_value(v)) * 127.0f + 0.5f));
   const Steps s = steps_of(t, id);
   return s.count ? std::string(s.names[s.index(v)]) : format_param(id, v);
 }
@@ -517,12 +588,19 @@ float step_track_param(const Track& t, ParamId id, float v, int step, bool coars
 
 std::string param_name(const Track& t, ParamId id) {
   if (id == kParamMidiCcA || id == kParamMidiCcB) return "CC " + std::to_string(t.midi_cc[id - kParamMidiCcA]);
+  const auto target = performance_target(id);
+  if (const ParamId destination = performance_macro_param(t.instrument, target); destination != kParamNone)
+    return std::string(performance_target_name(target)) + ": " + param_name(t, destination);
   const ParamInfo* info = param_info(id);
   return info ? info->name : "?";
 }
 
 std::vector<ParamId> automatable_params(InstrumentType t) {
   std::vector<ParamId> v;
+  auto append_performance = [&] {
+    for (const ParamInfo& param : kPerformanceParams)
+      if (performance_supported(t, performance_target(param.id))) v.push_back(param.id);
+  };
 #if TWILL_PLUGINS
   if (t == InstrumentType::Plugin) {  // the track's mixer, and the mix
     v = {kParamLevel, kParamPan, kParamSendChorus, kParamSendDelay, kParamSendReverb};
@@ -532,6 +610,7 @@ std::vector<ParamId> automatable_params(InstrumentType t) {
 #endif
   if (t == InstrumentType::MidiOut) {
     v = {kParamMidiCcA, kParamMidiCcB};
+    append_performance();
     for (ParamId id : mix_automatable_params()) v.push_back(id);
     return v;
   }
@@ -542,6 +621,7 @@ std::vector<ParamId> automatable_params(InstrumentType t) {
   for (ParamId id : {kParamCutoff, kParamResonance, kParamHpCutoff, kParamDrive, kParamLevel, kParamPan,
                      kParamSendChorus, kParamSendDelay, kParamSendReverb})
     v.push_back(id);
+  append_performance();
   for (ParamId id : mix_automatable_params()) v.push_back(id);
   return v;
 }
@@ -715,6 +795,7 @@ bool Project::operator==(const Project& o) const {
   return name == o.name && tempo == o.tempo && time_sig_num == o.time_sig_num &&
          time_sig_den == o.time_sig_den && loop == o.loop && loop_start == o.loop_start &&
          loop_end == o.loop_end && key == o.key && scale == o.scale && scale_lock == o.scale_lock &&
+         performance_axes == o.performance_axes &&
          mix == o.mix && midi_clock == o.midi_clock && swing == o.swing && swing_grid == o.swing_grid &&
          tracks == o.tracks &&
          clips == o.clips && next_clip_id == o.next_clip_id;
@@ -753,6 +834,7 @@ Tick Project::song_end() const {
 }
 
 float Project::track_param(int t, ParamId id) const {
+  if (performance_target(id) != PerformanceTarget::Off) return 0;  // a gesture lane starts neutral
   if (id >= 300) return mix.get(id);  // the master and effects: one setting for the whole project
   const Track& tr = tracks[size_t(t)];
   switch (id) {
@@ -770,6 +852,7 @@ float Project::track_param(int t, ParamId id) const {
 }
 
 void Project::set_track_param(int t, ParamId id, float v) {
+  if (performance_target(id) != PerformanceTarget::Off) return;  // a live gesture never edits the underlying patch
   Track& tr = tracks[size_t(t)];
   if (const ParamInfo* info = param_info(id)) v = std::min(info->max, std::max(info->min, v));
   switch (id) {

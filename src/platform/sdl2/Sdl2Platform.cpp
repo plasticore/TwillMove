@@ -89,6 +89,50 @@ const KnownPad kPadMaps[] = {
     {"TRIMUI Brick Controller", pad(5, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14)},
 };
 
+constexpr std::array<SDL_GameControllerAxis, kNumStickAxes> kStickBindings{
+    SDL_CONTROLLER_AXIS_LEFTX, SDL_CONTROLLER_AXIS_LEFTY,
+    SDL_CONTROLLER_AXIS_RIGHTX, SDL_CONTROLLER_AXIS_RIGHTY};
+// packaging/nextui/launch.sh: the built-in pad exposes sticks at a0/a1/a3/a4; a2/a5 are
+// triggers. This is NOT a default for an arbitrary raw joystick (or a different Brick driver).
+constexpr std::array<int, kNumStickAxes> kTrimuiRawAxes{0, 1, 3, 4};
+bool nextui_stick_layout(SDL_Joystick* joystick) {
+  // Player1 shares its USB VID/PID with an Xbox controller; a button map or a product name
+  // alone is not proof of this raw axis order. Other SDL mappings are read by logical axis.
+  const char* name = SDL_JoystickName(joystick);
+  if (!name || (std::strcmp(name, "TRIMUI Player1") && std::strcmp(name, "TRIMUI Brick Pro Controller")))
+    return false;
+  char guid[33] = {};
+  SDL_JoystickGetGUIDString(SDL_JoystickGetGUID(joystick), guid, sizeof guid);
+  return std::strcmp(guid, "030003f05e0400008e02000014010000") == 0 ||
+         std::strcmp(guid, "030000005e0400008e02000014010000") == 0;
+}
+
+uint8_t analog_stick_mask(SDL_Joystick* joystick, SDL_GameController* controller) {
+  if (!joystick || !SDL_JoystickGetAttached(joystick)) return 0;
+  const int count = SDL_JoystickNumAxes(joystick);
+  const bool trimui = nextui_stick_layout(joystick);
+  if (!controller && !trimui) return 0;
+  const auto analog_binding = [controller, count](SDL_GameControllerAxis axis) {
+    const auto bind = SDL_GameControllerGetBindForAxis(controller, axis);
+    return bind.bindType == SDL_CONTROLLER_BINDTYPE_AXIS && bind.value.axis >= 0 &&
+           bind.value.axis < count ? bind.value.axis : -1;
+  };
+  const int lt = controller ? analog_binding(SDL_CONTROLLER_AXIS_TRIGGERLEFT) : -1;
+  const int rt = controller ? analog_binding(SDL_CONTROLLER_AXIS_TRIGGERRIGHT) : -1;
+  std::array<int, kNumStickAxes> bindings;
+  for (int i = 0; i < kNumStickAxes; ++i)
+    bindings[i] = controller ? analog_binding(kStickBindings[i]) : kTrimuiRawAxes[i];
+  uint8_t mask = 0;
+  for (int i = 0; i < kNumStickAxes; ++i) {
+    const int a = bindings[i];
+    // No button/hat, missing raw axis, shared physical axis or trigger masquerading as a stick.
+    if (a < 0 || a >= count || a == lt || a == rt || (trimui && (a == 2 || a == 5))) continue;
+    if (std::count(bindings.begin(), bindings.end(), a) != 1) continue;
+    mask |= uint8_t(1u << i);
+  }
+  return mask;
+}
+
 // The value of attribute `name` in the XML tag that starts at `tag`, or "" (no unescaping: the
 // front end writes plain names and numbers).
 std::string xml_attr(const std::string& s, size_t tag, const char* name) {
@@ -320,38 +364,90 @@ void Sdl2Platform::open_controller(int index) {
   const char* jname = SDL_JoystickNameForIndex(index);
   for (const KnownPad& k : kPadMaps)
     if (jname && std::strcmp(jname, k.name) == 0) {
-      joystick_ = SDL_JoystickOpen(index);
       pad_map_ = k.map;
       has_pad_map_ = true;
       log("controller \"%s\" (known button map)", jname);
-      return;
+      break;
     }
-  if (handheld_ && jname && pad_map_from_frontend(jname)) {
-    joystick_ = SDL_JoystickOpen(index);
+  if (!has_pad_map_ && handheld_ && jname && pad_map_from_frontend(jname))
     has_pad_map_ = true;
+  // A known raw/button map still wins for BUTTONS. Open the semantic SDL handle when available
+  // as well: otherwise choosing those buttons would silently discard a perfectly good stick map.
+  if (SDL_IsGameController(index)) controller_ = SDL_GameControllerOpen(index);
+  joystick_ = controller_ ? SDL_GameControllerGetJoystick(controller_) : SDL_JoystickOpen(index);
+  if (!joystick_) {
+    close_controller();
     return;
   }
-  if (SDL_IsGameController(index)) {
-    controller_ = SDL_GameControllerOpen(index);
-    if (controller_) {
-      log("controller \"%s\" (SDL game controller mapping)", SDL_GameControllerName(controller_));
-      return;
-    }
-  }
-  joystick_ = SDL_JoystickOpen(index);
-  if (joystick_) log("joystick \"%s\" has no known map; only the d-pad will work", jname ? jname : "?");
+  if (!has_pad_map_ && controller_)
+    log("controller \"%s\" (SDL game controller mapping)", SDL_GameControllerName(controller_));
+  else if (!has_pad_map_)
+    log("joystick \"%s\" has no known button map; d-pad only", jname ? jname : "?");
+  configure_sticks();
 }
 
 SDL_Joystick* Sdl2Platform::active_joystick() const {
-  return controller_ ? SDL_GameControllerGetJoystick(controller_) : joystick_;
+  return joystick_;
 }
 
 void Sdl2Platform::close_controller() {
+  close_stick_fallback();
   if (controller_) SDL_GameControllerClose(controller_);  // also owns its SDL_Joystick
   else if (joystick_) SDL_JoystickClose(joystick_);
   controller_ = nullptr;
   joystick_ = nullptr;
   has_pad_map_ = false;
+  stick_mask_ = 0;
+  stick_instance_ = -1;
+}
+
+void Sdl2Platform::close_stick_fallback() {
+  if (stick_fallback_) SDL_GameControllerClose(stick_fallback_);
+  stick_fallback_ = nullptr;
+}
+
+void Sdl2Platform::configure_sticks() {
+  close_stick_fallback();
+  stick_mask_ = analog_stick_mask(joystick_, controller_);
+  // A non-removable button-only pad must not rule out an external stick. Keep ONE analog
+  // source; never supplement missing axes of a partially mapped pad with another device.
+  SDL_Joystick* source = joystick_;
+  if (!stick_mask_ && joystick_) {
+    const int count = SDL_NumJoysticks();
+    for (int i = 0; i < count; ++i) {
+      if (!SDL_IsGameController(i)) continue;
+      SDL_GameController* candidate = SDL_GameControllerOpen(i);
+      if (!candidate) continue;
+      SDL_Joystick* j = SDL_GameControllerGetJoystick(candidate);
+      const auto mask = candidate == controller_ ? 0 : analog_stick_mask(j, candidate);
+      if (mask) {
+        stick_fallback_ = candidate;
+        source = j;
+        stick_mask_ = uint8_t(mask);
+        break;
+      }
+      SDL_GameControllerClose(candidate);
+    }
+  }
+  stick_instance_ = stick_mask_ ? SDL_JoystickInstanceID(source) : -1;
+}
+
+void Sdl2Platform::read_sticks(InputState& out, bool axis_boundary) const {
+  // The frame loop reuses out; absence/focus loss must never replay the previous frame.
+  out.stick_axes = {};
+  out.stick_axis_mask = 0;
+  out.stick_source = 0;
+  if (!stick_mask_ || stick_instance_ < 0 || axis_boundary || !input_focused_ ||
+      out.input_discontinuity || quit_) return;
+  out.stick_axis_mask = stick_mask_;
+  out.stick_source = uint64_t(stick_instance_) + 1;  // SDL instance 0 is a real device
+  SDL_GameController* mapped = stick_fallback_ ? stick_fallback_ : controller_;
+  for (int i = 0; i < kNumStickAxes; ++i) {
+    if (!(stick_mask_ & (1u << i))) continue;
+    const Sint16 value = mapped ? SDL_GameControllerGetAxis(mapped, kStickBindings[i])
+                                : SDL_JoystickGetAxis(joystick_, kTrimuiRawAxes[i]);
+    out.stick_axes[i] = float(value) / (value < 0 ? 32768.f : 32767.f);
+  }
 }
 
 // KNULLI (like Batocera) keeps every controller it has been set up with in EmulationStation's
@@ -401,14 +497,14 @@ bool Sdl2Platform::pad_map_from_frontend(const char* joystick_name) {
 }
 
 const char* Sdl2Platform::controller_name() const {
-  if (controller_) return SDL_GameControllerName(controller_);
+  if (controller_ && !has_pad_map_) return SDL_GameControllerName(controller_);
   if (joystick_) return SDL_JoystickName(joystick_);
   return "keyboard";
 }
 
 uint32_t Sdl2Platform::read_pad() const {
   uint32_t b = 0;
-  if (controller_) {
+  if (controller_ && !has_pad_map_) {
     struct {
       SDL_GameControllerButton sdl;
       uint32_t button;
@@ -453,6 +549,8 @@ uint32_t Sdl2Platform::read_pad() const {
 void Sdl2Platform::poll_input(InputState& out) {
   out.input_discontinuity = false;  // out is reused by the frame loop
   bool rescan = false, new_pad = false;
+  bool rescan_sticks = false, stick_remapped = false;
+  const auto previous_sticks = stick_instance_;
   SDL_Event e;
   while (SDL_PollEvent(&e)) {
     if (take_event(e)) {
@@ -486,6 +584,18 @@ void Sdl2Platform::poll_input(InputState& out) {
         if (!active_joystick()) {
           open_controller(e.jdevice.which);  // ADDED carries a device index
           if (active_joystick()) new_pad = true;
+        } else if (!stick_mask_) rescan_sticks = true;
+        break;
+      case SDL_CONTROLLERDEVICEADDED:
+        if (!stick_mask_) rescan_sticks = true;  // e.g. a mapping supplied after the raw device
+        break;
+      case SDL_CONTROLLERDEVICEREMAPPED:
+        if (controller_ && SDL_JoystickInstanceID(joystick_) == e.cdevice.which) {
+          rescan_sticks = true;
+          out.input_discontinuity = true;
+        } else if (!stick_mask_ || e.cdevice.which == stick_instance_) {
+          rescan_sticks = true;
+          stick_remapped |= e.cdevice.which == stick_instance_;
         }
         break;
       case SDL_CONTROLLERDEVICEREMOVED:
@@ -498,7 +608,7 @@ void Sdl2Platform::poll_input(InputState& out) {
           close_controller();
           out.input_discontinuity = true;
           rescan = true;
-        }
+        } else if (id == stick_instance_) rescan_sticks = true;
         break;
       }
       case SDL_WINDOWEVENT:
@@ -524,10 +634,17 @@ void Sdl2Platform::poll_input(InputState& out) {
         break;
     }
   }
+  if (joystick_ && !SDL_JoystickGetAttached(joystick_)) {
+    close_controller();
+    out.input_discontinuity = true;
+    rescan = true;
+  }
   if (rescan && !active_joystick()) {
     open_input();  // an already-connected fallback has no new ADDED event
     new_pad = active_joystick() != nullptr;
   }
+  if (rescan_sticks || (stick_fallback_ && !SDL_GameControllerGetAttached(stick_fallback_)))
+    configure_sticks();
   if (new_pad) {
     SDL_JoystickUpdate();  // establish held-state baseline for the newly opened device
     out.input_discontinuity = true;
@@ -535,6 +652,9 @@ void Sdl2Platform::poll_input(InputState& out) {
   follow_page_size();
   out.held = read_buttons();
   if (!input_focused_) out.held = 0;
+  // Replugging/remapping an axes-only pad cancels its modulation without lifting keys held on
+  // the primary pad. Feed the app one absent frame even if a replacement was already waiting.
+  read_sticks(out, previous_sticks != stick_instance_ || stick_remapped);
   out.quit_requested = quit_;
   out.pointer.swap(pointer_);
   pointer_.clear();

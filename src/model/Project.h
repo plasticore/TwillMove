@@ -2,6 +2,7 @@
 // Plain data; the UI edits it through Edit commands (model/Edit.h) and the engine plays immutable
 // snapshots built from it (engine/Snapshot.h).
 #pragma once
+#include <array>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -57,6 +58,12 @@ enum ParamId : uint16_t {
   // MIDI Out: the track's two assignable controllers (Track::midi_cc), 0-127.
   kParamMidiCcA = 60,
   kParamMidiCcB = 61,
+  // Clip lanes for performance gestures. These identify what was played, not which stick was
+  // moved: changing a project's stick assignment never reroutes already-recorded automation.
+  kParamPerformanceModWheel = 62,
+  kParamPerformancePitchBend = 63,
+  kParamPerformanceMacro1 = 64,
+  kParamPerformanceMacro2 = 65,
   // Track mixer.
   kParamLevel = 100,
   kParamPan = 101,
@@ -83,6 +90,34 @@ enum ParamId : uint16_t {
 };
 
 enum class InstrumentType : uint8_t;  // below
+
+// The four logical axes are always LX, LY, RX, RY. Input and lane values are normalized and
+// centered at zero; ModWheel uses its positive half (zero wheel at rest, not MIDI value 64).
+enum class PerformanceTarget : uint8_t { Off = 0, ModWheel = 1, PitchBend = 2, Macro1 = 3, Macro2 = 4 };
+constexpr int kPerformanceAxisCount = 4;
+constexpr int kPerformanceTargetCount = int(PerformanceTarget::Macro2) + 1;  // includes Off
+constexpr float kPerformanceBendSemitones = 2.0f;  // internal instruments; MIDI receiver sets its own range
+ParamId performance_param(PerformanceTarget target);  // Off/invalid -> kParamNone
+PerformanceTarget performance_target(ParamId id);   // nonperformance lane -> Off
+const char* performance_target_name(PerformanceTarget target);
+bool performance_supported(InstrumentType instrument, PerformanceTarget target);
+// Underlying Timbre/Morph, Cutoff/Drive or track CC A/B for a macro. All other targets -> None.
+ParamId performance_macro_param(InstrumentType instrument, PerformanceTarget target);
+float performance_value(float value);  // clamp to [-1,1]; non-finite -> neutral
+
+class PerformanceMapping {
+ public:
+  PerformanceTarget target(int axis) const;
+  // Swap when a non-Off target is already assigned. Any number of axes may be Off.
+  // False means out of bounds, unknown target, or no change.
+  bool assign(int axis, PerformanceTarget target);
+  bool operator==(const PerformanceMapping& o) const { return axes_ == o.axes_; }
+  bool operator!=(const PerformanceMapping& o) const { return !(*this == o); }
+
+ private:
+  std::array<PerformanceTarget, kPerformanceAxisCount> axes_{{
+      PerformanceTarget::Macro1, PerformanceTarget::ModWheel, PerformanceTarget::Macro2, PerformanceTarget::PitchBend}};
+};
 
 struct ParamInfo {
   ParamId id;
@@ -449,6 +484,7 @@ struct Project {
   ScaleType scale = ScaleType::Chromatic;  // project-wide key/mode (PROJ v2)
   bool scale_lock = false;                 // editing policy only (optional PROJ v11)
   ScaleContext scale_context() const { return {key, scale, scale_lock}; }
+  PerformanceMapping performance_axes;     // project input assignment only (optional PROJ v12)
   MixSettings mix;                         // file version 3
   MidiClock midi_clock = MidiClock::Off;   // file version 4
   int swing = kSwingStraight;              // file version 10, with swing_grid

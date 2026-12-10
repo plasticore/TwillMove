@@ -1,6 +1,7 @@
 // What the app needs from a platform. Each port (SDL2, headless, later web and mobile) implements
 // this; nothing outside src/platform/ includes OS or SDL headers.
 #pragma once
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <string>
@@ -50,6 +51,9 @@ struct PointerEvent {
   bool shift = false;  // a keyboard's Shift held
 };
 
+// Physical axes (not the current musical assignments). Right and down are positive.
+enum StickAxis : uint8_t { kStickLX, kStickLY, kStickRX, kStickRY, kNumStickAxes };
+
 struct InputState {
   uint32_t held = 0;          // Button bits currently down
   bool quit_requested = false;  // window closed, OS asked us to quit
@@ -57,6 +61,11 @@ struct InputState {
   // An input source changed or focus crossed a boundary this poll. Release live button-owned
   // notes; held buttons in this frame are a new baseline, not new presses.
   bool input_discontinuity = false;
+  // Full signed travel, [-1, 1], with no dead zone, filtering or keyboard emulation here.
+  // Bit (1 << StickAxis) distinguishes a present, centered axis from a missing one.
+  std::array<float, kNumStickAxes> stick_axes{};
+  uint8_t stick_axis_mask = 0;
+  uint64_t stick_source = 0;  // nonzero for the active device; zero while absent/unfocused
 };
 
 // Called on the audio thread with interleaved stereo float frames to fill.

@@ -108,6 +108,7 @@ struct SnapTrack {
 #if TWILL_PLUGINS
   PluginInstance* plugin = nullptr;  // Plugin tracks: what plays them
 #endif
+  bool expression_channel_isolated = true;  // MIDI bend and controllers affect every note on a channel
   bool audible = true;  // mute and solo, already resolved
   std::vector<SnapPlacement> placements;  // sorted by start
 };
@@ -141,6 +142,7 @@ struct Snapshot {
   bool loop = false;
   Tick loop_start = 0, loop_end = 0;
   MixSettings mix;
+  bool has_performance_lanes = false;
   std::vector<SnapClip> clips;    // placements point into this; never resized after building
   std::vector<SnapTrack> tracks;
 };

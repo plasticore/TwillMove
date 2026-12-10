@@ -17,6 +17,7 @@
 
 #include "app/ClockFollower.h"
 #include "app/InputTracker.h"
+#include "app/PerformanceAutomation.h"
 #include "app/Pointer.h"
 #include "app/Theme.h"
 #include "app/MidiSender.h"
@@ -476,8 +477,22 @@ class App {
     uint32_t octave_taps = 0;        // shoulders alone change octave on release, never in a chord
     int octave_reference = 60, kit_bank = 0;
     std::array<PerformancePad, 8> pads{};
+    struct Axes {
+      uint64_t source = 0, last_us = 0;
+      uint8_t present = 0, centered = 0, touched = 0;
+      bool shared_channel = false, inaudible = false;
+      std::array<int, 4> route{{-1, -1, -1, -1}};  // instrument, MIDI channel, CC A/B
+      PerformanceMapping mapping;
+      std::array<float, kPerformanceAxisCount> filtered{}, sent{};  // physical axes / semantic destinations
+      Engine::SessionCaptureStamp observed{}, recording{};
+      PerformanceAutomation take;
+    } axes;
   } performance_;
   bool performance_open() const { return performance_.focus.epoch != 0; }
+  static bool same_performance_run(const Engine::SessionCaptureStamp& a, const Engine::SessionCaptureStamp& b) {
+    return a.run && a.run == b.run && a.epoch == b.epoch && a.track == b.track &&
+           a.scene == b.scene && a.clip == b.clip && a.length == b.length;
+  }
   void open_performance(SessionSlotKey focus);
   bool set_performance_focus(SessionSlotKey focus);
   void set_performance_control(bool control);
@@ -488,7 +503,13 @@ class App {
   void end_performance_note(PerformancePad& pad, const Engine::SessionCaptureStamp& end);
   int performance_track() const;
   uint8_t performance_pitch(int track, size_t pad) const;
-  void handle_performance(bool discontinuity);
+  void handle_performance(const InputState& state, uint64_t now);
+  void open_performance_axis_menu();
+  void update_performance_axes(const InputState& state, uint64_t now, int track,
+                               const Engine::SessionCaptureStamp& stamp, bool can_play);
+  bool finish_performance_automation(bool commit, const Engine::SessionCaptureStamp& end);
+  void release_performance_axes(bool commit, const Engine::SessionCaptureStamp& end);
+  std::string performance_axes_status() const;
   void draw_performance(Canvas& canvas);
   uint64_t session_request_ = 0, session_seen_reply_ = 0;
   bool session_route_panel_ = false;  // the only Session inspector accepting input while playing

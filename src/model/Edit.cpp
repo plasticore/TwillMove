@@ -88,6 +88,9 @@ bool EditHistory::apply(const Edit& e) {
     case Edit::Kind::SetScaleLock:
       p_.scale_lock = e.after != 0;
       return true;
+    case Edit::Kind::SetPerformanceAxis:
+      p_.performance_axes = e.axes_after;
+      return true;
     case Edit::Kind::SetKeyScale: {
       int v = int(e.after);
       p_.key = v % 12;
@@ -157,6 +160,9 @@ Edit EditHistory::inverse(const Edit& e) {
       break;
     case Edit::Kind::SetSessionSlot:
       std::swap(inv.slot_before, inv.slot_after);
+      break;
+    case Edit::Kind::SetPerformanceAxis:
+      std::swap(inv.axes_before, inv.axes_after);
       break;
     case Edit::Kind::SetArrangement:
       inv.placements = e.placements_after;
@@ -287,6 +293,15 @@ void EditHistory::set_scale_lock(bool locked) {
   e.after = float(locked);
   apply(e);
   record(e);
+}
+
+bool EditHistory::set_performance_axis(int axis, PerformanceTarget target) {
+  Edit e = Edit::of(Edit::Kind::SetPerformanceAxis);
+  e.axes_before = e.axes_after = p_.performance_axes;
+  if (!e.axes_after.assign(axis, target)) return false;
+  apply(e);
+  record(e);
+  return true;
 }
 
 void EditHistory::set_swing(int swing, SwingGrid grid) {

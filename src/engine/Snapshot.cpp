@@ -62,7 +62,10 @@ std::unique_ptr<Snapshot> build_snapshot(const Project& p, int max_tracks, uint6
     auto mark_cc = [&](ParamId id) {
       if (id == kParamMidiCcA || id == kParamMidiCcB) sc.cc |= uint8_t(1u << (id - kParamMidiCcA));
     };
-    for (const Lane& l : sc.lanes) mark_cc(l.param);
+    for (const Lane& l : sc.lanes) {
+      mark_cc(l.param);
+      if (performance_target(l.param) != PerformanceTarget::Off) s->has_performance_lanes = true;
+    }
     for (const Note& n : sc.notes)
       for (int j = 0; j < n.num_locks; ++j) mark_cc(n.locks[j].id);
     s->clips.push_back(std::move(sc));
@@ -169,6 +172,14 @@ std::unique_ptr<Snapshot> build_snapshot(const Project& p, int max_tracks, uint6
               [](const SnapPlacement& a, const SnapPlacement& b) { return a.start < b.start; });
     s->tracks.push_back(std::move(st));
   }
+  // A muted sibling may still receive live MIDI keyboard input. Only an exclusively routed
+  // channel can isolate performance bend/CC to one track; normal pre-existing CC rules stand.
+  std::array<int, 16> channel_users{};
+  for (const auto& track : s->tracks)
+    if (track.instrument == InstrumentType::MidiOut) ++channel_users[track.midi_channel & 15];
+  for (auto& track : s->tracks)
+    if (track.instrument == InstrumentType::MidiOut)
+      track.expression_channel_isolated = channel_users[track.midi_channel & 15] == 1;
   return s;
 }
 

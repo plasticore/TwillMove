@@ -1795,7 +1795,7 @@ bool App::frame(const InputState& state, Canvas& canvas) {
   if (was_performing && (state.quit_requested || !app_has_buttons)) {
     leave_performance(true);  // system panels/quit must not strand a pad or lose a recorded note
   } else if (app_has_buttons && was_performing) {
-    handle_performance(state.input_discontinuity);
+    handle_performance(state, now);
   } else if (app_has_buttons) {
     handle_global();
     // While Select or Menu is held, buttons belong to the global chords above, not the view.
@@ -1835,7 +1835,9 @@ bool App::frame(const InputState& state, Canvas& canvas) {
     // Desktop tabs and transport remain reachable. Only Control's visible grid gets cell taps.
     for (const auto& g : pointer_.gestures()) {
       if (!performance_open()) break;
-      if (!pointer_top_bar(g) && performance_.control) pointer_session(g);
+      if (pointer_top_bar(g) || !performance_.control) continue;
+      if (inspector_open()) pointer_inspector(g);
+      else pointer_session(g);
     }
   } else if (app_has_buttons) {
     handle_pointer();
@@ -2271,8 +2273,10 @@ void App::draw_hint_bar(Canvas& c) {
   if (notice_open()) {
     hints = {{"A", "OK"}};
   } else if (performance_open()) {
-    if (performance_.control)
-      hints = {{"A", "set target"}, {"B", "pads"}, {"L1+Y", "browse"}, {"R1+Start", "stop all"}};
+    if (performance_.control && inspector_open())
+      hints = {{"Up/Down", "axis"}, {"Left/Right", "assign"}, {"B", "back"}};
+    else if (performance_.control)
+      hints = {{"A", "set target"}, {"X", "stick map"}, {"B", "pads"}, {"L1+Y", "browse"}};
     else
       hints = {{"L1+A", "rec arm"}, {"L1+B", "control"}, {"L1+Y", "browse"}, {"R2", "launch"}};
   } else if (input_.held(kSelect)) {
