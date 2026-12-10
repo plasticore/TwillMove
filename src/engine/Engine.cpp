@@ -79,6 +79,7 @@ MacroParams macro_params_for(const MacroSettings& s, const ToneSettings& tone, f
 Engine::Engine(int max_voices, int max_synth_voices) : effects_(std::make_unique<Effects>()) {
   max_synth_voices_ = max_synth_voices > 0 && max_synth_voices < max_voices ? max_synth_voices : 0;
   reset_midi_cc();
+  for (auto& off : urgent_off_) off.store(0, std::memory_order_relaxed);
   max_voices_ = std::max(1, max_voices);
   voices_.reserve(size_t(max_voices_ + kCutReserve));
   for (int i = 0; i < max_voices_ + kCutReserve; ++i) {
@@ -136,7 +137,7 @@ void Engine::queue_command(Command cmd) {
   if (cmd.kind == Command::Stop) {
     urgent_stop_.store(cmd.sequence, std::memory_order_release);
   } else if (cmd.kind == Command::LiveOff) {
-    urgent_off_[live_key(cmd.track, cmd.pitch)].store(cmd.sequence, std::memory_order_release);
+    urgent_off_[size_t(cmd.owner)].store(cmd.sequence, std::memory_order_release);
     have_urgent_off_.store(true, std::memory_order_release);
   }
 }
@@ -150,7 +151,15 @@ void Engine::audition(int track, uint8_t pitch, float seconds) {
 }
 void Engine::live_note(int track, uint8_t pitch, uint8_t velocity) {
   if (track < 0 || track >= kMaxTracks || pitch >= kMidiPitches) return;
-  queue_command(Command{velocity ? Command::LiveOn : Command::LiveOff, track, pitch, double(velocity), nullptr});
+  queue_command(Command{velocity ? Command::LiveOn : Command::LiveOff, track, pitch,
+                        double(velocity), nullptr, 0, int(live_key(track, pitch))});
+}
+
+void Engine::live_input(size_t slot, int track, uint8_t pitch, uint8_t velocity) {
+  if (slot >= kLiveInputSlots || (velocity && (track < 0 || track >= kMaxTracks || pitch >= kMidiPitches)))
+    return;
+  queue_command(Command{velocity ? Command::LiveOn : Command::LiveOff, track, pitch,
+                        double(velocity), nullptr, 0, int(kTrackLiveKeys + slot)});
 }
 
 void Engine::apply_ordered_command(const Command& cmd) {
@@ -164,11 +173,11 @@ void Engine::apply_ordered_command(const Command& cmd) {
       if (cmd.sequence <= applied_stop_) return;
       break;
     case Command::LiveOn:
-      if (cmd.sequence <= applied_stop_ || cmd.sequence <= applied_off_[live_key(cmd.track, cmd.pitch)])
+      if (cmd.sequence <= applied_stop_ || cmd.sequence <= applied_off_[size_t(cmd.owner)])
         return;
       break;
     case Command::LiveOff: {
-      uint64_t& applied = applied_off_[live_key(cmd.track, cmd.pitch)];
+      uint64_t& applied = applied_off_[size_t(cmd.owner)];
       if (cmd.sequence <= applied) return;
       applied = cmd.sequence;
       break;
@@ -195,8 +204,7 @@ void Engine::drain_commands() {
     if (urgent.key == kLiveKeys)
       apply_ordered_command(Command{Command::Stop, 0, 0, 0, nullptr, urgent.sequence});
     else
-      apply_ordered_command(Command{Command::LiveOff, int(urgent.key / kMidiPitches),
-                                    uint8_t(urgent.key % kMidiPitches), 0, nullptr, urgent.sequence});
+      apply_ordered_command(Command{Command::LiveOff, 0, 0, 0, nullptr, urgent.sequence, int(urgent.key)});
   };
   size_t urgent = 0;
   for (size_t i = 0; i < available; ++i) {
@@ -235,19 +243,62 @@ void Engine::retry_midi_offs() {
   }
 }
 
+bool Engine::hold_midi(MidiEvent event) {
+  const size_t key = midi_debt_key(event.m);
+  uint16_t& held = midi_holds_[key];
+  if (held == 0) {
+    if (!emit_midi(event)) return false;
+    midi_timed_[key] = event.kind == MidiEvent::Message;
+  }
+  ++held;
+  return true;
+}
+
+void Engine::release_midi(MidiEvent event) {
+  const size_t key = midi_debt_key(event.m);
+  uint16_t& held = midi_holds_[key];
+  if (held == 0 || --held != 0) return;
+  // A live Off must stay behind a scheduled On for the same wire key.
+  if (midi_timed_[key]) event.kind = MidiEvent::Message;
+  emit_midi(event);
+}
+
 void Engine::midi_note(const SnapTrack& t, uint8_t pitch, uint8_t velocity, int64_t gate) {
   const uint8_t ch = uint8_t(t.midi_channel & 15);
-  if (gate <= 0) {  // live: out at once; the note off comes from the keyboard
-    emit_midi(MidiEvent{MidiEvent::Now, clock_, 0, MidiMessage{uint8_t(0x90 | ch), pitch, velocity}});
+  if (!hold_midi(MidiEvent{MidiEvent::Message, clock_, 0, MidiMessage{uint8_t(0x90 | ch), pitch, velocity}}))
     return;
-  }
-  if (!midi_out(MidiMessage{uint8_t(0x90 | ch), pitch, velocity}, clock_)) return;
   for (PendingOff& p : pending_offs_)
     if (p.samples <= 0) {
       p = PendingOff{uint8_t(0x80 | ch), pitch, gate};
       return;
     }
-  midi_out(MidiMessage{uint8_t(0x80 | ch), pitch, 0}, clock_);  // no room to wait: end it now
+  release_midi(MidiEvent{MidiEvent::Message, clock_, 0, MidiMessage{uint8_t(0x80 | ch), pitch, 0}});
+}
+
+void Engine::release_live(int owner) {
+  LiveMidi& midi = live_midi_[size_t(owner)];
+  if (midi.wire_key >= 0) {
+    release_midi(MidiEvent{MidiEvent::Now, clock_, 0,
+                           MidiMessage{uint8_t(0x80 | (midi.wire_key / int(kMidiPitches))),
+                                       uint8_t(midi.wire_key % int(kMidiPitches)), 0}});
+    midi.wire_key = -1;
+  }
+#if TWILL_PLUGINS
+  LivePlugin& held = live_plugin_[size_t(owner)];
+  if (held.instance) {
+    for (int t = 0; t < kMaxTracks; ++t)
+      if (plugin_[t].inst == held.instance) {
+        plugin_event(t, held.pitch, 0, clock_);
+        break;
+      }
+    held = {};
+  }
+#endif
+  for (auto& v : voices_)
+    if (v->live_owner == owner && v->track >= 0 && v->gate > 0) {
+      v->live_owner = -1;
+      if (!v->one_shot) release(*v);
+    }
 }
 
 void Engine::send_cc(int track, int which, int value) {
@@ -281,7 +332,7 @@ void Engine::reset_midi_cc() {
 void Engine::flush_midi_notes() {
   for (PendingOff& p : pending_offs_)
     if (p.samples > 0) {
-      midi_out(MidiMessage{p.status, p.pitch, 0}, clock_);
+      release_midi(MidiEvent{MidiEvent::Message, clock_, 0, MidiMessage{p.status, p.pitch, 0}});
       p.samples = 0;
     }
 }
@@ -324,6 +375,7 @@ void Engine::apply_command(const Command& c) {
       flush_midi_notes();
 #if TWILL_PLUGINS
       plugins_all_off();
+      live_plugin_.fill({});
 #endif
       break;
     case Command::Locate:
@@ -353,7 +405,7 @@ void Engine::apply_command(const Command& c) {
           midi_note(t, c.pitch, uint8_t(n.velocity), gate);
           break;
         }
-        if (start_multi(c.track, t, n, gate, false)) break;
+        if (start_multi(c.track, t, n, gate, -1)) break;
         Voice* v = allocate(c.track, t, c.pitch);
         start_voice(*v, c.track, n, gate, false);
       }
@@ -370,44 +422,31 @@ void Engine::apply_command(const Command& c) {
     case Command::LiveOn:
       if (snap_ && c.track >= 0 && c.track < int(snap_->tracks.size())) {
         const SnapTrack& t = snap_->tracks[size_t(c.track)];
+        release_live(c.owner);
 #if TWILL_PLUGINS
         if (t.instrument == InstrumentType::Plugin) {
           plugin_note(c.track, c.pitch, uint8_t(c.value), 0);
+          live_plugin_[size_t(c.owner)] = LivePlugin{plugin_[c.track].inst, c.pitch};
           break;
         }
 #endif
         if (t.instrument == InstrumentType::MidiOut) {
-          midi_note(t, c.pitch, uint8_t(c.value), 0);
+          const MidiMessage m{uint8_t(0x90 | (t.midi_channel & 15)), c.pitch, uint8_t(c.value)};
+          if (hold_midi(MidiEvent{MidiEvent::Now, clock_, 0, m}))
+            live_midi_[size_t(c.owner)].wire_key = int16_t(midi_debt_key(m));
           break;
         }
         Note n;
         n.pitch = c.pitch;
         n.velocity = uint8_t(c.value);
-        if (start_multi(c.track, t, n, INT64_MAX / 2, true)) break;
+        if (start_multi(c.track, t, n, INT64_MAX / 2, c.owner)) break;
         Voice* v = allocate(c.track, t, c.pitch);
         start_voice(*v, c.track, n, INT64_MAX / 2, false);
-        v->live = v->track == c.track;
+        if (v->track == c.track) v->live_owner = c.owner;
       }
       break;
     case Command::LiveOff:
-#if TWILL_PLUGINS
-      if (snap_ && c.track >= 0 && c.track < int(snap_->tracks.size()) &&
-          snap_->tracks[size_t(c.track)].instrument == InstrumentType::Plugin) {
-        plugin_event(c.track, c.pitch, 0, clock_);
-        break;
-      }
-#endif
-      if (snap_ && c.track >= 0 && c.track < int(snap_->tracks.size()) &&
-          snap_->tracks[size_t(c.track)].instrument == InstrumentType::MidiOut) {
-        emit_midi(MidiEvent{MidiEvent::Now, clock_, 0,
-                            MidiMessage{uint8_t(0x80 | (snap_->tracks[size_t(c.track)].midi_channel & 15)), c.pitch, 0}});
-        break;
-      }
-      for (auto& v : voices_)
-        if (v->live && v->track == c.track && v->note.pitch == c.pitch && v->gate > 0) {
-          v->live = false;
-          if (!v->one_shot) release(*v);
-        }
+      release_live(c.owner);
       break;
   }
 }
@@ -441,7 +480,7 @@ void Engine::cut(Voice& v) {
   if (v.track < 0 || v.cut_left > 0) return;
   v.cut_left = kCutSamples;
   v.gate = 0;  // no longer a held note: not counted, not released again
-  v.live = false;
+  v.live_owner = -1;
   v.released = clock_;
 }
 
@@ -603,7 +642,7 @@ void Engine::start_voice(Voice& v, int track, const Note& n, int64_t gate, bool 
   v.block_peak = 0;
   v.last_peak = 0;
   v.started = clock_;  // clock_ is the start of the current sub-block
-  v.live = false;
+  v.live_owner = -1;
   v.one_shot = false;
   v.zone = zone;
   if (!legato) {  // a legato note carries its modulators on, as it does the amp envelope
@@ -649,7 +688,7 @@ void Engine::start_voice(Voice& v, int track, const Note& n, int64_t gate, bool 
   }
 }
 
-bool Engine::start_multi(int track, const SnapTrack& t, const Note& n, int64_t gate, bool live) {
+bool Engine::start_multi(int track, const SnapTrack& t, const Note& n, int64_t gate, int live_owner) {
   if (t.instrument != InstrumentType::Sampler || t.sampler.mode != SamplerMode::Multi) return false;
   // The zones this note plays: those holding its key and velocity, of each round robin only its
   // turn, and of each random group one.
@@ -733,7 +772,7 @@ bool Engine::start_multi(int track, const SnapTrack& t, const Note& n, int64_t g
   for (int k = 0; k < count; ++k) {
     Voice* v = any_voice(false);
     start_voice(*v, track, n, gate, false, play[k]);
-    v->live = live && v->track == track;
+    v->live_owner = v->track == track ? live_owner : -1;
   }
   return true;
 }
@@ -767,7 +806,7 @@ void Engine::start_note(int track, const Note& n, double tps) {
     if (observer_) observer_->note_on(track, n.pitch, clock_, MacroParams());
     return;
   }
-  if (start_multi(track, t, n, std::max<int64_t>(kSubBlock, int64_t(n.length / tps)), false)) {
+  if (start_multi(track, t, n, std::max<int64_t>(kSubBlock, int64_t(n.length / tps)), -1)) {
     if (observer_) observer_->note_on(track, n.pitch, clock_, MacroParams());
     return;
   }
@@ -776,7 +815,7 @@ void Engine::start_note(int track, const Note& n, double tps) {
   // where it ended (its gate closed within the last couple of grid blocks): for gliding notes, and
   // for every note on a legato track.
   const bool touching =
-      v->track == track && !v->live && (v->gate > 0 || clock_ - v->released <= uint64_t(2 * kSubBlock));
+      v->track == track && v->live_owner < 0 && (v->gate > 0 || clock_ - v->released <= uint64_t(2 * kSubBlock));
   const bool legato =
       t.instrument == InstrumentType::Macro && t.voices == 1 && touching && (n.glide || t.legato);
   start_voice(*v, track, n, std::max<int64_t>(kSubBlock, int64_t(n.length / tps)), legato);
@@ -1431,7 +1470,7 @@ void Engine::render_block(float* out, int frames) {
     // MIDI Out notes due to end.
     for (PendingOff& p : pending_offs_)
       if (p.samples > 0 && p.samples <= n) {
-        midi_out(MidiMessage{p.status, p.pitch, 0}, clock_ + uint64_t(p.samples));
+        release_midi(MidiEvent{MidiEvent::Message, clock_ + uint64_t(p.samples), 0, MidiMessage{p.status, p.pitch, 0}});
         p.samples = 0;
       } else if (p.samples > 0) {
         p.samples -= n;
@@ -1663,6 +1702,10 @@ void Engine::sync_plugins() {
         break;
       }
   }
+  for (LivePlugin& held : live_plugin_)
+    if (held.instance && std::none_of(std::begin(plugin_), std::end(plugin_),
+                                    [&](const PluginTrack& t) { return t.inst == held.instance; }))
+      held = {};
   // Notes waiting to end on a track that has no plugin now: gone with it.
   for (PluginOff& p : plugin_offs_)
     if (p.samples > 0 && (p.track < 0 || p.track >= kMaxTracks || !plugin_[p.track].inst)) p.samples = 0;

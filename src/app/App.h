@@ -6,6 +6,7 @@
 // settings of what the screen shows, Start plays/stops, L or R + Start plays from the cursor, Menu +
 // Start quits.
 #pragma once
+#include <array>
 #include <cstdint>
 #include <deque>
 #include <functional>
@@ -369,12 +370,21 @@ class App {
   bool recording_ = false;
   bool sampling_ = false;
   std::map<std::string, std::string> settings_more_;  // setting(): "rec.*"
-  struct HeldNote {
-    uint8_t pitch;
-    uint32_t note_id;
-    Tick start;  // clip time
+  // Source and input channel identify the key. Unknown sources are grouped by
+  // channel and pitch. Each held key keeps the route from its original Note On.
+  struct LiveInput {
+    int input_channel = -1;
+    int32_t source = -1;
+    uint8_t pitch = 0;
+    int output_channel = -1;  // -1 for an internal voice
+    Placement recorded_at{};
+    uint32_t note_id = 0;
+    Tick note_start = 0;
+    bool until_physical_off = false;
   };
-  std::vector<HeldNote> held_notes_;
+  std::array<LiveInput, Engine::kLiveInputSlots> live_inputs_{};
+  void release_midi_input(size_t slot);
+  void release_midi_inputs(bool wait_for_physical_off = false);
   void draw_name_edit(Canvas& c);
 
   Platform& p_;
@@ -478,11 +488,6 @@ class App {
   std::string inspector_title_, inspector_note_;
   std::vector<InspectorField> inspector_fields_;
   // Notes from a MIDI keyboard passed on to a MIDI Out track: where each one went, for its note off.
-  struct LiveOut {
-    int8_t channel = -1;
-    int32_t source = -1;
-  };
-  LiveOut live_out_[128];
   int inspector_sel_ = 0;
   uint32_t voices_stolen_seen_ = 0;
   uint64_t voices_full_until_us_ = 0;  // "Voices full" shows in the top bar until then

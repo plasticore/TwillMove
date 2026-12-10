@@ -11,6 +11,33 @@ int64_t MidiSender::now_us() {
       .count();
 }
 
+void MidiSender::send_live(const MidiMessage& message, int32_t exclude) {
+  send(message, true, exclude);
+}
+
+void MidiSender::send(const MidiMessage& message, bool live, int32_t exclude) {
+  if (!port_) return;
+  std::lock_guard<std::mutex> lock(wire_lock_);
+  if (!message.is_note_on() && !message.is_note_off()) {
+    port_->send(message);
+    return;
+  }
+  WireNote& note = wire_notes_[message.channel()][message.data1 & 127];
+  const bool held = note.live || note.engine;
+  if (message.is_note_on()) {
+    if (live) ++note.live;
+    else note.engine = true;
+    if (!held) {
+      note.exclude = exclude;
+      port_->send_except(message, exclude);
+    }
+  } else {
+    if (live && note.live) --note.live;
+    if (!live) note.engine = false;
+    if (held && !note.live && !note.engine) port_->send_except(message, note.exclude);
+  }
+}
+
 void MidiSender::pump(int64_t now) {
   constexpr double kUsPerSample = 1e6 / Engine::kSampleRate;
   Engine::MidiEvent e;
@@ -25,9 +52,19 @@ void MidiSender::pump(int64_t now) {
         have_offset_ = true;
         break;
       }
-      case Engine::MidiEvent::Now:
-        if (port_) port_->send(e.m);
+      case Engine::MidiEvent::Now: {
+        const auto same_key = [&e](const Pending& p) {
+          return (p.m.is_note_on() || p.m.is_note_off()) &&
+              p.m.channel() == e.m.channel() && p.m.data1 == e.m.data1;
+        };
+        // Keep a new immediate note behind earlier scheduled events on its key.
+        // Otherwise its On could reach the port before the previous On and Off.
+        if (std::any_of(pending_.begin(), pending_.end(), same_key))
+          pending_.push_back(Pending{e.sample, e.m});
+        else
+          send(e.m);
         break;
+      }
       case Engine::MidiEvent::Message:
         pending_.push_back(Pending{e.sample, e.m});
         break;
@@ -41,7 +78,7 @@ void MidiSender::pump(int64_t now) {
   for (; sent < pending_.size(); ++sent) {
     const double due = offset_us_ + double(pending_[sent].sample) * kUsPerSample + latency;
     if (have_offset_ && due > double(now)) break;
-    if (port_) port_->send(pending_[sent].m);
+    send(pending_[sent].m);
   }
   pending_.erase(pending_.begin(), pending_.begin() + long(sent));
 }
@@ -58,9 +95,20 @@ void MidiSender::start_thread() {
 }
 
 void MidiSender::stop() {
-  if (!thread_.joinable()) return;
-  quit_.store(true);
-  thread_.join();
+  if (thread_.joinable()) {
+    quit_.store(true);
+    thread_.join();
+  }
+  if (!port_) return;
+  std::lock_guard<std::mutex> lock(wire_lock_);
+  for (size_t channel = 0; channel < wire_notes_.size(); ++channel)
+    for (size_t pitch = 0; pitch < wire_notes_[channel].size(); ++pitch) {
+      WireNote& note = wire_notes_[channel][pitch];
+      if (note.live || note.engine)
+        port_->send_except(MidiMessage{uint8_t(0x80 | channel), uint8_t(pitch), 0}, note.exclude);
+      note = {};
+    }
+  pending_.clear();
 }
 
 }  // namespace twill

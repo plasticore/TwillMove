@@ -107,6 +107,10 @@ class Engine {
   // A note played live (a MIDI keyboard): velocity 0 releases it. On MIDI Out tracks it goes
   // straight out.
   void live_note(int track, uint8_t pitch, uint8_t velocity);
+  // External input owns a UI-assigned slot until its release. The Off follows
+  // that owner even if the track selection or its routing has since changed.
+  static constexpr size_t kLiveInputSlots = 128;
+  void live_input(size_t slot, int track, uint8_t pitch, uint8_t velocity);
   // MIDI the engine wants sent (MIDI Out tracks), oldest first. UI thread.
   // MIDI out, stamped with the sample it belongs to (the engine's clock), oldest first. Each callback
   // also adds an anchor: the sample it started at and the time it ran (steady clock, microseconds),
@@ -136,6 +140,7 @@ class Engine {
     double value;
     const SampleData* sample;
     uint64_t sequence = 0;
+    int owner = -1;
   };
   struct Voice {
     int track = -1;            // -1: free
@@ -172,7 +177,7 @@ class Engine {
     float pan = 0;             // kit slot pan
     float send_add[3] = {};    // kit slot sends (chorus, delay, reverb), added to the track's
     int choke = 0;
-    bool live = false;         // held by a live note: released by live_note(.., 0), not a timer
+    int live_owner = -1;       // held by a live note, rather than a timer
     bool one_shot = false;     // a kit drum: plays to the end of its sample, whatever the note length
     float fade = 1;            // a kit slot's decay: the level now, and its fall per grid block
     float fade_per_block = 1;
@@ -190,7 +195,7 @@ class Engine {
   bool start_sampler(Voice& v, const SnapTrack& t, const Note& n, int zone);
   // A multisample's note: a voice for each zone it plays (layers, a round robin's turn), the track's
   // polyphony counted in notes. True if it's a multisample track (whether or not anything played).
-  bool start_multi(int track, const SnapTrack& t, const Note& n, int64_t gate, bool live);
+  bool start_multi(int track, const SnapTrack& t, const Note& n, int64_t gate, int live_owner);
   void render_sampler(Voice& v, float* l, float* r, int n);
   void render_sampler_run(Voice& v, float* l, float* r, int n);  // no edges in reach
   void update_modulators(Voice& v, const SnapTrack& t);
@@ -261,7 +266,9 @@ class Engine {
   void queue_command(Command cmd);
   void apply_ordered_command(const Command& cmd);
   static constexpr size_t kMidiPitches = 128;
-  static constexpr size_t kLiveKeys = kMaxTracks * kMidiPitches;
+  static constexpr size_t kTrackLiveKeys = kMaxTracks * kMidiPitches;
+  static constexpr size_t kLiveKeys = kTrackLiveKeys + kLiveInputSlots;
+  void release_live(int owner);
   static constexpr size_t live_key(int track, uint8_t pitch) {
     return size_t(track) * kMidiPitches + pitch;
   }
@@ -317,6 +324,22 @@ class Engine {
   std::array<bool, kWireKeys + 1> midi_owed_{};
   size_t midi_debt_start_ = 0;
   size_t midi_debt_count_ = 0;
+
+  struct LiveMidi {
+    int16_t wire_key = -1;
+  };
+  std::array<LiveMidi, kLiveKeys> live_midi_{};
+  std::array<uint16_t, kWireKeys> midi_holds_{};
+  std::array<bool, kWireKeys> midi_timed_{};
+  bool hold_midi(MidiEvent event);
+  void release_midi(MidiEvent event);
+#if TWILL_PLUGINS
+  struct LivePlugin {
+    PluginInstance* instance = nullptr;
+    uint8_t pitch = 0;
+  };
+  std::array<LivePlugin, kLiveKeys> live_plugin_{};
+#endif
 
   uint64_t applied_stop_ = 0;
   std::array<uint64_t, kLiveKeys> applied_off_{};

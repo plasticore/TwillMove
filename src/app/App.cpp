@@ -129,6 +129,8 @@ std::string App::audio_buffer_text() const {
 }
 
 void App::stop() {
+  release_midi_inputs();
+  roll_->let_go();
   // For anyone reporting dropouts: the log says how close the audio came to its limit.
   p_.log("audio load: highest %.0f%%, %u blocks late", engine_->load_highest() * 100, unsigned(engine_->late_blocks()));
   autosave(true);
@@ -828,6 +830,8 @@ bool App::save_project_file() {
 }
 
 void App::replace_project(Project p) {
+  release_midi_inputs(true);
+  roll_->let_go();
   engine_->stop();
 #if TWILL_PLUGINS
   retire_plugins();  // its slots name other plugins in the new song
@@ -967,6 +971,30 @@ bool App::render_song_to_wav() {
   return true;
 }
 
+void App::release_midi_input(size_t slot) {
+  LiveInput& held = live_inputs_[slot];
+  if (held.input_channel < 0) return;
+  if (!held.until_physical_off) {
+    if (held.output_channel < 0) {
+      engine_->live_input(slot, 0, held.pitch, 0);
+    } else {
+      midi_sender_->send_live(MidiMessage{uint8_t(0x80 | held.output_channel), held.pitch, 0}, held.source);
+    }
+  }
+  held = {};
+}
+
+void App::release_midi_inputs(bool wait_for_physical_off) {
+  for (size_t slot = 0; slot < live_inputs_.size(); ++slot) {
+    const LiveInput held = live_inputs_[slot];
+    release_midi_input(slot);
+    if (wait_for_physical_off && held.input_channel >= 0) {
+      live_inputs_[slot] = LiveInput{held.input_channel, held.source, held.pitch};
+      live_inputs_[slot].until_physical_off = true;
+    }
+  }
+}
+
 void App::handle_midi() {
   MidiPort* port = p_.midi();
   if (!port) return;
@@ -975,11 +1003,10 @@ void App::handle_midi() {
   port->poll(in);
   if (!in.empty()) last_midi_in_us_ = p_.micros();
   const Placement* pl = open_placement();
-  Clip* clip = open_clip();
-  auto clip_time = [&]() -> Tick {
+  const auto clip_time = [this](const Placement& at, const Clip& clip) -> Tick {
     const Tick pos = engine_->position();
-    if (!pl || !clip || clip->length <= 0 || pos < pl->start || pos >= pl->start + pl->length) return -1;
-    return (pos - pl->start + pl->offset) % clip->length;
+    if (clip.length <= 0 || pos < at.start || pos >= at.start + at.length) return -1;
+    return (pos - at.start + at.offset) % clip.length;
   };
   const Tick q = kTicksPerQuarter / 4;  // recorded notes snap to 1/16
   const Track* cur = track_ < int(project_.tracks.size()) ? &project_.tracks[size_t(track_)] : nullptr;
@@ -1004,48 +1031,47 @@ void App::handle_midi() {
       if (a.kind != ClockFollower::Action::None) invalidate(top_bar_);
       continue;
     }
-    if (m.is_note_on() && sampling) continue;
+    if ((!m.is_note_on() && !m.is_note_off()) || m.data1 >= 128) continue;
+    auto held = std::find_if(live_inputs_.begin(), live_inputs_.end(), [&](const LiveInput& key) {
+      return key.input_channel == m.channel() && key.source == m.source && key.pitch == m.data1;
+    });
     if (m.is_note_on()) {
+      if (sampling || held != live_inputs_.end()) continue;
+      held = std::find_if(live_inputs_.begin(), live_inputs_.end(),
+                          [](const LiveInput& key) { return key.input_channel < 0; });
+      if (held == live_inputs_.end()) continue;
+      *held = LiveInput{m.channel(), m.source, m.data1, to_midi_out ? cur->midi_channel & 15 : -1};
       if (to_midi_out) {
-        // A MIDI Out track: the note goes on to its channel, but not back to the device it came
-        // from, which plays its own keys (and might echo, which would loop).
-        const uint8_t ch = uint8_t(cur->midi_channel & 15);
-        port->send_except(MidiMessage{uint8_t(0x90 | ch), m.data1, m.data2}, m.source);
-        live_out_[m.data1 & 127] = LiveOut{int8_t(ch), m.source};
+        const auto ch = uint8_t(held->output_channel);
+        midi_sender_->send_live(MidiMessage{uint8_t(0x90 | ch), m.data1, m.data2}, m.source);
       } else {
-        engine_->live_note(track_, m.data1, m.data2);
+        engine_->live_input(size_t(held - live_inputs_.begin()), track_, m.data1, m.data2);
       }
-      const Tick ct = clip_time();
+
+      const Clip* clip = pl ? project_.find_clip(pl->clip_id) : nullptr;
+      const Tick ct = clip ? clip_time(*pl, *clip) : -1;
       if (recording_ && engine_->playing() && ct >= 0) {
         Note n;
         n.start = std::min(clip->length - q, (ct + q / 2) / q * q);
         n.length = q;
         n.pitch = m.data1;
         n.velocity = m.data2;
-        if (uint32_t id = history_.add_note(clip->id, n)) held_notes_.push_back(HeldNote{m.data1, id, n.start});
+        held->note_id = history_.add_note(clip->id, n);
+        held->recorded_at = *pl;
+        held->note_start = n.start;
       }
-    } else if (m.is_note_off()) {
-      LiveOut& out = live_out_[m.data1 & 127];
-      if (out.channel >= 0) {  // ends where it started, even if the track has changed since
-        port->send_except(MidiMessage{uint8_t(0x80 | out.channel), m.data1, 0}, out.source);
-        out.channel = -1;
-      } else {
-        engine_->live_note(track_, m.data1, 0);
-      }
-      for (size_t i = 0; i < held_notes_.size(); ++i) {
-        if (held_notes_[i].pitch != m.data1) continue;
-        const HeldNote h = held_notes_[i];
-        held_notes_.erase(held_notes_.begin() + long(i));
-        clip = open_clip();
-        const Note* n = clip ? clip->find(h.note_id) : nullptr;
-        const Tick ct = clip_time();
-        if (!n || ct < 0) break;
-        Note copy = *n;
-        const Tick len = ct >= h.start ? ct - h.start : clip->length - h.start;  // past the loop point: to the end
-        copy.length = std::max(q, std::min(clip->length - h.start, (len + q / 2) / q * q));
-        history_.change_note(clip->id, copy);
-        break;
-      }
+    } else if (held != live_inputs_.end()) {
+      const LiveInput ended = *held;
+      release_midi_input(size_t(held - live_inputs_.begin()));
+      if (ended.note_id == 0) continue;
+      const Clip* clip = project_.find_clip(ended.recorded_at.clip_id);
+      const Note* note = clip ? clip->find(ended.note_id) : nullptr;
+      const Tick ct = clip ? clip_time(ended.recorded_at, *clip) : -1;
+      if (!note || ct < 0) continue;
+      Note updated = *note;
+      const Tick length = ct >= ended.note_start ? ct - ended.note_start : clip->length - ended.note_start;
+      updated.length = std::max(q, std::min(clip->length - ended.note_start, (length + q / 2) / q * q));
+      history_.change_note(clip->id, updated);
     }
   }
   follow_clock();
