@@ -3,11 +3,16 @@
 
 #include <algorithm>
 #include <array>
+#include <limits>
 
 namespace twill {
 
 namespace {
 constexpr const char* kLaunchBarsSetting = "session.launch_bars";
+constexpr const char* kNewClipBarsSetting = "session.new_clip_bars";
+constexpr std::array<int, 5> kNewClipBars{1, 2, 4, 8, 16};
+static_assert(int64_t(kNewClipBars.back()) * kTimeSigNumMax * 4 * kTicksPerQuarter <=
+              std::numeric_limits<Tick>::max(), "new Session clip length fits every supported meter");
 using Quantization = Engine::SessionQuantization;
 constexpr std::array<Quantization, 3> kLaunchQuantizations{Quantization::OneBar, Quantization::TwoBars, Quantization::FourBars};
 
@@ -25,6 +30,17 @@ void set_launch_quantization(App& app, int index) {
   app.set_setting(kLaunchBarsSetting, std::to_string(int(kLaunchQuantizations[size_t(index)])));
 }
 
+int new_clip_bars_index(const App& app) {
+  const auto stored = app.setting(kNewClipBarsSetting);
+  const auto found = std::find_if(kNewClipBars.begin(), kNewClipBars.end(),
+                                  [&stored](int bars) { return std::to_string(bars) == stored; });
+  return found == kNewClipBars.end() ? 0 : int(found - kNewClipBars.begin());
+}
+
+void set_new_clip_bars(App& app, int index) {
+  app.set_setting(kNewClipBarsSetting, std::to_string(kNewClipBars[size_t(index)]));
+}
+
 const char* route_name(const Engine::SessionState& state) {
   return state.muted ? "MUTE" : state.active >= 0 ? "CLIP" : "ARR";
 }
@@ -33,6 +49,31 @@ const char* queued_route_name(const Engine::SessionState& state) {
   if (state.queued == SessionGrid::kScenes + 1) return "ARR";
   if (state.queued == SessionGrid::kScenes) return "MUTE";
   return state.queued >= 0 ? "CLIP" : "";
+}
+
+struct NumberedSessionClip {
+  const Clip* clip = nullptr;
+  int number = 0;
+};
+using NumberedSessionColumn = std::array<NumberedSessionClip, SessionGrid::kScenes>;
+
+NumberedSessionColumn numbered_session_column(const Project& project, const SessionGrid::Column& col) {
+  NumberedSessionColumn rows{};
+  int count = 0;
+  for (size_t row = 0; row < rows.size(); ++row) {
+    if (!col.clips[row] || col.stops[row]) continue;
+    const Clip* clip = project.find_clip(col.clips[row]);
+    if (!clip || clip->loopLengthTicks() <= 0) continue;
+    auto previous = std::find_if(rows.begin(), rows.begin() + row,
+                                 [clip](const auto& item) { return item.clip == clip; });
+    rows[row] = {clip, previous == rows.begin() + row ? ++count : previous->number};
+  }
+  return rows;
+}
+
+std::string numbered_session_label(const NumberedSessionClip& item) {
+  const auto number = std::to_string(item.number);
+  return item.clip->name.empty() ? "Clip " + number : number + "  " + item.clip->name;
 }
 }
 
@@ -118,6 +159,7 @@ void App::handle_session() {
   const auto slot = session_grid_.slot(key);
   if (!slot) {
     if (input.pressed(kX)) open_session_cell_menu();  // Song is not tied to a bound track.
+    else if (input.pressed(kA)) message("No track in this column", 2);
     return;
   }
   const int track = session_grid_.track_index(project_, session_column_);
@@ -135,9 +177,15 @@ void App::handle_session() {
   }
   if (input.pressed(kX)) {
     open_session_cell_menu();
-  } else if (input.pressed(kA) && edit_session_cell_allowed()) {
-    if (slot->clip || history_.create_session_clip(key, project_.bar_ticks()))
-      open_session_editor(key);
+  } else if (input.pressed(kA)) {
+    if (slot->stop) {
+      message("Clear the STOP cell with X first", 3);
+      return;
+    }
+    if (!edit_session_cell_allowed()) return;
+    if (slot->clip) open_session_editor(key);
+    else if (history_.create_session_clip(key, new_session_clip_length()))
+      message("Clip created. Press A to edit.", 3);
     else message("Could not create the Session clip", 3);
   }
 }
@@ -153,7 +201,31 @@ void App::move_session_cursor(int rows, int columns) {
     engine_->reset_arp_input();
   session_row_ = row;
   session_column_ = col;
+  session_cursor_ = {session_grid_.epoch, session_grid_.scenes[row], session_grid_.columns[col].track};
   invalidate(content_);
+}
+
+void App::restore_session_cursor() {
+  const bool same_grid = session_cursor_.epoch == session_grid_.epoch;
+  int row = same_grid ? session_grid_.row_for_scene(session_cursor_.scene) : -1;
+  int col = same_grid ? session_grid_.column_for_track(session_cursor_.track) : -1;
+  if (row < 0) {
+    const auto first = std::find_if(session_grid_.scenes.begin(), session_grid_.scenes.end(),
+                                    [](uint64_t id) { return id != 0; });
+    row = first == session_grid_.scenes.end() ? 0 : int(first - session_grid_.scenes.begin());
+  }
+  if (session_grid_.track_index(project_, col) < 0) {
+    col = 0;
+    for (int candidate = 0; candidate < SessionGrid::kColumns; ++candidate)
+      if (session_grid_.track_index(project_, candidate) >= 0) { col = candidate; break; }
+  }
+  session_row_ = row;
+  session_column_ = col;
+  session_cursor_ = {session_grid_.epoch, session_grid_.scenes[row], session_grid_.columns[col].track};
+}
+
+Tick App::new_session_clip_length() const {
+  return kNewClipBars[size_t(new_clip_bars_index(*this))] * project_.bar_ticks();
 }
 
 bool App::edit_session_cell_allowed() {
@@ -188,7 +260,8 @@ void App::open_session_editor(SessionSlotKey key) {
 
 bool App::create_clip_in_session_roll() {
   if (!session_roll() || !edit_session_cell_allowed()) return false;
-  return history_.create_session_clip(session_editor_, project_.bar_ticks()) != 0;
+  const auto slot = session_grid_.slot(session_editor_);
+  return slot && !slot->clip && !slot->stop && history_.create_session_clip(session_editor_, new_session_clip_length());
 }
 
 void App::play_session_editor() {
@@ -200,12 +273,8 @@ void App::play_session_editor() {
 
 void App::open_session_reference_menu(SessionSlotKey key) {
   std::vector<InspectorField> choices;
-  for (const Clip& clip : project_.clips) {
-    if (!clip.id || clip.loopLengthTicks() <= 0) continue;
-    const ClipId id = clip.id;
-    const std::string label = clip.name.empty() ? "Clip " + std::to_string(id)
-                                                  : clip.name + "  #" + std::to_string(id);
-    choices.push_back({label, [] { return std::string("Shared"); }, nullptr, [this, key, id] {
+  const auto add = [&](ClipId id, std::string label, std::string origin) {
+    choices.push_back({std::move(label), [origin = std::move(origin)] { return origin; }, nullptr, [this, key, id] {
       if (!edit_session_cell_allowed() || !focus_session_slot(key)) return;
       if (!history_.set_session_slot(key, {id, false})) {
         message("Clip unavailable or ambiguous", 3);
@@ -214,12 +283,36 @@ void App::open_session_reference_menu(SessionSlotKey key) {
       close_inspector();
       invalidate(content_);
     }});
+  };
+  NumberedSessionColumn local{};
+  const int col = session_grid_.column_for_track(key.track);
+  if (key.epoch == session_grid_.epoch && session_grid_.track_index(project_, col) >= 0)
+    local = numbered_session_column(project_, session_grid_.columns[size_t(col)]);
+  int last = 0;
+  for (const auto& item : local) {
+    if (item.number > last) {
+      last = item.number;
+      add(item.clip->id, numbered_session_label(item), "This track");
+    }
+  }
+  int library = 0;
+  for (const Clip& clip : project_.clips) {
+    if (!clip.id || clip.loopLengthTicks() <= 0 ||
+        std::any_of(local.begin(), local.end(), [&clip](const auto& item) { return item.clip == &clip; }))
+      continue;
+    // Library entries do not yet have a Clip number on this track. Give them an
+    // explicitly different list label, not the project's opaque allocation ID.
+    std::string label = "Library " + std::to_string(++library);
+    if (!clip.name.empty()) label += "  " + clip.name;
+    const std::string origin = clip.track >= 0 && clip.track < int(project_.tracks.size())
+        ? "Track " + std::to_string(clip.track + 1) : "Project";
+    add(clip.id, std::move(label), origin);
   }
   if (choices.empty()) {
     message("No clips yet. Press A on an empty cell", 3);
     return;
   }
-  open_inspector("Reference clip", std::move(choices), "Edits affect all references");
+  open_inspector("Reference clip", std::move(choices), "Clip numbers are per track. Edits affect all references.");
 }
 
 void App::duplicate_session_clip(SessionSlotKey key, bool in_place) {
@@ -258,8 +351,18 @@ void App::open_session_cell_menu() {
       "Launch quantization", [this] { return std::string(launch_quantization_text(*this)); },
       [this](int step, bool) { set_launch_quantization(*this, std::clamp(launch_quantization_index(*this) + step, 0, 2)); },
       [this] { set_launch_quantization(*this, (launch_quantization_index(*this) + 1) % int(kLaunchQuantizations.size())); }};
+  const InspectorField clip_length{
+      "New clip length", [this] {
+        const int bars = kNewClipBars[size_t(new_clip_bars_index(*this))];
+        return std::to_string(bars) + (bars == 1 ? " bar" : " bars");
+      },
+      [this](int step, bool) {
+        set_new_clip_bars(*this, std::clamp(new_clip_bars_index(*this) + step, 0, int(kNewClipBars.size()) - 1));
+      },
+      [this] { set_new_clip_bars(*this, (new_clip_bars_index(*this) + 1) % int(kNewClipBars.size())); }};
   if (song_busy() || !slot) {
-    open_inspector("Session", {quantization, song_item}, "Clips and scenes use this grid. Song timing is unchanged.");
+    open_inspector("Session", {quantization, clip_length, song_item},
+                   "The launch grid and new clip length are independent.");
     session_route_panel_ = true;
     return;
   }
@@ -279,6 +382,7 @@ void App::open_session_cell_menu() {
       if (focus_session_slot(key) && send_session(Engine::SessionAction::StopTrack)) close_inspector();
     }});
     items.push_back(quantization);
+    items.push_back(clip_length);
     items.push_back(song_item);
     add_keyboard();  // X, Up, A still wraps directly to the pads.
     open_inspector("Track " + std::to_string(session_column_ + 1) + " routing", std::move(items),
@@ -294,9 +398,9 @@ void App::open_session_cell_menu() {
     items.push_back({"Make independent", [] { return std::string("This cell"); }, nullptr,
                      [this, key] { duplicate_session_clip(key, true); }});
   } else {
-    items.push_back({"New clip", [] { return std::string("One bar"); }, nullptr, [this, key] {
+    items.push_back({"New clip", clip_length.value, nullptr, [this, key] {
       if (!edit_session_cell_allowed()) return;
-      if (history_.create_session_clip(key, project_.bar_ticks())) open_session_editor(key);
+      if (history_.create_session_clip(key, new_session_clip_length())) open_session_editor(key);
       else message("Could not create the Session clip", 3);
     }});
   }
@@ -315,6 +419,7 @@ void App::open_session_cell_menu() {
     items.push_back({"Return to ARP clip", [this] { return arp_take_text(); }, nullptr,
                      [this] { return_to_arp_clip(); }});
   items.push_back(quantization);
+  items.push_back(clip_length);
   items.push_back(song_item);
   add_keyboard();  // last while on clean Arrangement routes
   if (engine_->session_mode()) {
@@ -417,7 +522,7 @@ void App::pointer_session(const Gesture& g) {
         } else if (g.taps >= 2 && edit_session_cell_allowed()) {
           const auto key = session_grid_.slot_key(row, col);
           const auto slot = session_grid_.slot(key);
-          if (slot && (slot->clip || history_.create_session_clip(key, project_.bar_ticks())))
+          if (slot && (slot->clip || (!slot->stop && history_.create_session_clip(key, new_session_clip_length()))))
             open_session_editor(key);
         }
         return;
@@ -435,7 +540,8 @@ void App::draw_session(Canvas& c) {
   const int y = content_.y;
   const bool control = performance_open() && performance_.control;
   c.text(title, x, y + int(u(17)), control ? "PERFORMANCE / CONTROL" : "SESSION", th.text);
-  c.text(body, x, y + int(u(30)), control ? "DPAD: SELECT   A: TARGET   X: STICKS   B: PADS" : "X: TRACK / CLIP MENU",
+  c.text(body, x, y + int(u(30)), control ? "DPAD: SELECT   A: TARGET   X: STICKS   B: PADS"
+                                           : "A: NEW / EDIT CLIP   X: CELL MENU",
          th.text_secondary);
   const auto song = engine_->song_state();
   const std::string mode = song.active ? (song.entry >= 0 ? "SONG: SECTION " + std::to_string(song.entry + 1) : "SONG: STARTING")
@@ -453,10 +559,16 @@ void App::draw_session(Canvas& c) {
     return label;
   };
   const int inset = int(u(4));
+  const int focus_outer = std::max(2, int(u(2)));
+  const int focus_inner = std::max(1, int(u(1)));
+  const int focus_thickness = focus_outer + focus_inner;
   for (int col = 0; col < SessionGrid::kColumns; ++col) {
     const Rect heading = session_cell(0, col);
     const int track = session_grid_.track_index(project_, col);
     const auto state = states[col];
+    const auto& column = session_grid_.columns[col];
+    const auto clips = track >= 0 ? numbered_session_column(project_, column) : NumberedSessionColumn{};
+    const int track_palette = track >= 0 ? int(project_.tracks[size_t(track)].colour) : 0;
     std::string name = std::to_string(col + 1);
     int tx = heading.x + inset;
     if (track >= 0) {
@@ -474,41 +586,69 @@ void App::draw_session(Canvas& c) {
       c.text(status_font, heading.x + inset, y + int(u(60)), route.c_str(),
              state.queued >= 0 ? th.warning : state.muted ? th.text_secondary : th.text);
     }
+    if (col == session_column_)
+      c.fill(Rect{heading.x, heading.y - focus_outer - 1, heading.w, focus_outer}, th.text);
 
     for (int row = 0; row < SessionGrid::kScenes; ++row) {
       const Rect cell = session_cell(row, col);
+      if (cell.empty()) continue;
       if (!col) {
         const auto label = std::to_string(row + 1);
-        c.text(body, x, body.baseline_in(cell.y, cell.h), label.c_str(),
-               row == session_row_ ? th.cursor : th.text_secondary);
+        const int tag_h = std::min(cell.h, int(u(18)));
+        const Rect tag{x, cell.y + (cell.h - tag_h) / 2, int(u(22)), tag_h};
+        if (row == session_row_) c.fill(tag, th.text);
+        c.text(body, tag.x + (tag.w - body.measure(label.c_str())) / 2,
+               body.baseline_in(tag.y, tag.h), label.c_str(),
+               row == session_row_ ? th.header : th.text_secondary);
       }
+      if (cell.intersect(c.clip()).empty()) continue;
       const bool focus = row == session_row_ && col == session_column_;
       const bool target = control && session_grid_.scenes[row] == performance_.focus.scene &&
                           session_grid_.columns[col].track == performance_.focus.track;
       const bool active = state.active == row;
       const bool queued = state.queued == row;
-      const auto& column = session_grid_.columns[col];
-      const uint32_t id = column.clips[row];
-      const Clip* clip = id ? project_.find_clip(id) : nullptr;
-      c.fill(cell, focus ? th.cursor : target ? th.note : queued ? th.warning : th.text_secondary);
-      c.fill(Rect{cell.x + 1, cell.y + 1, cell.w - 2, cell.h - 2},
-             active ? th.chip_active : th.header);
-      const auto ink = active ? th.chip_active_text : th.text;
-      const auto label = fitted(clip ? (clip->name.empty() ? "Clip " + std::to_string(id) : clip->name)
-                                     : id ? "Missing" : column.stops[row] ? "STOP" : "--",
-                                cell_font, cell.w - 2 * inset);
+      const auto& item = clips[size_t(row)];
+      const bool stop = column.stops[row], missing = column.clips[row] && !item.clip;
+      const auto fill = item.clip ? th.track_fill(track_palette) : track < 0 ? th.row_black : stop ? th.panel : th.header;
+      const auto ink = item.clip ? th.track_ink(track_palette) : missing ? th.warning : stop ? th.text : th.text_secondary;
+      c.fill(cell, fill);
+      c.stroke_rect(cell, 1, th.divider);
       const bool stop_queued = active && state.queued == SessionGrid::kScenes;
       const bool return_queued = active && state.queued == SessionGrid::kScenes + 1;
-      const char* sub = queued ? "QUEUED" : stop_queued ? "STOP NEXT" : return_queued ? "ARR NEXT" :
-                        target ? (active ? "TARGET / PLAYING" : "TARGET") : active ? "PLAYING" : "";
-      const bool show_status = *sub && cell.h >= int(u(22));
-      const int label_height = show_status ? cell.h / 2 : cell.h;
-      c.text(cell_font, cell.x + inset, cell_font.baseline_in(cell.y, label_height), label.c_str(), ink);
-      if (show_status) {
-        const auto status = fitted(sub, status_font, cell.w - 2 * inset);
-        c.text(status_font, cell.x + inset,
-               status_font.baseline_in(cell.y + label_height, cell.h - label_height),
-               status.c_str(), ink);
+      const char* sub = queued ? (active ? "PLAY / QUEUE" : "QUEUED")
+                              : stop_queued ? "STOP NEXT" : return_queued ? "ARR NEXT" :
+                        active ? (target ? "PLAY / TARGET" : "PLAYING") : target ? "TARGET" : "";
+      const Rect text_box = cell.inset(focus_thickness).inset(std::max(1, int(u(1))));
+      if (!text_box.empty()) {
+        const Rect saved_clip = c.clip();
+        c.set_clip(text_box.intersect(saved_clip));
+        const bool second_line = *sub && cell.h >= int(u(22));
+        const char* mark = queued ? "Q" : stop_queued ? "S" : return_queued ? "A" :
+                           active ? ">" : target ? "T" : "";
+        const int mark_width = *sub && !second_line ? int(status_font.measure(mark) + u(2)) : 0;
+        const int label_width = text_box.w - mark_width;
+        auto label = item.clip ? numbered_session_label(item) : missing ? "Missing" : stop ? "STOP" : "--";
+        if (item.clip && item.clip->name.empty() && cell_font.measure(label.c_str()) > label_width)
+          label = std::to_string(item.number);  // never crop the number off the tail of "Clip 1"
+        label = fitted(std::move(label), cell_font, label_width);
+        const int primary_height = second_line ? text_box.h / 2 : text_box.h;
+        c.text(cell_font, text_box.x, cell_font.baseline_in(text_box.y, primary_height), label.c_str(), ink);
+        if (second_line) {
+          const auto status = fitted(sub, status_font, text_box.w);
+          c.text(status_font, text_box.x,
+                 status_font.baseline_in(text_box.y + primary_height, text_box.h - primary_height),
+                 status.c_str(), ink);
+        } else if (mark_width) {
+          c.text(status_font, text_box.x + label_width, status_font.baseline_in(text_box.y, text_box.h),
+                 mark, ink);
+        }
+        c.set_clip(saved_clip);
+      }
+      if (focus) {
+        // The cursor is the last layer: a contrasting light/dark frame, never the
+        // same mark as an active, queued, muted or performance-target state.
+        c.stroke_rect(cell, focus_outer, th.text);
+        c.stroke_rect(cell.inset(focus_outer), focus_inner, th.header);
       }
     }
   }

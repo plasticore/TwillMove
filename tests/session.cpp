@@ -1094,6 +1094,219 @@ void ui_performance_brick_keys() {
   CHECK(app.inspector_title() == "Project scale");  // unchanged Roll shortcut
   app.stop();
 }
+
+struct SessionScreen {
+  NullPlatform platform;
+  App app{platform, true};
+  Canvas canvas;
+  SessionScreen(const Project& p, const SessionFileLayout& layout, int w = 1024, int h = 768, float scale = 2)
+      : platform(w, h, scale) {
+    CHECK(platform.write_file(App::kAutosaveName, save_project(p, &layout)));
+    canvas.resize(w, h);
+    CHECK(app.start());
+  }
+  void frame(uint32_t keys = 0) {
+    platform.advance_ms(16);
+    InputState input;
+    input.held = keys;
+    CHECK(app.frame(input, canvas));
+    std::array<float, 512> out{};
+    platform.audio_cb(platform.audio_user, out.data(), 256);
+  }
+  void tap(uint32_t keys) { frame(keys); frame(); }
+  int menu_row(const char* text) {
+    const auto& fields = app.inspector_fields();
+    auto at = std::find_if(fields.begin(), fields.end(), [text](const auto& field) { return field.label == text; });
+    CHECK(at != fields.end());
+    if (at == fields.end()) return -1;
+    app.select_inspector_row(int(at - fields.begin()));
+    return int(at - fields.begin());
+  }
+  std::string menu_value(const char* text) {
+    const int row = menu_row(text);
+    return row >= 0 ? app.inspector_fields()[size_t(row)].value() : "";
+  }
+  Rect cell(int row, int col) const {
+    const auto r = app.content_rect();
+    const int margin = int(app.u(8)), labels = int(app.u(35)), top = int(app.u(65));
+    const int w = r.w - 2 * margin - labels, h = r.h - top - margin;
+    return {r.x + margin + labels + w * col / 8 + 1, r.y + top + h * row / 8 + 1,
+            w * (col+1) / 8 - w * col / 8 - 2, h * (row+1) / 8 - h * row / 8 - 2};
+  }
+  uint32_t at(int x, int y) const { return canvas.pixels()[y * canvas.stride() + x]; }
+  void focused(int row, int col) const {
+    const auto r = cell(row, col);
+    const int x = r.x + r.w / 2, outer = std::max(2, int(app.u(2))), inner = std::max(1, int(app.u(1)));
+    for (int i = 0; i < outer; ++i) CHECK(at(x, r.y+i) == app.theme().text.argb);
+    for (int i = 0; i < inner; ++i) CHECK(at(x, r.y+outer+i) == app.theme().header.argb);
+    CHECK(at(x, r.bottom()-1) == app.theme().text.argb);
+  }
+  void clip_label(int row, int col, int colour, const char* expected) const {
+    const auto& th = app.theme();
+    const int frame = std::max(2, int(app.u(2))) + 2 * std::max(1, int(app.u(1)));
+    const Rect box = cell(row, col).inset(frame);
+    Canvas compare;
+    compare.resize(box.w, box.h);
+    compare.fill({0,0,box.w,box.h}, th.track_fill(colour));
+    const auto& font = Font::get(FontFace::CondensedBold, app.u(11));
+    compare.text(font, 0, font.baseline_in(0, box.h), expected, th.track_ink(colour));
+    for (int y = 0; y < box.h; ++y)
+      for (int x = 0; x < box.w; ++x)
+        if (at(box.x+x, box.y+y) != compare.pixels()[y*box.w+x]) { CHECK(false); return; }
+  }
+};
+
+void ui_session_focus_and_local_labels() {
+  auto p = project();
+  p.clips.clear();
+  p.next_clip_id = 99;
+  for (auto& track : p.tracks) track.arrangement.clear();
+  p.tracks[0].colour = 4;
+  p.tracks[1].colour = 6;
+  const ClipId drums = p.add_clip(0, 2*Q).id;
+  const ClipId bass = p.add_clip(0, 3*Q).id;
+  p.clips.back().name = "Bass";
+  const ClipId keys = p.add_clip(1, 2*Q).id;
+  p.clips.back().name = "Keys";
+  SessionFileLayout layout;
+  layout.present = true;
+  layout.tracks[0][0] = {drums, false};
+  layout.tracks[0][2] = {0, true};  // STOP and the empty row above it do not consume numbers
+  layout.tracks[0][3] = {drums, false};
+  layout.tracks[0][4] = {bass, false};
+  layout.tracks[1][0] = {bass, false};  // same ClipID but Clip 1 on this track
+  layout.tracks[1][1] = {keys, false};
+  for (bool dark : {false, true}) {
+    SessionScreen ui(p, layout);
+    auto& app = ui.app;
+    app.set_dark_mode(dark);
+    if (dark) {
+      app.show(App::View::Session);  // direct selection before the first layout
+      ui.frame();
+    } else {
+      ui.frame();
+      ui.tap(kR2);  // normal handset entry
+    }
+    ui.focused(0, 0);
+    ui.clip_label(0,0,4,"Clip 1");
+    ui.clip_label(3,0,4,"Clip 1");
+    ui.clip_label(4,0,4,"2  Bass");
+    ui.clip_label(0,1,6,"1  Bass");
+    ui.clip_label(1,1,6,"2  Keys");
+    CHECK(!app.engine().playing());
+    ui.tap(kDown); ui.focused(1,0);  // empty
+    ui.tap(kDown); ui.focused(2,0);  // STOP
+    ui.tap(kRight); ui.focused(2,1);
+    app.show(App::View::Arrangement);
+    app.show(App::View::Session); ui.frame();
+    ui.focused(2,1);  // still valid even though its cell is empty
+    ui.tap(kRight); ui.focused(2,2);  // retain a visible focus while deliberately browsing detached columns
+    app.show(App::View::Arrangement);
+    app.show(App::View::Session); ui.frame();
+    ui.focused(2,0);  // invalid track falls back without resetting the valid scene
+    ui.tap(kX);
+    if (ui.menu_row("Reference existing clip") >= 0) ui.tap(kA);
+    const auto& rows = app.inspector_fields();
+    CHECK(app.inspector_title() == "Reference clip" && rows.size() == 3);
+    if (rows.size() == 3) {
+      CHECK(rows[0].label == "Clip 1" && rows[1].label == "2  Bass" && rows[2].label == "Library 1  Keys");
+    }
+    ui.tap(kB);
+    ui.tap(kRight);
+    app.show(App::View::Arrangement);
+    app.history().move_track(1, 0);
+    app.show(App::View::Session); ui.frame();
+    ui.focused(2,0);  // stable track identity followed the reorder
+    app.stop();
+  }
+  SessionScreen small(p, layout, 640, 480, 1.5f);
+  small.frame();
+  small.frame(kR | kR2);  // the tab page command cannot become a same-frame immediate launch
+  small.focused(0,0);
+  CHECK(!small.app.engine().playing());
+  small.frame();
+  small.tap(kL);
+  CHECK(small.app.engine().playing() && small.app.engine().session_state(0).active == 0);
+  small.focused(0,0);  // playing and queued continue to use the same focus outline
+  small.tap(kDown); small.tap(kDown); small.tap(kL);
+  CHECK(small.app.engine().session_state(0).queued == SessionGrid::kScenes);
+  small.focused(2,0);  // the selected STOP cell does not inherit the active Clip's appearance
+  small.app.stop();
+}
+
+void ui_create_session_clip_lengths() {
+  auto p = project();
+  p.set_time_signature(7, 8);
+  SessionFileLayout layout;
+  layout.present = true;
+  const auto original = p.clips.front().id;
+  layout.tracks[0][6] = {original, false};
+  layout.tracks[0][7] = {0, true};
+  SessionScreen ui(p, layout);
+  auto& app = ui.app;
+  ui.frame(); ui.tap(kR2 | kDown | kA);
+  ui.focused(0,0);
+  CHECK(app.project().clips.size() == p.clips.size());
+  const std::array<int,5> bars{1,2,4,8,16};
+  std::array<ClipId,5> created{};
+  for (size_t i = 0; i < bars.size(); ++i) {
+    ui.tap(kX);
+    CHECK(ui.menu_row("New clip length") >= 0);
+    if (i) ui.tap(kRight);
+    CHECK(ui.menu_value("New clip length") == std::to_string(bars[i]) + (i ? " bars" : " bar"));
+    if (i == 0 && ui.menu_row("Launch quantization") >= 0) ui.tap(kRight);
+    ui.tap(kB);
+    CHECK(app.setting("session.launch_bars") == "2");
+    const auto n = app.project().clips.size();
+    ui.tap(kA);  // exactly one new Clip, on the same cell, no X menu necessary
+    CHECK(app.view() == App::View::Session && app.project().clips.size() == n+1);
+    ui.focused(int(i),0);
+    const auto& clip = app.project().clips.back();
+    created[i] = clip.id;
+    CHECK(clip.track == 0 && clip.length == p.bar_ticks() * bars[i] && clip.notes.empty());
+    ui.tap(kA);
+    CHECK(app.view() == App::View::PianoRoll && app.open_clip() && app.open_clip()->id == created[i]);
+    app.show(App::View::Session); ui.frame();
+    if (i+1 < bars.size()) ui.tap(kDown);
+  }
+  const auto n = app.project().clips.size();
+  ui.tap(kSelect | kB);
+  CHECK(app.project().clips.size() == n-1 && !app.project().find_clip(created.back()));
+  ui.tap(kSelect | kA);
+  CHECK(app.project().clips.size() == n && app.project().find_clip(created.back()));
+  ui.tap(kRight); ui.tap(kX);
+  CHECK(ui.menu_value("New clip") == "16 bars");
+  ui.tap(kA);  // explicit X-menu New creates the same length and opens the editor
+  CHECK(app.open_clip() && app.open_clip()->track == 1 && app.open_clip()->length == 16*p.bar_ticks());
+  app.show(App::View::Session); ui.frame();
+  ui.tap(kL);
+  CHECK(app.engine().playing());
+  ui.tap(kDown); ui.tap(kA);  // bound empty cell while playing must not edit
+  const auto final_count = app.project().clips.size();
+  CHECK(app.view() == App::View::Session && final_count == n+1);
+  ui.tap(kR | kStart); ui.tap(kRight); ui.tap(kA);  // detached column
+  CHECK(app.view() == App::View::Session && app.project().clips.size() == final_count);
+  ui.tap(kLeft); ui.tap(kLeft); ui.tap(kDown); ui.tap(kDown); ui.tap(kA);  // STOP cell
+  CHECK(app.view() == App::View::Session && app.project().clips.size() == final_count);
+  CHECK(app.project().find_clip(original)->length == p.find_clip(original)->length);
+  app.stop();
+
+  SessionFileLayout saved;
+  Project reopened_project;
+  std::string error;
+  const auto& bytes = ui.platform.files[App::kAutosaveName];
+  CHECK(load_project(bytes.data(), bytes.size(), reopened_project, error, &saved));
+  for (size_t i = 0; i < bars.size(); ++i) {
+    CHECK(saved.tracks[0][i].clip == created[i]);
+    const auto* clip = reopened_project.find_clip(created[i]);
+    CHECK(clip && clip->length == bars[i]*p.bar_ticks());
+  }
+  CHECK(saved.tracks[0][7].stop && !saved.tracks[0][7].clip);
+  App reopened(ui.platform, true);
+  CHECK(reopened.start() && reopened.setting("session.new_clip_bars") == "16" &&
+        reopened.setting("session.launch_bars") == "2");
+  reopened.stop();
+}
 }
 
 int main() {
@@ -1115,6 +1328,8 @@ int main() {
   ui_launch_quantization();
   ui_and_pressure();
   ui_performance_brick_keys();
+  ui_session_focus_and_local_labels();
+  ui_create_session_clip_lengths();
   std::printf("Session gates: %d failed checks\n", failures);
   return failures ? 1 : 0;
 }

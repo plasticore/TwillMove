@@ -533,6 +533,7 @@ class App {
   const bool session_prototype_;
   SessionSlotKey session_editor_;
   int session_row_ = 0, session_column_ = 0;
+  SessionSlotKey session_cursor_{};  // keep the cell attached to its track/scene across view changes
   SessionSlotKey session_launch_press_{};  // L1 tap: remember its cell while checking for L1+Y
   uint64_t synced_session_ = 0;
   uint64_t session_layout_snapshot_ = 0;  // first submitted revision of this generation
@@ -656,6 +657,8 @@ class App {
   bool session_locked() const;
   void handle_session();
   void move_session_cursor(int rows, int columns);
+  void restore_session_cursor();
+  Tick new_session_clip_length() const;
   void open_session_editor(SessionSlotKey key);
   void open_session_cell_menu();
   void open_session_reference_menu(SessionSlotKey key);

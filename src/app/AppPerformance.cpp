@@ -149,7 +149,7 @@ void App::launch_performance_target(bool cancel_queued) {
   if (performance_track() < 0) return;
   const auto slot = session_grid_.slot(key);
   if (slot && !slot->clip && !slot->stop && performance_.armed && !engine_->playing() && !session_locked())
-    history_.create_session_clip(key, project_.bar_ticks());
+    history_.create_session_clip(key, new_session_clip_length());
   const auto launch = session_grid_.slot(key);
   if (launch && (launch->clip || launch->stop))
     send_session_at(key, Engine::SessionAction::LaunchSlot, false, cancel_queued);

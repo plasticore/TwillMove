@@ -286,6 +286,10 @@ void App::switch_view(View v, bool transfer_arp) {
   leave_performance(true);  // a sounding pad belongs to the old overlay
   if (view_ == View::Instrument) instrument_->leave();  // the sample recorder closes
   view_ = v;
+  if (v == View::Session) {
+    session_grid_.refresh(project_, p_.max_tracks());
+    restore_session_cursor();
+  }
   close_inspector();
   invalidate_all();
 }
@@ -1018,6 +1022,7 @@ void App::install_song_grid(const SessionFileLayout& saved) {
   if (session_prototype_ || file_had_session_) {
     session_grid_.refresh(project_, p_.max_tracks());
     session_grid_.restore_layout(project_, saved);
+    restore_session_cursor();
   }
 }
 
@@ -1569,7 +1574,8 @@ void App::load_settings() {
     if (line == "audio=low") audio_pref_ = 0;
     if (line.rfind("boost=", 0) == 0) boost_db_ = std::max(0, std::min(12, std::atoi(line.c_str() + 6) / 3 * 3));
     const size_t eq = line.find('=');
-    if (eq != std::string::npos && (line.rfind("rec.", 0) == 0 || line.rfind("session.launch_bars=", 0) == 0))
+    if (eq != std::string::npos && (line.rfind("rec.", 0) == 0 || line.rfind("session.launch_bars=", 0) == 0 ||
+                                   line.rfind("session.new_clip_bars=", 0) == 0))
       settings_more_[line.substr(0, eq)] = line.substr(eq + 1);
     at = end + 1;
   }
@@ -2104,7 +2110,11 @@ bool App::frame(const InputState& state, Canvas& canvas) {
   } else if (app_has_buttons && was_performing) {
     handle_performance(state, now);
   } else if (app_has_buttons) {
+    const View before_shortcuts = view_;
     handle_global();
+    // A tab change must not turn its last button into a command in the incoming Session view.
+    // In particular R1 held while paging with R2 is not an immediate launch.
+    const bool entered_session = before_shortcuts != View::Session && view_ == View::Session;
     // While Select or Menu is held, buttons belong to the global chords above, not the view.
     if (notice_open()) {
       if (input_.pressed(kA) || input_.pressed(kB) || input_.pressed(kX)) {
@@ -2113,7 +2123,7 @@ bool App::frame(const InputState& state, Canvas& canvas) {
         input_.consume_held();
         invalidate_all();
       }
-    } else if (!input_.held(kSelect) && !input_.held(kMenu)) {
+    } else if (!entered_session && !input_.held(kSelect) && !input_.held(kMenu)) {
       if (view_ == View::Arrangement && session_prototype_ && !name_edit_ && !inspector_open() &&
           input_.raw() == (kL | kY) && input_.pressed(kY)) {
         open_arrangement_performance();
@@ -2168,7 +2178,11 @@ bool App::frame(const InputState& state, Canvas& canvas) {
   if (history_.revision() != last_revision_seen_) {
     last_revision_seen_ = history_.revision();
     last_edit_us_ = now;
-    if (session_prototype_) session_grid_.refresh(project_, p_.max_tracks());
+    if (session_prototype_) {
+      session_grid_.refresh(project_, p_.max_tracks());
+      if (view_ == View::Session && !performance_open() && session_cursor_.track)
+        restore_session_cursor();
+    }
     if (inspector_open() && inspector_title_ == kMainMenuTitle) {
       for (auto& row : inspector_fields_)
         if (row.label == "Render stems" || row.label == "Export solo tracks")
@@ -2667,8 +2681,8 @@ void App::draw_hint_bar(Canvas& c) {
     if (input_.held(kR)) {
       hints = {{"L1", "mute next bar"}, {"Start", "stop transport"}, {"R2", "launch now"}};
     } else {
-      hints = {{"L1", "tap to launch"}, {"L1+Y", "play pads"}, {"X", "track / clip menu"}, {"Start", "launch row"},
-               {"A", "create / edit"}, {"L2/R2", "pages"}};
+      hints = {{"A", "new / edit clip"}, {"L1", "tap to launch"}, {"L1+Y", "play pads"}, {"X", "cell menu"},
+               {"Start", "launch row"}, {"L2/R2", "pages"}};
     }
   } else if (session_locked()) {
     hints = {{"Start", "stop all"}, {"Sel+Left/Right", "view"}};
