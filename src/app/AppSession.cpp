@@ -587,6 +587,7 @@ void App::open_session_cell_menu() {
                      [this, key] { duplicate_session_clip(key, false); }});
     items.push_back({"Make independent", [] { return std::string("This cell"); }, nullptr,
                      [this, key] { duplicate_session_clip(key, true); }});
+    add_bounce_field(items, slot->clip, session_grid_.track_index(project_, session_column_), key);
   } else {
     items.push_back({"New clip", clip_length.value, nullptr, [this, key] {
       if (!edit_session_cell_allowed()) return;

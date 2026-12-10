@@ -198,14 +198,13 @@ bool EditHistory::apply(const Edit& e) {
       Track t = std::move(p_.tracks[size_t(from)]);
       p_.tracks.erase(p_.tracks.begin() + from);
       p_.tracks.insert(p_.tracks.begin() + to, std::move(t));
-      // File-coordinate validation can prove a Fill slot's dedicated Clip is
-      // still owned by that track. Update only Fill clips on Move, Undo and Redo;
-      // the stable live key is unchanged and ordinary shared Clip metadata stays untouched.
-      if (session_) for (int i = std::min(from, to); i <= std::max(from, to); ++i)
-        for (int row = 0; row < kFillRows; ++row) {
-          auto slot = session_->slot({session_->epoch, fill_scene_id(row), p_.tracks[i].session_id});
-          if (auto* clip = slot && slot->clip ? p_.find_clip(slot->clip) : nullptr) clip->track = i;
-        }
+      // Apply the same permutation to authored-track coordinates. Placements and
+      // Session slots still reference the same Clip IDs, including shared clips.
+      for (Clip& clip : p_.clips) {
+        if (clip.track == from) clip.track = to;
+        else if (from < to && from < clip.track && clip.track <= to) --clip.track;
+        else if (to < from && to <= clip.track && clip.track < from) ++clip.track;
+      }
       return true;
     }
     case Edit::Kind::SetTrackPerformanceArp: {
@@ -729,8 +728,13 @@ ClipId EditHistory::install_clip(Clip content, Edit bind, size_t placement_index
   group.reserve(2);
   group.push_back(std::move(add));
   group.push_back(std::move(bind));
-  if (undo_.size() == undo_.capacity())
+  const bool append = group_depth_ > 0 && open_group_started_;
+  if (append) {
+    auto& open = undo_.back();
+    open.reserve(open.size() + group.size());
+  } else if (undo_.size() == undo_.capacity()) {
     undo_.reserve(undo_.size() + std::max<size_t>(1, undo_.size()));
+  }
   if (p_.clips.size() == p_.clips.capacity())
     p_.clips.reserve(p_.clips.size() + std::max<size_t>(1, p_.clips.size()));
 
@@ -741,10 +745,14 @@ ClipId EditHistory::install_clip(Clip content, Edit bind, size_t placement_index
   p_.clips.push_back(std::move(content));
   if (!is_slot) p_.tracks[attach.track].arrangement.swap(placements);
   if (persistent) p_.next_clip_id = std::max(p_.next_clip_id, id + 1);
-  undo_.push_back(std::move(group));
+  if (append) {
+    for (Edit& edit : group) undo_.back().push_back(std::move(edit));
+  } else {
+    undo_.push_back(std::move(group));
+    open_group_started_ = group_depth_ > 0;
+  }
   redo_.clear();
-  group_depth_ = 0;
-  gesture_ = open_group_started_ = last_mergeable_ = false;
+  last_mergeable_ = false;
   ++revision_;
   return id;
 }

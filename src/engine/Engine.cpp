@@ -195,7 +195,10 @@ bool Engine::queue_command(Command cmd) {
   return true;
 }
 
-void Engine::play() { queue_command(Command{Command::Play, 0, 0, 0, nullptr}); }
+void Engine::play() {
+  if (queue_command(Command{Command::Play, 0, 0, 0, nullptr}))
+    play_checked_after_ = callbacks() + 2;  // read after enqueue, not before a possible preemption
+}
 void Engine::stop() { queue_command(Command{Command::Stop, 0, 0, 0, nullptr}); }
 void Engine::stop_song() { queue_command(Command{Command::StopSong, 0, 0, 0, nullptr}); }
 void Engine::set_tempo_override(double bpm) { queue_command(Command{Command::Tempo, 0, 0, bpm, nullptr}); }
@@ -488,6 +491,7 @@ void Engine::apply_command(const Command& c) {
       }
       if (!playing_.load()) {
         elapsed_ = 0;
+        tape_.audio_reanchor();
         phase_anchor_ = tick_;
         phase_clock_ = clock_;
         // Free-running LFOs start from the top with playback, so a song plays the same each time.
@@ -511,6 +515,7 @@ void Engine::apply_command(const Command& c) {
       finish_song(SessionResult::Applied);
       break;
     case Command::Stop:
+      tape_.audio_reanchor();
       fill_request_ = {};
       finish_fill(grid_phase_, false, FillResult::Stopped);
       macro_dsp_.set({}, snap_);
@@ -549,6 +554,7 @@ void Engine::apply_command(const Command& c) {
       stop_generation_.fetch_add(1, std::memory_order_release);
       break;
     case Command::Locate:
+      tape_.audio_reanchor();
       fill_request_ = {};
       finish_fill(grid_phase_, false, FillResult::Stopped);
       music_capture_->refuse_loop(MusicCaptureState::LoopChanged);
@@ -665,10 +671,16 @@ void Engine::apply_command(const Command& c) {
         Note n;
         n.pitch = c.pitch;
         n.velocity = uint8_t(c.value);
-        if (start_multi(track, t, n, INT64_MAX / 2, c.owner)) break;
+        // The live path is as observable as the sequenced one: tests need to see which pitch a
+        // physical key actually started, not only that something sounded.
+        if (start_multi(track, t, n, INT64_MAX / 2, c.owner)) {
+          if (observer_) observer_->note_on(track, c.pitch, clock_, MacroParams());
+          break;
+        }
         Voice* v = allocate(track, t, c.pitch);
         start_voice(*v, track, n, INT64_MAX / 2, false);
         if (v->track == track) v->live_owner = c.owner;
+        if (observer_ && v->track == track) observer_->note_on(track, c.pitch, clock_, v->params);
       }
       break;
     }
@@ -2160,6 +2172,7 @@ void Engine::render_block(float* out, int frames) {
   }
   if (audition_cleanup_) clean_dormant_audition();  // source users are quiescent at this edge
   capture_boundary(frames > 0);  // arm/stop before older queued ordinary auditions
+  tape_.audio_boundary();        // adopt or release the tape's buffers, and run a slice of its copy
   // Commands after the snapshot, so an audition plays the newest settings when not capturing.
   retry_midi_offs();
   drain_commands();
@@ -2184,6 +2197,19 @@ void Engine::render_block(float* out, int frames) {
   const double tps = tempo() * kTicksPerQuarter / (60.0 * kSampleRate);
   const float glide_step = 1.0f - std::exp(-float(kSubBlock) / (kGlideSeconds * kSampleRate));
   float bus_chorus[2 * kSubBlock], bus_delay[2 * kSubBlock], bus_reverb[2 * kSubBlock];
+  // The tape's own scratch: one track's output, and the Music bus mixed with the device input.
+  float tape_solo[2 * kSubBlock], tape_in[2 * kSubBlock], tape_playback[2 * kSubBlock];
+  const TapeDeck::Source tape_source = tape_.source();
+  const bool tape_open = tape_.state() != TapeDeck::State::Closed;
+  const bool tape_solo_source = tape_open && tape_source == TapeDeck::Source::SoloTrack;
+  int tape_solo_track = -1;
+  if (tape_solo_source && tape_.solo_track()) {
+    const uint64_t id = tape_.solo_track(), reset = tape_.solo_reset();
+    for (int i = 0; i < int(snap_->tracks.size()) && i < kMaxTracks; ++i) {
+      const auto& track = snap_->tracks[size_t(i)];
+      if (track.track_id == id && track.mix_source_reset == reset) { tape_solo_track = i; break; }
+    }
+  }
   float peaks[kMaxTracks] = {};
   std::array<float, kMixGroupCount> group_peaks{};
   float master_peak = 0;
@@ -2221,6 +2247,10 @@ void Engine::render_block(float* out, int frames) {
       if (music_capture_->audio_loop_active()) loop_capture_clock(true, tps);
     }
     if (playing && grid_start) {
+      // Follow the absolute, unwrapped song phase used by Session quantization. Unlike elapsed
+      // time since Play, it respects a mid-bar locate and does not drift by repeated addition.
+      if (tape_open && grid_phase_ >= 0 && std::isfinite(grid_phase_) && std::isfinite(tps))
+        tape_.audio_clock(clock_, grid_phase_, tps, kSubBlock, true);
       // Notes for the whole grid block start at its first sample. Ticks come from the anchor
       // rather than being summed per block, so long playback doesn't drift.
       const uint64_t block_end = clock_ + kSubBlock;
@@ -2298,6 +2328,9 @@ void Engine::render_block(float* out, int frames) {
     std::fill(bus_chorus, bus_chorus + 2 * n, 0.0f);
     std::fill(bus_delay, bus_delay + 2 * n, 0.0f);
     std::fill(bus_reverb, bus_reverb + 2 * n, 0.0f);
+    // If an edit removes the pinned track, record silence rather than capturing another track
+    // or leaving part of the fixed-length take unwritten.
+    if (tape_solo_source) std::fill_n(tape_solo, 2 * n, 0.0f);
     // The voices that sound in this grid block, in order. Their modulators are updated here, one
     // after another: the random LFOs share one generator.
     n_jobs_ = 0;
@@ -2385,6 +2418,16 @@ void Engine::render_block(float* out, int frames) {
         }
       }
       peaks[vo.tl] = std::max(peaks[vo.tl], vo.meter);
+      // Non-inserted tracks use their voice sum. Inserted tracks are tapped once below,
+      // after the track insert, so the dry voices cannot be counted a second time.
+      if (vo.tl == tape_solo_track && !(inserted_tracks & track_bit)) {
+        for (int i = 0; i < n; ++i) {
+          float l = vo.l[i], r = vo.r[i];
+          if (solo) { l *= solo[i]; r *= solo[i]; }
+          tape_solo[2 * i] += l;
+          tape_solo[2 * i + 1] += r;
+        }
+      }
       ++active;
     }
     // Dry insert outputs go in fixed track order. Liveness (e.g. a voice cutting off inside
@@ -2394,6 +2437,8 @@ void Engine::render_block(float* out, int frames) {
         if (!(inserted_tracks & (1u << t))) continue;
         const float* dry = track_insert_dry_[t].data();
         const float* solo = performance_gates.track(t);
+        if (t == tape_solo_track)
+          for (int j = 0; j < 2 * n; ++j) tape_solo[j] += dry[j] * (solo ? solo[j / 2] : 1.0f);
         if (group_mix) group_mixer_.add_track_dry(t, dry, buses, n, solo);
         else if (solo) for (int j = 0; j < 2 * n; ++j) buses.dry[j] += dry[j] * solo[j / 2];
         else for (int j = 0; j < 2 * n; ++j) buses.dry[j] += dry[j];
@@ -2444,6 +2489,10 @@ void Engine::render_block(float* out, int frames) {
     }
 #endif
 
+    // The tape's Solo Track source: that one track, before the shared returns and the master.
+    if (tape_solo_source)
+      tape_.audio_write(TapeDeck::Source::SoloTrack, tape_solo, size_t(n), clock_);
+
     if (group_mix) {
       std::array<const float*, kMixGroupCount> mutes{};
       for (int g = 0; g < kMixGroupCount; ++g)
@@ -2461,6 +2510,13 @@ void Engine::render_block(float* out, int frames) {
     // Internal capture: Music is dry + shared returns, before both master chains and file preview.
     // No second render, hardware resampling, output boost, limiter delay or device monitor.
     music_capture_->append_music(clock_, block, size_t(n));
+    // The tape's Mix + Ext In source: the Music bus with whatever the device heard since the last
+    // callback. This mailbox preserves sample order, not alignment to the output device clock.
+    if (tape_open && tape_source == TapeDeck::Source::MixExtIn) {
+      tape_.audio_ext(tape_in, size_t(n));
+      for (int i = 0; i < 2 * n; ++i) tape_in[i] += block[i];
+      tape_.audio_write(TapeDeck::Source::MixExtIn, tape_in, size_t(n), clock_);
+    }
     master_audition |= audition_wet_ != 0 || clock_ < audition_chorus_until_;
     if (audition_cleanup_ && audition_wet_)
       audition_wet_ = effects_->scrub_sleeping_audition_tails(audition_wet_);
@@ -2484,16 +2540,42 @@ void Engine::render_block(float* out, int frames) {
     }
     // Master, a grid block at a time so automation lands the same at any callback size: EQ
     // (bypassed when flat), compressor, then level and the limiter.
+    uint8_t unsafe = 0;
     if (!master_bypass_) {
       master_audition = effects_->master_eq(mix_, block, n, master_audition);
       master_audition = effects_->master_compressor(mix_, block, n, master_audition);
-      const uint8_t unsafe = effects_->master_out(mix_, block, n,
+      unsafe = effects_->master_out(mix_, block, n,
           output_boost_.load(std::memory_order_relaxed), master_audition);
-      if (music_capture_->audio_loop_active()) {
-        if (unsafe & Effects::MasterBoost) music_capture_->refuse_loop(MusicCaptureState::OutputBoost);
-        else if (unsafe & Effects::MasterAudition) music_capture_->refuse_loop(MusicCaptureState::AuditionBusy);
-        else music_capture_->append_loop(clock_, block, size_t(n));
+    }
+    // This source has already passed through the master. Add Tape afterward so it is not
+    // compressed again, delayed again, or captured into its own overdub.
+    if (tape_open && tape_source == TapeDeck::Source::MasterPerf)
+      tape_.audio_write(TapeDeck::Source::MasterPerf, block, size_t(n), clock_);
+    const auto tape_state = tape_open ? tape_.state() : TapeDeck::State::Closed;
+    if (tape_state == TapeDeck::State::Playing || tape_state == TapeDeck::State::OverdubCopy ||
+        tape_state == TapeDeck::State::Overdub) {
+      std::fill_n(tape_playback, 2 * n, 0.0f);
+      tape_.audio_play(tape_playback, size_t(n), clock_);
+      // The ordinary limiter cannot see this post-master sum. Protect it with one
+      // zero-delay linked peak ceiling, leaving unchanged frames exactly as they were.
+      constexpr float kTapeLimiterCeiling = 0.966f;  // same ceiling as Effects::master_out
+      const float ceiling = !master_bypass_ && mix_.limiter ? kTapeLimiterCeiling : 1.0f;
+      for (int i = 0; i < 2 * n; i += 2) {
+        const float tl = std::isfinite(tape_playback[i]) ? tape_playback[i] : 0.0f;
+        const float tr = std::isfinite(tape_playback[i + 1]) ? tape_playback[i + 1] : 0.0f;
+        if (tl == 0.0f && tr == 0.0f) continue;
+        const float l = block[i] + tl, r = block[i + 1] + tr;
+        const float peak = std::max(std::fabs(l), std::fabs(r));
+        const float gain = peak > ceiling ? ceiling / peak : 1.0f;
+        block[i] = l * gain;
+        block[i + 1] = r * gain;
       }
+    }
+    // Session loop export is the actual final master signal, including Tape when it is audible.
+    if (!master_bypass_ && music_capture_->audio_loop_active()) {
+      if (unsafe & Effects::MasterBoost) music_capture_->refuse_loop(MusicCaptureState::OutputBoost);
+      else if (unsafe & Effects::MasterAudition) music_capture_->refuse_loop(MusicCaptureState::AuditionBusy);
+      else music_capture_->append_loop(clock_, block, size_t(n));
     }
     for (int i = 0; i < 2 * n; ++i) master_peak = std::max(master_peak, std::fabs(block[i]));
     clock_ += uint64_t(n);
@@ -2509,6 +2591,7 @@ void Engine::render_block(float* out, int frames) {
   if (master_peak > master_peak_.load(std::memory_order_relaxed)) master_peak_.store(master_peak);
 
   position_.store(Tick(tick_));
+  clock_frames_.store(clock_, std::memory_order_relaxed);
   elapsed_ticks_.store(elapsed_, std::memory_order_relaxed);
   active_voices_.store(active * kSubBlock / std::max(1, frames));  // average over the callback
   for (size_t i = 0; i < voices_.size(); ++i) {

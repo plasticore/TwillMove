@@ -47,6 +47,10 @@
 #include "model/Edit.h"
 #include "model/ProjectFile.h"
 #include "platform/null/NullPlatform.h"
+#include "platform/PortableStore.h"
+
+#include <filesystem>
+#include <fstream>
 
 namespace {
 
@@ -2522,6 +2526,841 @@ struct UiDriverFor {
   }
 };
 using UiDriver = UiDriverFor<>;
+
+// A NullPlatform whose protected capture root is a real directory, and whose reads fall back to
+// it: a Bounce publishes a real WAV there, exactly as it does on a device.
+struct RootPlatform : twill::NullPlatform {
+  std::string dir;
+  int root = -1;
+  RootPlatform() {
+    static int counter = 0;
+    const auto path = std::filesystem::temp_directory_path() /
+        ("twill-bounce-" + std::to_string(::getpid()) + "-" + std::to_string(++counter));
+    std::filesystem::create_directories(path / "samples" / "Recorded");
+    dir = path.string();
+    root = ::open(dir.c_str(), O_RDONLY);
+  }
+  ~RootPlatform() override {
+    if (root >= 0) ::close(root);
+    std::error_code ignored;
+    std::filesystem::remove_all(dir, ignored);
+  }
+  int portable_root_fd() const override { return root; }
+  std::string data_dir() const override { return dir + "/"; }
+  bool read_file(const char* name, std::vector<uint8_t>& out) override {
+    if (twill::NullPlatform::read_file(name, out)) return true;
+    std::ifstream file(dir + "/" + name, std::ios::binary);
+    if (!file) return false;
+    out.assign(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
+    return true;
+  }
+};
+
+// Every note the engine's scheduler actually starts, as (track, pitch).
+struct PadTrace : twill::Engine::Observer {
+  std::vector<std::pair<int, uint8_t>> notes;
+  void note_on(int track, uint8_t pitch, uint64_t, const twill::MacroParams&) override {
+    notes.emplace_back(track, pitch);
+  }
+};
+
+// One 2-bar clip with notes on a track whose arpeggiator is on, and an empty track to bounce to.
+// The Session prototype is on, as it is on the handheld build: the pads live in Session.
+struct BounceRig {
+  RootPlatform platform;
+  twill::App app{platform, true};
+  twill::Canvas canvas;
+  bool audio = true;  // run the engine as an audio device would, a frame's worth per step
+  twill::ClipId clip = 0;
+  int source = 1, target = -1;
+  twill::Tick bar = 0;
+
+  BounceRig() {
+    canvas.resize(1024, 768);
+    platform.write_file(twill::App::kAutosaveName, twill::save_project(ui_test_song::make()));
+    app.start();
+    step(0);
+    auto& history = app.history();
+    history.set_tempo(120);
+    bar = app.project().bar_ticks();
+    clip = history.add_clip(source, 2 * bar, 0);
+    twill::Note n;
+    n.start = 0;
+    n.pitch = 60;
+    n.length = bar / 2;
+    history.add_note(clip, n);
+    n.start = bar;
+    n.pitch = 64;
+    history.add_note(clip, n);
+    twill::PerfArpSettings arp;
+    arp.mode = twill::PerfArpMode::Up;
+    arp.rate = twill::PerfArpRate::Sixteenth;
+    history.set_track_performance_arp(source, arp);
+    // The last track becomes the empty one a bounce lands on.
+    target = int(app.project().tracks.size()) - 1;
+    history.clear_track(target);
+  }
+  ~BounceRig() { app.stop(); }
+
+  void step(uint32_t held) {
+    if (audio) {
+      std::vector<float> buf(2 * 256);
+      for (int i = 0; i < 3; ++i) app.engine().render(buf.data(), 256);
+    }
+    platform.set_held(held);
+    platform.advance_ms(16);
+    twill::InputState in;
+    platform.poll_input(in);
+    app.frame(in, canvas);
+    canvas.take_dirty();
+  }
+  void tap(uint32_t buttons) { step(buttons); step(0); }
+  // Moves the open panel's selection to the row called `label`; false if there's none.
+  bool go_to_row(const char* label) {
+    for (int i = 0; i < 64; ++i) {
+      const auto& f = app.inspector_fields();
+      const int sel = app.inspector_selection();
+      if (sel >= 0 && sel < int(f.size()) && f[size_t(sel)].label == label) return true;
+      tap(twill::kDown);
+    }
+    return false;
+  }
+  // The selected row's value, as the panel would draw it.
+  std::string menu_value() {
+    const auto& f = app.inspector_fields();
+    const int sel = app.inspector_selection();
+    return sel >= 0 && sel < int(f.size()) && f[size_t(sel)].value ? f[size_t(sel)].value() : std::string();
+  }
+
+  std::string dir() const { return platform.dir; }
+  // The WAV the bounce published, and its frame count.
+  bool published(uint64_t& frames) {
+    const auto folder = std::filesystem::path(dir()) / "samples" / "Recorded";
+    if (!std::filesystem::exists(folder)) return false;
+    for (const auto& entry : std::filesystem::directory_iterator(folder)) {
+      if (entry.path().extension() != ".wav") continue;
+      std::ifstream file(entry.path(), std::ios::binary);
+      std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+      twill::PortableAudioInfo info;
+      std::string error;
+      if (!twill::portable_inspect_audio(bytes, info, error)) return false;
+      frames = info.frames;
+      return true;
+    }
+    return false;
+  }
+  void run_audio() {
+    std::vector<float> buf(2 * 256);
+    for (int i = 0; i < 3; ++i) app.engine().render(buf.data(), 256);
+  }
+  // Presses the eight pads in order, and returns every note the engine actually started for them.
+  // A frame renders audio first and reads input second, so each press needs an audio callback of
+  // its own before the Note On it queued is started.
+  std::vector<std::pair<int, uint8_t>> pad_notes() {
+    const twill::Button pads[8] = {twill::kDown, twill::kB, twill::kLeft, twill::kRight,
+                                   twill::kY, twill::kA, twill::kUp, twill::kX};
+    PadTrace trace;
+    app.engine().set_observer(&trace);
+    for (int i = 0; i < 4; ++i) step(0);  // let the layout reach the engine
+    for (int i = 0; i < 8; ++i) {
+      step(pads[i]);
+      run_audio();
+      if (app.engine().active_voices() <= 0) {
+        app.engine().set_observer(nullptr);
+        std::printf("pad %d started no voice: %s\n", i, app.message_text().c_str());
+        return {};
+      }
+      step(0);
+      run_audio();
+    }
+    app.engine().set_observer(nullptr);
+    return trace.notes;
+  }
+};
+
+void test_bounce_exact_length_and_dual_mapping() {
+  {
+    BounceRig rig;
+    auto& app = rig.app;
+    const int expected = twill::App::bounce_frames(app.project(), 2 * rig.bar);
+    CHECK_MSG(expected > 0, "expected %d frames", expected);
+    CHECK_MSG(app.bounce_clip(rig.source, rig.clip, false), "slicer bounce refused: %s", app.message_text().c_str());
+    uint64_t frames = 0;
+    CHECK(rig.published(frames));
+    CHECK_MSG(frames == uint64_t(expected), "slicer wav has %llu frames, expected %d",
+              (unsigned long long)frames, expected);
+
+    const twill::Track& target = app.project().tracks[size_t(rig.target)];
+    CHECK(target.instrument == twill::InstrumentType::Sampler);
+    CHECK(target.sampler.mode == twill::SamplerMode::Slice);
+    CHECK(target.sampler.slices == 8);
+    CHECK(!target.sampler.sample.empty());
+    CHECK(app.project().tracks[size_t(rig.source)].mute);
+
+    // The eight pads address the eight slices: pad i starts note root + i on the bounced track.
+    for (int i = 0; i < 8; ++i)
+      CHECK_MSG(app.performance_pad_pitch(rig.target, size_t(i)) == uint8_t(target.sampler.root + i),
+                "pad %d plays pitch %d", i, app.performance_pad_pitch(rig.target, size_t(i)));
+    const std::vector<std::pair<int, uint8_t>> notes = rig.pad_notes();
+    CHECK_MSG(notes.size() == 8, "the eight pads started %zu notes", notes.size());
+    for (int i = 0; i < 8 && i < int(notes.size()); ++i)
+      CHECK_MSG(notes[size_t(i)].first == rig.target && notes[size_t(i)].second == uint8_t(target.sampler.root + i),
+                "pad %d started track %d pitch %d", i, notes[size_t(i)].first, notes[size_t(i)].second);
+  }
+  {
+    BounceRig rig;
+    auto& app = rig.app;
+    const int expected = twill::App::bounce_frames(app.project(), 2 * rig.bar);
+    CHECK_MSG(app.bounce_clip(rig.source, rig.clip, true), "sampler bounce refused: %s", app.message_text().c_str());
+    uint64_t frames = 0;
+    CHECK(rig.published(frames));
+    CHECK_MSG(frames == uint64_t(expected), "sampler wav has %llu frames, expected %d",
+              (unsigned long long)frames, expected);
+
+    const twill::Track& target = app.project().tracks[size_t(rig.target)];
+    CHECK(target.sampler.mode == twill::SamplerMode::Single);
+    CHECK(!target.sampler.sample.empty());
+    CHECK(app.project().tracks[size_t(rig.source)].mute);
+
+    // The eight pads play eight scale degrees from the octave reference, on the bounced track.
+    const auto scale = app.project().scale_context();
+    for (int i = 0; i < 8; ++i)
+      CHECK_MSG(app.performance_pad_pitch(rig.target, size_t(i)) == uint8_t(scale.degree_pitch(60, i)),
+                "pad %d plays pitch %d, expected %d", i, app.performance_pad_pitch(rig.target, size_t(i)),
+                scale.degree_pitch(60, i));
+    const std::vector<std::pair<int, uint8_t>> notes = rig.pad_notes();
+    CHECK_MSG(notes.size() == 8, "the eight pads started %zu notes", notes.size());
+    for (int i = 0; i < 8 && i < int(notes.size()); ++i)
+      CHECK_MSG(notes[size_t(i)].first == rig.target && notes[size_t(i)].second == uint8_t(scale.degree_pitch(60, i)),
+                "pad %d started track %d pitch %d, expected %d", i, notes[size_t(i)].first,
+                notes[size_t(i)].second, scale.degree_pitch(60, i));
+  }
+}
+
+// The composite row itself, driven by the real keys: left/right picks the target, A bounces.
+void test_bounce_menu_row_switches_and_executes() {
+  BounceRig rig;
+  auto& app = rig.app;
+  const int expected = twill::App::bounce_frames(app.project(), 2 * rig.bar);
+
+  twill::Placement pl;
+  pl.start = 0;
+  pl.clip_id = rig.clip;
+  pl.offset = 0;
+  pl.length = 2 * rig.bar;
+  constexpr int shared_track = 2, moved_track = 3;
+  app.history().set_arrangement(shared_track, {pl});  // this track hosts a reference to another track's Clip
+  app.open(shared_track, pl);
+  app.show(twill::App::View::PianoRoll);
+  rig.step(0);
+  CHECK_MSG(app.open_clip() && app.open_clip()->id == rig.clip, "the clip editor has another clip open");
+  rig.tap(twill::kDown);  // off the note under the cursor: X is the Clip's settings, not the note's
+
+  rig.tap(twill::kX);  // the Clip editor's X menu
+  CHECK_MSG(rig.go_to_row("< Bounce:"), "the X menu has no Bounce row: %s", app.message_text().c_str());
+  CHECK_MSG(rig.menu_value() == "Slicer  >", "the row shows \"%s\"", rig.menu_value().c_str());
+  rig.tap(twill::kRight);
+  CHECK_MSG(rig.menu_value() == "Sampler >", "right shows \"%s\"", rig.menu_value().c_str());
+  rig.tap(twill::kLeft);
+  CHECK_MSG(rig.menu_value() == "Slicer  >", "left shows \"%s\"", rig.menu_value().c_str());
+  rig.tap(twill::kRight);  // leave it on the Sampler, and bounce with A
+
+  // Change the track's index after the panel has captured the source.
+  const auto id = app.project().tracks[shared_track].mix_track_id;
+  app.history().move_track(shared_track, moved_track);
+  CHECK(app.project().tracks[moved_track].mix_track_id == id);
+  CHECK(app.project().find_clip(rig.clip)->track == rig.source);
+  rig.tap(twill::kA);
+  uint64_t frames = 0;
+  CHECK_MSG(rig.published(frames), "A bounced nothing: %s", app.message_text().c_str());
+  CHECK_MSG(frames == uint64_t(expected), "the menu's wav has %llu frames, expected %d",
+            (unsigned long long)frames, expected);
+  const twill::Track& target = app.project().tracks[size_t(rig.target)];
+  CHECK(target.sampler.mode == twill::SamplerMode::Single);
+  CHECK(app.project().tracks[moved_track].mute);
+  CHECK(!app.project().tracks[shared_track].mute);
+  CHECK(!app.project().tracks[size_t(rig.source)].mute);
+}
+
+// The tape: an armed deck starts writing at the exact bar head, and an overdub's Undo restores the
+// main buffer sample for sample. The rig renders the engine itself, so it is the audio thread.
+struct TapeRig {
+  RootPlatform platform;
+  twill::App app{platform, true};
+  twill::Canvas canvas;
+  twill::Tick bar = 0;
+  std::vector<float> out;   // every frame rendered while `collecting`, from `out_start`
+  uint64_t out_start = 0;
+  bool collecting = false;
+
+  explicit TapeRig(bool empty_last = false) {
+    canvas.resize(1024, 768);
+    auto song = ui_test_song::make();
+    if (empty_last) {
+      const auto index = int(song.tracks.size()) - 1;
+      song.tracks.back().arrangement.clear();
+      song.clips.erase(std::remove_if(song.clips.begin(), song.clips.end(),
+          [index](const auto& clip){ return int(clip.track) == index; }), song.clips.end());
+    }
+    platform.write_file(twill::App::kAutosaveName, twill::save_project(song));
+    app.start();
+    step(0);
+    bar = app.project().bar_ticks();
+  }
+  ~TapeRig() { app.stop(); }
+
+  // One frame of audio, then one frame of the app. False when the app wants to quit.
+  bool step(uint32_t held = 0) {
+    std::vector<float> buf(2 * 256);
+    app.engine().render(buf.data(), 256);
+    if (collecting) out.insert(out.end(), buf.begin(), buf.end());
+    platform.set_held(held);
+    platform.advance_ms(16);
+    twill::InputState in;
+    platform.poll_input(in);
+    const bool alive = app.frame(in, canvas);
+    canvas.take_dirty();
+    return alive;
+  }
+  template <class Done>
+  bool run_until(Done done, int max_steps = 4000) {
+    for (int i = 0; i < max_steps; ++i) {
+      if (done()) return true;
+      step(0);
+    }
+    return done();
+  }
+  twill::TapeDeck& deck() { return app.engine().tape(); }
+  // Like the real UI, wait for the boundary to publish an immutable snapshot before copying.
+  bool read(std::vector<float>& out, bool raw = false) {
+    const auto token = deck().request_read();
+    if (!token) return false;
+    if (!run_until([&] {return deck().read_ready(token);}, 8)) {
+      deck().release_read(token);
+      return false;
+    }
+    const size_t n = raw ? deck().tape_frames() : deck().rendered_frames();
+    out.assign(2 * n, 0.f);
+    const bool ok = raw ? deck().copy_read(token, out.data(), n) : deck().render_read(token, out.data(), n);
+    deck().release_read(token);
+    return ok;
+  }
+  bool drop(twill::App::TapeDrop kind) {
+    return app.tape_drop(kind) && run_until([&] {return !app.tape_drop_pending();}, 8);
+  }
+  // Opens the deck and waits for the audio thread to adopt the buffers.
+  bool open(int bars, twill::TapeDeck::Source source = twill::TapeDeck::Source::MasterPerf) {
+    app.set_tape_bars(bars);
+    app.set_tape_source(source);
+    if (!app.tape_open()) return false;
+    return run_until([this] { return deck().state() == twill::TapeDeck::State::Empty; }, 100);
+  }
+  // Empties the last track, so a Drop has somewhere to land.
+  void free_track() { app.history().clear_track(int(app.project().tracks.size()) - 1); }
+  // Opens the deck, plays the song, and records one take until the loop closes and plays.
+  bool record_take(int bars, twill::TapeDeck::Source source = twill::TapeDeck::Source::MasterPerf) {
+    if (!open(bars, source)) return false;
+    app.engine().play();
+    if (!run_until([this] { return app.engine().playing(); }, 100)) return false;
+    if (!app.tape_arm()) return false;
+    return run_until([this] { return deck().state() == twill::TapeDeck::State::Playing; });
+  }
+  // The PCM of the WAV a Drop published, as 16-bit samples scaled to -1..1.
+  bool published_pcm(std::vector<float>& out) {
+    const auto folder = std::filesystem::path(platform.dir) / "samples" / "Recorded";
+    if (!std::filesystem::exists(folder)) return false;
+    for (const auto& entry : std::filesystem::directory_iterator(folder)) {
+      if (entry.path().extension() != ".wav") continue;
+      std::ifstream file(entry.path(), std::ios::binary);
+      std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+      if (bytes.size() < 44) return false;
+      for (size_t at = 12; at + 8 <= bytes.size();) {
+        const std::string id(bytes.begin() + long(at), bytes.begin() + long(at) + 4);
+        const uint32_t size = uint32_t(bytes[at + 4]) | uint32_t(bytes[at + 5]) << 8 |
+                              uint32_t(bytes[at + 6]) << 16 | uint32_t(bytes[at + 7]) << 24;
+        if (id == "data") {
+          const size_t n = std::min<size_t>(size / 2, (bytes.size() - at - 8) / 2);
+          out.resize(n);
+          for (size_t i = 0; i < n; ++i) {
+            const int16_t v = int16_t(uint16_t(bytes[at + 8 + 2 * i]) | uint16_t(bytes[at + 9 + 2 * i]) << 8);
+            out[i] = float(v) / 32768.0f;
+          }
+          return true;
+        }
+        at += 8 + size + (size & 1);
+      }
+      return false;
+    }
+    return false;
+  }
+  // The WAV a Drop published, and its frame count.
+  bool published(uint64_t& frames) {
+    const auto folder = std::filesystem::path(platform.dir) / "samples" / "Recorded";
+    if (!std::filesystem::exists(folder)) return false;
+    for (const auto& entry : std::filesystem::directory_iterator(folder)) {
+      if (entry.path().extension() != ".wav") continue;
+      std::ifstream file(entry.path(), std::ios::binary);
+      std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+      twill::PortableAudioInfo info;
+      std::string error;
+      if (!twill::portable_inspect_audio(bytes, info, error)) return false;
+      frames = info.frames;
+      return true;
+    }
+    return false;
+  }
+};
+
+void test_tape_quantized_arm_and_overdub_undo() {
+  TapeRig rig;
+  auto& app = rig.app;
+  app.history().set_tempo(125);
+  rig.step();
+  const int bars = 2;
+  const int frames = app.tape_frames_for(bars);
+  CHECK_MSG(frames > 0 && size_t(frames) <= twill::TapeDeck::kMainFrames, "%d frames for %d bars", frames, bars);
+  CHECK_MSG(rig.open(bars), "the tape did not open: %s", app.message_text().c_str());
+
+  const auto play_frame = app.engine().frames();  // Play takes effect at the next callback's start
+  app.engine().play();
+  CHECK(rig.run_until([&] { return app.engine().playing(); }, 100));
+  rig.out_start = app.engine().frames();
+  rig.collecting = true;
+  CHECK_MSG(app.tape_arm(), "arming refused: %s", app.message_text().c_str());
+  CHECK_MSG(rig.run_until([&] { return rig.deck().state() == twill::TapeDeck::State::Playing; }),
+            "the tape never closed its loop: state %d, %s", int(rig.deck().state()), app.message_text().c_str());
+  rig.collecting = false;
+
+  // The take began on a bar head of the song, not merely somewhere near one.
+  const double start_ticks = rig.deck().start_ticks();
+  CHECK_MSG(start_ticks > 0 && std::fmod(start_ticks, double(rig.bar)) == 0.0,
+            "the take started at %.4f ticks, not a bar head of %lld", start_ticks, (long long)rig.bar);
+  CHECK_MSG(rig.deck().tape_frames() == size_t(frames), "the tape holds %zu frames, expected %d",
+            rig.deck().tape_frames(), frames);
+
+  // ...and its first frames are the engine's own output from exactly that frame.
+  const uint64_t first = rig.deck().first_frame();
+  // Start was at tick zero. The audio callback that consumes Play anchors it at play_frame.
+  // Use that sample directly: elapsed_ticks() can be ahead by a partial scheduling block.
+  const double tps = app.project().tempo * double(twill::kTicksPerQuarter) / (60.0 * 48000.0);
+  CHECK(start_ticks == rig.bar);
+  const uint64_t expected = play_frame + uint64_t(std::llround(rig.bar / tps));
+  CHECK_MSG(first == expected, "the take starts at frame %llu, the bar head is at frame %llu",
+            (unsigned long long)first, (unsigned long long)expected);
+  CHECK_MSG(first >= rig.out_start && first + 48000 <= rig.out_start + rig.out.size() / 2,
+            "the take starts at frame %llu, outside what was rendered", (unsigned long long)first);
+  std::vector<float> initial;
+  CHECK(rig.read(initial, true)); if (initial.empty()) return;
+  const float* tape = initial.data();
+  const float* source = rig.out.data() + 2 * size_t(first - rig.out_start);
+  float loudest = 0;
+  for (size_t i = 0; i < 2 * 48000; ++i) {
+    CHECK_MSG(tape[i] == source[i], "tape frame %zu is %.9g, the engine rendered %.9g there", i,
+              double(tape[i]), double(source[i]));
+    loudest = std::max(loudest, std::fabs(source[i]));
+  }
+  CHECK_MSG(loudest > 1e-4f, "the source was silent, so the alignment proves nothing");
+
+  // The main buffer before the overdub, and after it: the overdub must have changed the tape.
+  const std::vector<float> before(tape, tape + 2 * size_t(frames));
+  CHECK_MSG(app.tape_overdub(), "overdub refused: %s", app.message_text().c_str());
+  CHECK_MSG(rig.run_until([&] { return rig.deck().state() == twill::TapeDeck::State::OverdubCopy ||
+                                       rig.deck().state() == twill::TapeDeck::State::Overdub; }, 100),
+            "the overdub never started: state %d", int(rig.deck().state()));
+  CHECK_MSG(rig.run_until([&] { return rig.deck().state() == twill::TapeDeck::State::Playing; }),
+            "the overdub never finished: state %d", int(rig.deck().state()));
+  std::vector<float> modified;
+  CHECK(rig.read(modified, true)); if (modified.size() != before.size()) return;
+  const float* overdubbed = modified.data();
+  int changed = 0;
+  for (size_t i = 0; i < before.size(); ++i) changed += overdubbed[i] != before[i];
+  CHECK_MSG(changed > 0, "the overdub changed nothing");
+
+  // Undo restores the main buffer sample for sample.
+  CHECK_MSG(app.tape_undo(), "undo refused: %s", app.message_text().c_str());
+  CHECK_MSG(rig.run_until([&] { return rig.deck().state() == twill::TapeDeck::State::Playing &&
+                                       !rig.deck().undo_available(); }, 200),
+            "undo never landed: state %d", int(rig.deck().state()));
+  std::vector<float> after;
+  CHECK(rig.read(after, true)); if (after.size() != before.size()) return;
+  const float* restored = after.data();
+  for (size_t i = 0; i < before.size(); ++i)
+    CHECK_MSG(restored[i] == before[i], "undo left frame %zu at %.9g, it was %.9g", i,
+              double(restored[i]), double(before[i]));
+}
+
+void test_tape_varispeed_and_reverse() {
+  TapeRig rig;
+  auto& app = rig.app;
+  CHECK_MSG(rig.record_take(2), "the take never closed: %s", app.message_text().c_str());
+  app.engine().stop();
+  const size_t tape = rig.deck().tape_frames();
+  std::vector<float> saved;
+  CHECK(rig.read(saved, true)); if (saved.empty()) return;
+  const float* pcm = saved.data();
+  CHECK(tape > 0);
+  CHECK_MSG(tape % 2 == 0, "the take is %zu frames, which 2.0x cannot halve", tape);
+  // Read modes are only worth checking against real signal.
+  float loudest = 0;
+  for (size_t i = 0; i < 2 * tape; ++i) loudest = std::max(loudest, std::fabs(pcm[i]));
+  CHECK_MSG(loudest > 1e-4f, "the take was silent, so the read modes prove nothing");
+
+  // One pass of the tape, exactly as it is heard, at the deck's current speed and direction.
+  auto pass = [&](std::vector<float>& out) {
+    return rig.read(out);
+  };
+
+  // 1.0x forward: the tape itself, sample for sample.
+  CHECK(rig.deck().set_speed(twill::TapeDeck::Speed::Normal));
+  CHECK(!rig.deck().reverse());
+  std::vector<float> out;
+  CHECK(pass(out));
+  CHECK_MSG(out.size() == 2 * tape, "1.0x wrote %zu samples, expected %zu", out.size(), 2 * tape);
+  for (size_t i = 0; i < 2 * tape; ++i)
+    CHECK_MSG(out[i] == pcm[i], "1.0x sample %zu is %.9g, the tape holds %.9g", i, double(out[i]), double(pcm[i]));
+
+  // 2.0x: half as long, every other frame, still exact. Decimating without filtering is the grain.
+  CHECK(rig.deck().set_speed(twill::TapeDeck::Speed::Double));
+  CHECK(pass(out));
+  CHECK_MSG(out.size() == 2 * (tape / 2), "2.0x wrote %zu samples, expected %zu", out.size(), 2 * (tape / 2));
+  for (size_t j = 0; j < tape / 2; ++j)
+    for (size_t ch = 0; ch < 2; ++ch)
+      CHECK_MSG(out[2 * j + ch] == pcm[2 * (2 * j) + ch], "2.0x frame %zu channel %zu is %.9g, the tape holds %.9g",
+                j, ch, double(out[2 * j + ch]), double(pcm[2 * (2 * j) + ch]));
+
+  // 0.5x: twice as long. Even frames are the tape's own; odd ones interpolate towards the next.
+  CHECK(rig.deck().set_speed(twill::TapeDeck::Speed::Half));
+  CHECK(pass(out));
+  CHECK_MSG(out.size() == 2 * (2 * tape), "0.5x wrote %zu samples, expected %zu", out.size(), 2 * (2 * tape));
+  for (size_t i = 0; i < tape; ++i)
+    for (size_t ch = 0; ch < 2; ++ch) {
+      // Output frame 2i sits exactly on tape frame i; output frame 2i+1 sits halfway to the next.
+      CHECK_MSG(out[2 * (2 * i) + ch] == pcm[2 * i + ch], "0.5x frame %zu channel %zu is %.9g, the tape holds %.9g",
+                2 * i, ch, double(out[2 * (2 * i) + ch]), double(pcm[2 * i + ch]));
+      const float from = pcm[2 * i + ch];
+      const float to = pcm[2 * ((i + 1) % tape) + ch];
+      const float mid = from + (to - from) * 0.5f;
+      CHECK_MSG(std::fabs(out[2 * (2 * i + 1) + ch] - mid) < 1e-6f,
+                "0.5x frame %zu channel %zu is %.9g, expected %.9g", 2 * i + 1, ch,
+                double(out[2 * (2 * i + 1) + ch]), double(mid));
+    }
+
+  // Reverse at 1.0x: the first frame, then the tape backwards.
+  CHECK(rig.deck().set_speed(twill::TapeDeck::Speed::Normal));
+  CHECK(rig.deck().set_reverse(true));
+  CHECK(pass(out));
+  CHECK_MSG(out.size() == 2 * tape, "reverse wrote %zu samples, expected %zu", out.size(), 2 * tape);
+  for (size_t i = 0; i < tape; ++i) {
+    const size_t at = i == 0 ? 0 : tape - i;
+    for (size_t ch = 0; ch < 2; ++ch)
+      CHECK_MSG(out[2 * i + ch] == pcm[2 * at + ch], "reverse frame %zu channel %zu is %.9g, the tape holds %.9g at frame %zu",
+                i, ch, double(out[2 * i + ch]), double(pcm[2 * at + ch]), at);
+  }
+
+  // The live head moves at the read rate, on the audio thread.
+  const int frames = 4800;  // 400 grid blocks, and far short of a whole tape
+  auto head_moved = [&](bool backwards) {
+    std::vector<float> buf(2 * size_t(frames));
+    const size_t before = rig.deck().playhead();
+    app.engine().render(buf.data(), frames);
+    const size_t after = rig.deck().playhead();
+    return backwards ? (before + tape - after) % tape : (after + tape - before) % tape;
+  };
+  CHECK(rig.deck().set_reverse(false));
+  CHECK(rig.deck().set_speed(twill::TapeDeck::Speed::Normal));
+  CHECK_MSG(head_moved(false) == size_t(frames), "at 1.0x the head moved %zu frames, expected %d",
+            head_moved(false), frames);
+  CHECK(rig.deck().set_speed(twill::TapeDeck::Speed::Double));
+  CHECK_MSG(head_moved(false) == size_t(2 * frames), "at 2.0x the head moved %zu frames, expected %d",
+            head_moved(false), 2 * frames);
+  CHECK(rig.deck().set_speed(twill::TapeDeck::Speed::Half));
+  CHECK_MSG(head_moved(false) == size_t(frames / 2), "at 0.5x the head moved %zu frames, expected %d",
+            head_moved(false), frames / 2);
+  CHECK(rig.deck().set_speed(twill::TapeDeck::Speed::Normal));
+  CHECK(rig.deck().set_reverse(true));
+  CHECK_MSG(head_moved(true) == size_t(frames), "reversed, the head moved back %zu frames, expected %d",
+            head_moved(true), frames);
+
+  // An overdub mixes new input at the tape head, so it is refused at every other read mode.
+  CHECK_MSG(!app.tape_overdub(), "an overdub started while reversed");
+  CHECK(rig.deck().set_reverse(false));
+  CHECK(rig.deck().set_speed(twill::TapeDeck::Speed::Double));
+  CHECK_MSG(!app.tape_overdub(), "an overdub started at 2.0x");
+  CHECK(rig.deck().set_speed(twill::TapeDeck::Speed::Half));
+  CHECK_MSG(!app.tape_overdub(), "an overdub started at 0.5x");
+  CHECK(rig.deck().set_speed(twill::TapeDeck::Speed::Normal));
+  CHECK_MSG(app.tape_overdub(), "an overdub was refused at 1.0x forward: %s", app.message_text().c_str());
+}
+
+void test_tape_block_exit_on_uncommitted_buffer() {
+  TapeRig rig(true);
+  auto& app = rig.app;
+  rig.platform.quits_on_select_start = true;
+  rig.free_track();
+  CHECK_MSG(rig.record_take(2), "the take never closed: %s", app.message_text().c_str());
+
+  // A take the project does not have yet.
+  CHECK_MSG(app.tape_uncommitted(), "a recorded take is not flagged as uncommitted");
+  const char* blocker = app.save_exit_blocker();
+  CHECK_MSG(blocker != nullptr, "exiting with an undropped take is not blocked");
+  CHECK_MSG(blocker && std::string(blocker).find("tape") != std::string::npos,
+            "the blocker does not name the tape: %s", blocker ? blocker : "(none)");
+
+  // Select + Start: the app must refuse, say why, and keep running.
+  CHECK_MSG(rig.step(twill::kSelect | twill::kStart), "the app quit with an undropped take");
+  CHECK_MSG(app.message_text().find("tape") != std::string::npos,
+            "the refusal does not mention the tape: %s", app.message_text().c_str());
+  rig.step(0);  // release the chord
+
+  // Dropping the take is what lifts the block. The song has to be stopped first: a Drop replaces
+  // a track's sound, which is a stopped edit.
+  app.engine().stop();
+  CHECK(rig.run_until([&] { return !app.engine().playing(); }, 100));
+  CHECK_MSG(rig.drop(twill::App::TapeDrop::Sampler), "drop refused: %s", app.message_text().c_str());
+  CHECK_MSG(!app.tape_uncommitted(), "the tape is still uncommitted after a Drop");
+  const char* after = app.save_exit_blocker();
+  CHECK_MSG(after == nullptr || std::string(after).find("tape") == std::string::npos,
+            "the tape still blocks exiting after a Drop: %s", after ? after : "(none)");
+}
+
+void test_tape_drop_targets() {
+  struct Case {
+    twill::App::TapeDrop target;
+    twill::TapeDeck::Source source;
+    twill::TapeDeck::Speed speed;
+    bool reverse;
+  };
+  const Case cases[] = {
+    {twill::App::TapeDrop::Slicer, twill::TapeDeck::Source::MasterPerf, twill::TapeDeck::Speed::Normal, false},
+    {twill::App::TapeDrop::Sampler, twill::TapeDeck::Source::MasterPerf, twill::TapeDeck::Speed::Normal, false},
+    {twill::App::TapeDrop::Clip, twill::TapeDeck::Source::MasterPerf, twill::TapeDeck::Speed::Normal, false},
+    // The one source with a single track behind it: only that track may be muted.
+    {twill::App::TapeDrop::Slicer, twill::TapeDeck::Source::SoloTrack, twill::TapeDeck::Speed::Normal, false},
+    // A Drop carries the read mode: at 0.5x it is twice as long, reversed it plays backwards.
+    {twill::App::TapeDrop::Slicer, twill::TapeDeck::Source::MasterPerf, twill::TapeDeck::Speed::Half, false},
+    {twill::App::TapeDrop::Sampler, twill::TapeDeck::Source::MasterPerf, twill::TapeDeck::Speed::Normal, true},
+  };
+  for (const Case& c : cases) {
+    TapeRig rig(true);
+    auto& app = rig.app;
+    rig.free_track();
+    CHECK_MSG(rig.record_take(2, c.source), "the take never closed: %s", app.message_text().c_str());
+    app.engine().stop();
+    CHECK(rig.run_until([&] { return !app.engine().playing(); }, 100));
+    CHECK(rig.deck().set_speed(c.speed));
+    CHECK(rig.deck().set_reverse(c.reverse));
+
+    const size_t tape = rig.deck().tape_frames();
+    std::vector<float> saved;
+    CHECK(rig.read(saved, true)); if (saved.empty()) return;
+    const float* pcm = saved.data();
+    CHECK(tape > 0);
+    float loudest = 0;
+    for (size_t i = 0; i < 2 * tape; ++i) loudest = std::max(loudest, std::fabs(pcm[i]));
+    CHECK_MSG(loudest > 1e-4f, "the take was silent, so the Drop proves nothing");
+    const std::vector<float> tape_pcm(pcm, pcm + 2 * tape);
+    // Worked out from the song's own tempo, not from anything the deck reports about itself.
+    const uint64_t base = uint64_t(app.tape_frames_for(2));
+    CHECK_MSG(uint64_t(tape) == base, "the tape holds %llu frames, 2 bars are %llu",
+              (unsigned long long)tape, (unsigned long long)base);
+    const uint64_t expected = c.speed == twill::TapeDeck::Speed::Half ? 2 * base
+        : c.speed == twill::TapeDeck::Speed::Double ? base / 2 : base;
+    const std::vector<twill::Track> before = app.project().tracks;
+    std::vector<twill::ClipId> ids;
+    for (const auto& clip : app.project().clips) ids.push_back(clip.id);
+
+    if (c.target == twill::App::TapeDrop::Clip) app.set_track(int(app.project().tracks.size()) - 1);
+    CHECK_MSG(rig.drop(c.target), "drop refused: %s", app.message_text().c_str());
+    uint64_t frames = 0;
+    CHECK(rig.published(frames));
+    CHECK_MSG(frames == expected, "the dropped WAV has %llu frames, expected %llu",
+              (unsigned long long)frames, (unsigned long long)expected);
+
+    // What the Drop wrote is the tape as heard, not the plain forward pass.
+    std::vector<float> dropped;
+    CHECK(rig.published_pcm(dropped));
+    CHECK_MSG(dropped.size() == 2 * size_t(expected), "the dropped WAV holds %zu samples, expected %llu",
+              dropped.size(), (unsigned long long)(2 * expected));
+    int unlike_plain = 0;
+    for (size_t j = 0; j < 512 && 2 * j + 1 < dropped.size(); ++j) {
+      if (c.speed == twill::TapeDeck::Speed::Half && j % 2) continue;  // a midpoint between frames
+      const size_t at = c.reverse ? (j == 0 ? 0 : tape - j)
+                                  : c.speed == twill::TapeDeck::Speed::Half ? j / 2
+                                  : c.speed == twill::TapeDeck::Speed::Double ? 2 * j : j;
+      for (size_t ch = 0; ch < 2; ++ch) {
+        CHECK_MSG(std::fabs(dropped[2 * j + ch] - tape_pcm[2 * at + ch]) < 2e-4f,
+                  "dropped frame %zu channel %zu is %.6f, the tape holds %.6f at frame %zu", j, ch,
+                  double(dropped[2 * j + ch]), double(tape_pcm[2 * at + ch]), at);
+        if (std::fabs(dropped[2 * j + ch] - tape_pcm[2 * j + ch]) > 1e-3f) ++unlike_plain;
+      }
+    }
+    if (c.reverse || c.speed != twill::TapeDeck::Speed::Normal)
+      CHECK_MSG(unlike_plain > 0, "the Drop ignored the read mode: it is the plain forward pass");
+
+    // Exactly one track took the tape's sample.
+    int landed = -1, landed_count = 0;
+    for (size_t i = 0; i < app.project().tracks.size(); ++i)
+      if (app.project().tracks[i].sampler.sample != before[i].sampler.sample) { landed = int(i); ++landed_count; }
+    CHECK_MSG(landed_count == 1 && landed >= 0, "%d tracks took the tape's sample", landed_count);
+    if (landed < 0) continue;
+    const twill::Track& t = app.project().tracks[size_t(landed)];
+    CHECK_MSG(t.instrument == twill::InstrumentType::Sampler, "the target track is not a Sampler");
+    CHECK_MSG(!t.sampler.sample.empty(), "the target track has no sample");
+    CHECK_MSG(t.sampler.mode == (c.target == twill::App::TapeDrop::Slicer ? twill::SamplerMode::Slice
+                                                                         : twill::SamplerMode::Single),
+              "the target track is in mode %d", int(t.sampler.mode));
+    CHECK_MSG(t.sampler.root == 60, "the target track's root is %d", int(t.sampler.root));
+    if (c.target == twill::App::TapeDrop::Slicer)
+      CHECK_MSG(t.sampler.slices == 8, "the Slicer has %d slices", t.sampler.slices);
+
+    // A Solo Track take has one source, and a Drop must stop it doubling the new track.
+    if (c.source == twill::TapeDeck::Source::SoloTrack && c.target != twill::App::TapeDrop::Clip) {
+      CHECK_MSG(app.project().tracks[size_t(app.track())].mute,
+                "the Solo Track source was not muted after the Drop");
+      CHECK_MSG(landed != app.track(), "the Drop landed on its own source track");
+    }
+
+    if (c.target == twill::App::TapeDrop::Clip) {
+      // A Session slot holds notes, so the sound goes on the track and the slot plays it.
+      CHECK_MSG(landed == app.track(), "the Clip landed on track %d, not the current track %d", landed,
+                app.track());
+      const twill::Clip* made = nullptr;
+      for (const auto& clip : app.project().clips)
+        if (std::find(ids.begin(), ids.end(), clip.id) == ids.end()) made = &clip;
+      CHECK_MSG(made != nullptr, "no Session clip was created");
+      if (!made) continue;
+      CHECK_MSG(made->track == app.track(), "the new clip is on track %d", made->track);
+      CHECK_MSG(made->notes.size() == 1, "the new clip has %zu notes", made->notes.size());
+      if (made->notes.size() == 1) {
+        CHECK_MSG(made->notes[0].start == 0, "the note starts at %lld", (long long)made->notes[0].start);
+        CHECK_MSG(made->notes[0].pitch == 60, "the note is pitch %d", int(made->notes[0].pitch));
+        CHECK_MSG(made->notes[0].length == made->length, "the note is %lld ticks, the clip is %lld",
+                  (long long)made->notes[0].length, (long long)made->length);
+      }
+      CHECK_MSG(made->length % rig.bar == 0 && made->length >= rig.bar, "the clip is %lld ticks, not whole bars",
+                (long long)made->length);
+      const double seconds = double(frames) / 48000.0;
+      const double span = double(made->length) / double(twill::kTicksPerQuarter) * 60.0 / app.project().tempo;
+      CHECK_MSG(span + 1e-9 >= seconds, "the clip spans %.3f s, the tape pass is %.3f s", span, seconds);
+      const twill::ClipId id = made->id;
+      CHECK(app.history().undo());
+      CHECK(!app.project().find_clip(id));
+      CHECK(app.project().tracks[size_t(landed)] == before[size_t(landed)]);
+      CHECK(app.history().redo());
+      CHECK(app.project().find_clip(id));
+      CHECK(app.project().tracks[size_t(landed)].instrument == twill::InstrumentType::Sampler);
+    }
+  }
+}
+
+void test_tape_drop_follows_reordered_target() {
+  TapeRig rig(true);
+  auto& app = rig.app;
+  const int target = int(app.project().tracks.size()) - 1;
+  constexpr int moved = 1;
+  const auto target_id = app.project().tracks[size_t(target)].mix_track_id;
+  const auto neighbor_id = app.project().tracks[moved].mix_track_id;
+  const auto neighbor_clip = app.project().tracks[moved].arrangement.front().clip_id;
+  const auto track_before = app.project().tracks[size_t(target)];
+  const auto clip_count = app.project().clips.size();
+
+  CHECK(rig.record_take(1));
+  app.engine().stop();
+  CHECK(rig.run_until([&] { return !app.engine().playing(); }, 100));
+  app.set_track(target);
+  CHECK(app.tape_drop(twill::App::TapeDrop::Clip));
+  CHECK(app.tape_drop_pending());
+  // No callback has granted the read lease yet. Move the selected empty track
+  // into the index previously occupied by a track with authored material.
+  app.history().move_track(target, moved);
+  CHECK(app.project().tracks[moved].mix_track_id == target_id);
+  CHECK(app.project().find_clip(neighbor_clip)->track == moved + 1);
+  CHECK(rig.run_until([&] { return !app.tape_drop_pending(); }, 32));
+  CHECK_MSG(app.project().clips.size() == clip_count + 1, "Drop failed: %s", app.message_text().c_str());
+  if (app.project().clips.size() != clip_count + 1) return;
+  const auto created = app.project().clips.back().id;
+  CHECK(app.project().clips.back().track == moved);
+  CHECK(app.project().tracks[moved].instrument == twill::InstrumentType::Sampler);
+  CHECK(app.project().tracks[moved + 1].mix_track_id == neighbor_id);
+  CHECK(!app.project().tracks[moved + 1].mute);
+  CHECK(!app.tape_uncommitted());
+
+  CHECK(app.history().undo());
+  CHECK(!app.project().find_clip(created) && app.project().tracks[moved] == track_before);
+  CHECK(app.history().undo());
+  CHECK(app.project().tracks[size_t(target)].mix_track_id == target_id);
+  CHECK(app.project().find_clip(neighbor_clip)->track == moved);
+  CHECK(app.history().redo());
+  CHECK(app.history().redo());
+  CHECK(app.project().find_clip(created) && app.project().find_clip(created)->track == moved);
+}
+
+void test_tape_panel_and_screen() {
+  TapeRig rig(true);
+  auto& app = rig.app;
+  rig.free_track();
+  // Session closes a stopped-only panel as soon as playback starts, and the deck records and plays
+  // while the song runs: its panel has to survive that in every view. (A view switch closes any
+  // panel, so the view is chosen before the panel opens.)
+  app.show(twill::App::View::Session);
+  app.open_tape();
+  CHECK_MSG(app.tape_panel(), "the tape panel did not open: %s", app.message_text().c_str());
+  rig.step(0);
+  CHECK_MSG(app.tape_panel(), "the panel closed itself on the first frame");
+
+  // Amber: red-dominant, a mid green and very little blue. Red message text antialiases towards the
+  // paper and keeps far more blue than this, and no track colour is this saturated.
+  auto warm = [&] {
+    int n = 0;
+    for (int y = 0; y < rig.canvas.height(); ++y)
+      for (int x = 0; x < rig.canvas.width(); ++x) {
+        const twill::Color c{rig.canvas.pixels()[size_t(y) * size_t(rig.canvas.width()) + size_t(x)]};
+        if (c.r() > 180 && c.g() >= 115 && c.g() <= 190 && c.b() < 70) ++n;
+      }
+    return n;
+  };
+
+  CHECK_MSG(rig.record_take(2), "the take never closed: %s", app.message_text().c_str());
+  rig.step(0);
+  CHECK_MSG(app.tape_panel(), "the Session view closed the tape panel during playback");
+  const int before = warm();
+
+  // An overdub puts the live layer on screen, over the recorded tape.
+  CHECK_MSG(app.tape_overdub(), "overdub refused: %s", app.message_text().c_str());
+  CHECK(rig.run_until([&] { return rig.deck().live_active(); }, 400));
+  rig.step(0);
+  const int during = warm();
+  CHECK_MSG(during > before, "the live overdub layer was not drawn: %d warm pixels, %d before", during, before);
+  // ...and Undo takes it off again.
+  CHECK_MSG(app.tape_undo(), "undo refused: %s", app.message_text().c_str());
+  CHECK(rig.run_until([&] { return !rig.deck().live_active(); }, 400));
+  rig.step(0);
+  CHECK_MSG(warm() < during, "the live layer is still drawn after Undo: %d warm pixels, %d during",
+            warm(), during);
+
+  app.engine().stop();
+  CHECK(rig.run_until([&] { return !app.engine().playing(); }, 100));
+
+  // The composite row is the panel's last, so Up wraps to it from the top. Five switches from the
+  // default Slicer must land on Sampler, and A must drop.
+  rig.step(twill::kUp); rig.step(0);
+  rig.step(twill::kRight); rig.step(0);  // Slicer -> Sampler
+  rig.step(twill::kRight); rig.step(0);  // Sampler -> Clip
+  rig.step(twill::kLeft); rig.step(0);   // Clip -> Sampler
+  rig.step(twill::kLeft); rig.step(0);   // Sampler -> Slicer
+  rig.step(twill::kRight); rig.step(0);  // Slicer -> Sampler
+  const std::vector<twill::Track> tracks = app.project().tracks;
+  rig.step(twill::kA); rig.step(0);
+  int landed = -1;
+  for (size_t i = 0; i < app.project().tracks.size(); ++i)
+    if (app.project().tracks[i].sampler.sample != tracks[i].sampler.sample) landed = int(i);
+  CHECK_MSG(landed >= 0, "A on the composite row did not drop: %s", app.message_text().c_str());
+  if (landed >= 0)
+    CHECK_MSG(app.project().tracks[size_t(landed)].sampler.mode == twill::SamplerMode::Single,
+              "five switches from the default left the row on mode %d, expected Sampler",
+              int(app.project().tracks[size_t(landed)].sampler.mode));
+  CHECK_MSG(!app.tape_panel(), "the panel stayed open after a Drop");
+}
 
 void test_ui_quick_drum_steps() {
   using namespace twill;
@@ -6717,6 +7556,14 @@ int main(int argc, char** argv) {
       {"plugin_moves_with_its_track", test_plugin_moves_with_its_track},
       {"ui_plugin_screen", test_ui_plugin_screen},
 #endif
+      {"Bounce_ExactLengthAndDualMapping", test_bounce_exact_length_and_dual_mapping},
+      {"Bounce_MenuRowSwitchesAndExecutes", test_bounce_menu_row_switches_and_executes},
+      {"Tape_QuantizedArmAndOverdubUndo", test_tape_quantized_arm_and_overdub_undo},
+      {"Tape_VarispeedAndReverse", test_tape_varispeed_and_reverse},
+      {"Tape_BlockExitOnUncommittedBuffer", test_tape_block_exit_on_uncommitted_buffer},
+      {"Tape_DropTargets", test_tape_drop_targets},
+      {"Tape_DropFollowsReorderedTarget", test_tape_drop_follows_reordered_target},
+      {"Tape_PanelAndScreen", test_tape_panel_and_screen},
   };
   int run = 0;
   for (const TestCase& t : tests) {

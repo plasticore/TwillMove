@@ -357,6 +357,12 @@ std::vector<InstrumentView::Row> InstrumentView::rows() {
       music.value = [] { return std::string("Pre-master"); };
       music.press = [&app, track] { app.open_music_capture(track, -1); };
       out.push_back(music);
+      // The tape resampler, beside the internal record entry it is reached from.
+      Row tape;
+      tape.label = "Tape";
+      tape.value = [] { return std::string("Resampler"); };
+      tape.press = [&app] { app.open_tape(); };
+      out.push_back(tape);
       for (ParamId id : {kParamRootNote, kParamFineTune, kParamSampleStart, kParamSampleEnd, kParamLoopMode})
         out.push_back(param_row(id));
       if (t.sampler.loop != LoopMode::Off) {
@@ -404,6 +410,11 @@ std::vector<InstrumentView::Row> InstrumentView::rows() {
       music.value = [] { return std::string("Pre-master"); };
       music.press = [&app, track, k] { app.open_music_capture(track, k); };
       out.push_back(music);
+      Row tape;
+      tape.label = "Tape";
+      tape.value = [] { return std::string("Resampler"); };
+      tape.press = [&app] { app.open_tape(); };
+      out.push_back(tape);
       struct SlotField {
         const char* label;
         float KitSlot::*member;

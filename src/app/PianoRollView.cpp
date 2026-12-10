@@ -546,6 +546,8 @@ void PianoRollView::open_clip_settings() {
                     }});
   fields.push_back({"Editor mode", [this] { return std::string(step_mode_ ? "Step Sequencer" : "Piano Roll"); },
                     nullptr, [this] { app_.close_inspector(); set_step_mode(!step_mode_); }});
+  // Bounce renders this clip alone; an empty clip has nothing to render.
+  if (!live && !app.mix_transport_busy() && !clip->notes.empty()) app.add_bounce_field(fields, cid, app.track());
   if (!live) fields.push_back({"Scale setup", [&app] {
       const auto& p = app.project();
       return std::string(key_name(p.key)) + " " + scale_name(p.scale) + (p.scale_lock ? " / Lock" : "");

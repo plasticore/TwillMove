@@ -18,6 +18,13 @@ constexpr uint32_t kPerformanceChordButtons = kY | kB | kA;
 constexpr uint8_t kPadVelocity = 100;
 constexpr Tick kCaptureGrid = kTicksPerQuarter / 4;
 static_assert(kPads.size() == Engine::kPerformanceInputCount, "Each pad needs an independent live owner");
+constexpr int kSliceBankSize = int(kPads.size());
+
+bool is_slicer(const Track& t) {
+  return t.instrument == InstrumentType::Sampler && t.sampler.mode == SamplerMode::Slice;
+}
+int last_slice_bank(int slices) { return (std::max(1, slices) - 1) / kSliceBankSize; }
+int first_slice(int bank, int slices) { return std::min(bank, last_slice_bank(slices)) * kSliceBankSize; }
 
 // Nearest cyclic grid onset; a downbeat anticipated by a few ticks records at zero, not at the
 // previous sixteenth. The final interval can be shorter than a grid unit. All gates stay in-clip.
@@ -44,9 +51,24 @@ int App::performance_track() const {
   return track >= 0 && project_.tracks[size_t(track)].session_reset == performance_.track_reset ? track : -1;
 }
 
+int App::performance_slice_count(const Track& t) const {
+  const auto found = samples_.find(sample_key(t.sampler.sample));
+  if (found == samples_.end() || !found->second || found->second->frames < 2) return 0;
+  const auto& sm = t.sampler;
+  const int count = sm.slice_transients ? int(transient_slices(*found->second, sm.start, sm.end, sm.slices).size()) - 1
+                                        : sm.slices;
+  return std::max(0, std::min(count, 128 - sm.root));
+}
+
 uint8_t App::performance_pitch(int track, size_t i) const {
-  if (is_kit(project_.tracks[size_t(track)]))
+  const Track& t = project_.tracks[size_t(track)];
+  if (is_kit(t))
     return uint8_t(kKitFirstNote + performance_.kit_bank * int(kPads.size()) + int(i));
+  // A Slicer addresses its slices chromatically by note. Eight-slice bounces land directly on
+  // pads 1–8; older/larger slicers still reach all their slices with R1+Up/Down.
+  if (is_slicer(t))
+    return uint8_t(std::clamp(t.sampler.root + first_slice(performance_.slice_bank, performance_slice_count(t)) +
+                              int(i), 0, 127));
   // Scale degrees, not chromatic semitones passed through Scale Lock (which would duplicate pads).
   return uint8_t(project_.scale_context().degree_pitch(performance_.octave_reference, int(i)));
 }
@@ -55,6 +77,7 @@ bool App::set_performance_focus(SessionSlotKey key) {
   if (!focus_session_slot(key)) return false;
   const int track = session_grid_.track_index(project_, session_column_);
   if (track < 0) return false;
+  if (performance_.focus.track != key.track) performance_.slice_bank = 0;
   if (performance_open()) {
     const auto old = performance_.focus;
     if (old.track != key.track) release_performance(true);
@@ -123,6 +146,7 @@ void App::open_performance(SessionSlotKey key) {
   }
   history_.end_gesture();
   performance_.control = false;
+  performance_.slice_bank = 0;
   performance_.inhibited_buttons = 0;
   performance_.launch_press = {};
   performance_.stop_generation = engine_->stop_generation();
@@ -338,11 +362,18 @@ void App::handle_performance(const InputState& state, uint64_t now) {
     return;
   }
 
+  const Track& focus = project_.tracks[size_t(track)];
+  const bool slicer = is_slicer(focus);
+  const int slices = slicer ? performance_slice_count(focus) : 0;
   if (in.held(kR) && pressed(kUp | kDown)) {
     const int octaves = int(pressed(kUp)) - int(pressed(kDown));
     performance_.inhibited_buttons |= in.raw() & (kUp | kDown);
-    if (is_kit(project_.tracks[size_t(track)]))
+    if (is_kit(focus))
       performance_.kit_bank = std::clamp(performance_.kit_bank + octaves, 0, 1);
+    else if (slicer) {
+      const int bank = std::min(performance_.slice_bank, last_slice_bank(slices));
+      performance_.slice_bank = std::clamp(bank + octaves, 0, last_slice_bank(slices));
+    }
     else
       // Even B minor pentatonic still has eight distinct legal pitches at both ends.
       performance_.octave_reference = std::clamp(performance_.octave_reference + octaves * 12, 0, 96);
@@ -355,10 +386,12 @@ void App::handle_performance(const InputState& state, uint64_t now) {
     return;
   }
   const auto mix_target = mix_input_target(track);
+  const int slice_start = first_slice(performance_.slice_bank, slices);
   for (size_t i = 0; i < kPads.size(); ++i) {
     auto& pad = performance_.pads[i];
     if (pad.down || !pressed(kPads[i].button)) continue;
-    const uint8_t pitch = performance_pitch(track, i);
+    if (slicer && slice_start + int(i) >= slices) continue;
+    const uint8_t pitch = slicer ? uint8_t(focus.sampler.root + slice_start + int(i)) : performance_pitch(track, i);
     const bool arp_input = arp_matches_input(performance_.focus);
     if (!engine_->live_input(Engine::kPerformanceInputStart + i, track, pitch, kPadVelocity,
                              performance_.focus, arp_input ? arp_.clip : 0, mix_target)) {
@@ -378,7 +411,11 @@ void App::draw_performance(Canvas& c) {
   using FF = FontFace;
   const int track = performance_track();
   if (track < 0) { c.fill(content_, theme_.header); return; }
-  const bool kit = is_kit(project_.tracks[size_t(track)]);
+  const Track& focus = project_.tracks[size_t(track)];
+  const bool kit = is_kit(focus);
+  const bool slice = is_slicer(focus);
+  const int slices = slice ? performance_slice_count(focus) : 0;
+  const int slice_start = first_slice(performance_.slice_bank, slices);
   const auto& th = theme_;
   const auto& title = Font::get(FF::CondensedBold, u(17));
   const auto& body = Font::get(FF::CondensedSemiBold, u(12));
@@ -403,6 +440,9 @@ void App::draw_performance(Canvas& c) {
   }
   c.text(body, x, y + u(37), target.c_str(), performance_.armed ? th.cursor : th.text);
   const std::string layout = kit ? (performance_.kit_bank ? "KIT: PADS 9-16" : "KIT: PADS 1-8")
+      : slice ? (slices ? "SLICER: SLICES " + std::to_string(slice_start + 1) + "-" +
+                          std::to_string(std::min(slice_start + kSliceBankSize, slices)) + " / " + std::to_string(slices)
+                        : std::string("SLICER: NO PLAYABLE SLICES"))
       : std::string(key_name(project_.key)) + " " + scale_name(project_.scale) +
         " / OCT " + std::to_string(performance_.octave_reference / 12 - 1);
   const auto arp_hint = arp_matches_input(performance_.focus)
@@ -421,17 +461,23 @@ void App::draw_performance(Canvas& c) {
     const Rect cell{x + col * width / 4, top + row * height / 2,
                     (col + 1) * width / 4 - col * width / 4 - gap, height / 2 - gap};
     const auto& held = performance_.pads[i];
-    const int pitch = held.down ? held.pitch : performance_pitch(track, i);
-    const Color ink = held.down ? th.chip_active_text : th.text;
+    const bool enabled = !slice || slice_start + int(i) < slices;
+    const int pitch = held.down ? held.pitch
+                    : slice ? focus.sampler.root + slice_start + int(i) : performance_pitch(track, i);
+    const Color ink = held.down ? th.chip_active_text : enabled ? th.text : th.text_secondary;
     c.fill(cell, held.down ? th.chip_active : th.chip);
     const std::string key = std::to_string(i + 1) + "  " + kPads[i].name;
-    const std::string note = kit ? std::string("PAD ") + std::to_string(pitch - kKitFirstNote + 1) : pitch_name(pitch);
+    const std::string note = kit ? std::string("PAD ") + std::to_string(pitch - kKitFirstNote + 1)
+                                 : slice ? (held.down || enabled ? "SLICE " + std::to_string(pitch - focus.sampler.root + 1) : "--")
+                                         : pitch_name(pitch);
     c.text(body, cell.x + gap, body.baseline_in(cell.y, cell.h / 2), key.c_str(), ink);
     c.text(padtext, cell.x + gap, padtext.baseline_in(cell.y + cell.h / 2, cell.h / 2), note.c_str(), ink);
   }
-  c.text(body, x, bottom + u(15), kit ? "R1+UP/DOWN: KIT BANK     L1+A: REC ARM"
-                      : arp_matches_input(performance_.focus) ? "R1+UP/DOWN: OCTAVE     L1+A: ARM ARP TAKE"
-                      : "R1+UP/DOWN: OCTAVE     L1+A: REC ARM", th.text);
+  const std::string controls = std::string(kit ? "R1+UP/DOWN: KIT BANK     "
+                                         : slice ? (slices > kSliceBankSize ? "R1+UP/DOWN: SLICE BANK     " : "")
+                                                 : "R1+UP/DOWN: OCTAVE     ") +
+      (arp_matches_input(performance_.focus) ? "L1+A: ARM ARP TAKE" : "L1+A: REC ARM");
+  c.text(body, x, bottom + u(15), controls.c_str(), th.text);
   c.text(body, x, bottom + u(31), view_ == View::Arrangement ? "L1+B: CONTROL     L1+Y: BACK TO ARRANGE"
                                                            : "L1+B: CONTROL     L1+Y: BROWSE", th.text);
   c.text(body, x, bottom + u(47), "L1 TAP: LAUNCH TARGET     R1+START: STOP ALL", th.text_secondary);

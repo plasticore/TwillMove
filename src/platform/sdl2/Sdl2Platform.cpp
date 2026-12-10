@@ -700,6 +700,7 @@ void Sdl2Platform::poll_input(InputState& out) {
   // the primary pad. Feed the app one absent frame even if a replacement was already waiting.
   read_sticks(out, previous_sticks != stick_instance_ || stick_remapped);
   out.quit_requested = quit_;
+  quit_ = false;  // an App guard may decline this request; a later quit needs a new event
   out.pointer.swap(pointer_);
   pointer_.clear();
 }

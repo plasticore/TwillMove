@@ -36,6 +36,7 @@ struct Theme {
   Color note_edge = Color::rgb(0x1F3A7D);
   Color cursor = Color::rgb(0xC8423A);     // messages, rubber-band selection
   Color warning = Color::rgb(0xC4501A);    // e.g. "Voices full"
+  Color tape_live = Color::rgb(0xD9861A);  // the tape's live overdub layer, over the recorded one
   Color playhead = Color::rgb(0x151412).with_alpha(18);
   Color playhead_line = Color::rgb(0x151412);
 
@@ -89,6 +90,7 @@ struct Theme {
     t.note_edge = Color::rgb(0x6F8ED6);
     t.cursor = Color::rgb(0xF0726A);
     t.warning = Color::rgb(0xFF8B4F);
+    t.tape_live = Color::rgb(0xF0A63C);
     t.playhead = Color::rgb(0xECEBE7).with_alpha(18);
     t.playhead_line = Color::rgb(0xECEBE7);
     t.chip = Color::rgb(0x2A2A2E);

@@ -2,6 +2,7 @@
 // activation on the control thread. Normal projects still use their original save/load path.
 #include "app/App.h"
 #include "app/AppPortable.h"
+#include "app/CaptureFile.h"
 #include "model/ProjectFile.h"
 
 #include <algorithm>
@@ -220,6 +221,46 @@ std::shared_ptr<const SampleData> App::pick_sample_source(const std::string& pat
   return found->second;
 }
 
+bool App::publish_rendered_sample(const std::vector<uint8_t>& wav, const std::string& base,
+                                  std::string& logical, std::string& path, std::string& error,
+                                  uint64_t extra_resident_bytes) {
+  // Prepare the exact bytes and PCM before making the WAV visible. Ordinary refusal leaves no
+  // orphan export, cache entry or portable import, even when decoding or budgeting fails.
+  const bool portable = !portable_->leaf.empty();
+  PortableAudioInfo info;
+  if (!portable_inspect_audio(wav, info, error)) return false;
+  if (info.rate != kCaptureFileRate || info.channels != 2 || info.frames > kCaptureFileMaxFrames)
+    return fail(error, "Rendered sample must be stereo at 48 kHz and no longer than 30 seconds");
+  const auto token = token_for(wav, info);
+  Audio sample;
+  if (portable) {
+    const auto known = samples_.find(scope_prefix() + token);
+    if (known != samples_.end()) sample = known->second;
+  }
+  if (!sample) {
+    // The source WAV, both float buffers in decode_sample, then its retained 16-bit PCM.
+    const auto bytes = wav.size() + info.frames * info.channels * sizeof(float) * 2 + info.pcm_bytes + (1u << 20);
+    if (!capture_has_memory(bytes + extra_resident_bytes) ||
+        (portable && info.pcm_bytes > pcm_room(p_.sample_budget(), loaded_sample_bytes())))
+      return fail(error, "Not enough sample memory for this take");
+    sample = decode_checked(wav, token, info, error);
+    if (!sample) return false;
+  }
+  // A digest suffix prevents a different take from reusing a missing old path (or its cached PCM).
+  // Like ordinary recordings, repeated names still use the writer's create-only increment.
+  const auto result = publish_recorded_wav(p_.portable_root_fd(), base.substr(0, 31) + " " + token.substr(7, 16),
+                                           wav, path, error);
+  if (result != CapturePublish::Saved) {
+    if (result == CapturePublish::Uncertain && !path.empty()) error += " (" + path + ")";
+    return false;
+  }
+  logical = portable ? token : path;
+  samples_.emplace(sample_key(logical), std::move(sample));
+  sample_errors_.erase(logical);
+  if (portable && !portable_->origins.count(logical)) portable_->imports[logical] = path;
+  return true;
+}
+
 std::string App::portable_project_name() const { return portable_->leaf; }
 bool App::portable_busy() const { return bool(portable_->job); }
 
@@ -262,6 +303,10 @@ bool App::begin_portable_save(const std::string& leaf, bool copy, bool exit_afte
 bool App::save_portable_copy(const std::string& leaf) { return begin_portable_save(leaf, true); }
 
 bool App::open_portable_project(const std::string& leaf, bool previous) {
+  if (tape_uncommitted() || tape_drop_pending()) {
+    message("Drop or close the tape before switching projects", 5);
+    return false;
+  }
   if (portable_busy()) { message("A portable operation is still running"); return false; }
   if (p_.portable_root_fd() < 0 || !portable_leaf(leaf)) { message("Portable project unavailable"); return false; }
   auto j = std::make_shared<AppPortableJob>();
@@ -299,6 +344,7 @@ void App::accept_portable_open(const std::shared_ptr<AppPortableJob>& j) {
       j->captured_song != song_bytes() || j->new_pcm > pcm_room(p_.sample_budget(), loaded_sample_bytes())) {
     show_notice("Open cancelled", "The active project or available memory changed. Your current song was kept."); return;
   }
+  if (!tape_close_for_project()) return;
   close_inspector();
   replace_project(std::move(j->project), j->layout, j.get());
   portable_->saved_song = song_bytes();
@@ -347,7 +393,9 @@ void App::pump_portable() {
   // names to verified objects; future edits are not marked saved by this older capture.
   const bool dirty = portable_->saved_song != song_bytes();
   if (j->exit_after_save) {
-    if (dirty) {
+    if (tape_uncommitted() || tape_drop_pending()) {
+      show_notice("Still editing", "The earlier version was saved. Drop or close the tape before exiting.");
+    } else if (dirty) {
       show_notice("Still editing", "The earlier version was saved. Retry save and exit to keep the newer edits.");
     } else {
       engine_->stop();

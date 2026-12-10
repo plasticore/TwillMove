@@ -164,6 +164,7 @@ std::string App::audio_buffer_text() const {
 
 void App::stop() {
   close_performance_macro();
+  if (tape_input_open_) { p_.capture_close(); tape_input_open_ = false; }
   shutdown_capture();
   cancel_portable_open();
   finish_portable();  // a requested save isn't abandoned on shutdown
@@ -978,12 +979,19 @@ bool App::has_unsaved_changes() {
 }
 
 bool App::confirm_discard(const char* what) {
+  if (tape_uncommitted() || tape_drop_pending()) {
+    message("Drop or close the tape before switching projects", 5);
+    return false;
+  }
   if (!has_unsaved_changes()) return true;
   return confirm_twice(what, std::string("Unsaved changes: press A again to ") + what);
 }
 
 void App::ask_quit() {
-  // Nothing is lost by quitting (the song is autosaved), but a stray A shouldn't stop the music.
+  if (tape_uncommitted() || tape_drop_pending()) {
+    message("Drop or close the tape before exiting.", 5);
+    return;
+  }
   if (confirm_twice("quit", "Press A again to quit")) quit_ = true;
 }
 
@@ -997,6 +1005,8 @@ const char* App::save_exit_blocker() const {
       return "Keep or discard the input take before exiting.";
   }
   if (arp_.take) return "Commit or discard the ARP take before exiting.";
+  if (tape_drop_pending()) return "Wait for the tape Drop before exiting.";
+  if (tape_uncommitted()) return "Drop or close the tape before exiting.";
   if (name_edit_ && (name_portable_ || name_sound_)) return "Finish or cancel the named save before exiting.";
   return nullptr;
 }
@@ -1168,12 +1178,14 @@ bool App::load_project_file(const std::string& name) {
     return false;
   }
   if (uses_portable_assets(p)) { show_notice("Project not opened", "Detached asset references require Open portable."); return false; }
+  if (!tape_close_for_project()) return false;
   replace_project(std::move(p), saved);
   portable_source_supported(bytes, portable_->import_block);
   return true;
 }
 
 void App::new_project() {
+  if (!tape_close_for_project()) return;
   Project p;
   p.name = auto_names_ ? fresh_song_name() : "Untitled";
   p.loop = false;
@@ -1197,8 +1209,14 @@ void App::new_project() {
 
 std::vector<float> App::render_offline(const Project& song, bool master) {
   // Offline, on a separate engine: the whole song once, plus a few seconds for tails.
-  if (!valid_mix_routing(song) || !valid_insert_fx(song)) { message("Render rejected: invalid mixer settings"); return {}; }
   const Tick end = std::max<Tick>(song.bar_ticks(), song.song_end());
+  const double seconds = end / double(kTicksPerQuarter) * 60.0 / song.tempo + 3.0;
+  return render_offline_frames(song, master, int(seconds * Engine::kSampleRate));
+}
+
+std::vector<float> App::render_offline_frames(const Project& song, bool master, int frames, int bounce_source) {
+  if (!valid_mix_routing(song) || !valid_insert_fx(song)) { message("Render rejected: invalid mixer settings"); return {}; }
+  if (frames <= 0) return {};
   Project p = song;
   p.loop = false;
   // Its presets loaded first: the render doesn't wait for the background.
@@ -1228,7 +1246,7 @@ std::vector<float> App::render_offline(const Project& song, bool master) {
 #endif
   Engine e(std::max(16, p_.max_voices()));
   e.set_master_bypass(!master);
-  if (!e.submit(build_snapshot(p, p_.max_tracks(), 1, [this](const std::string& path) { return load_sample(path).get(); },
+  auto snapshot = build_snapshot(p, p_.max_tracks(), 1, [this](const std::string& path) { return load_sample(path).get(); },
                                  [this](const std::string& path) { return load_multisample(path); }
 #if TWILL_PLUGINS
                                  , [&offline](const Track& t) -> PluginInstance* {
@@ -1236,14 +1254,15 @@ std::vector<float> App::render_offline(const Project& song, bool master) {
                                    return it == offline.end() ? nullptr : it->second.get();
                                  }
 #endif
-                                 ))) {
+                                 );
+  if (bounce_source >= 0)
+    if (const char* why = bounce_render_problem(*snapshot, bounce_source)) { message(why, 4); return {}; }
+  if (!e.submit(std::move(snapshot))) {
     message("Render rejected: mix snapshot not accepted");
     return {};
   }
   e.locate(0);
   e.play();
-  const double seconds = end / double(kTicksPerQuarter) * 60.0 / p.tempo + 3.0;
-  const int frames = int(seconds * Engine::kSampleRate);
   std::vector<float> out(size_t(frames) * 2);
   for (int pos = 0; pos < frames; pos += 256) e.render(&out[size_t(pos) * 2], std::min(256, frames - pos));
   return out;
@@ -2184,6 +2203,10 @@ void App::autosave(bool force) {
 
 bool App::frame(const InputState& state, Canvas& canvas) {
   const uint64_t now = p_.micros();
+  // The tape's device input and its buffers are the frame's own housekeeping: neither waits on,
+  // nor is waited for by, anything below.
+  pump_tape_input();
+  tape_reclaim();
   // Detect the complete raw chord above every input owner. A Performance Select
   // press alone may already have requested neutral, suppressing InputTracker edges.
   const bool saving_for_exit = portable_->job && portable_->job->exit_after_save;
@@ -2302,7 +2325,10 @@ bool App::frame(const InputState& state, Canvas& canvas) {
         invalidate_all();
       }
     } else if (!entered_session && !input_.held(kSelect) && !input_.held(kMenu)) {
-      if (view_ == View::Arrangement && session_prototype_ && !name_edit_ && !inspector_open() &&
+      // The tape panel owns the buttons in every view: the deck records and plays while the song
+      // runs, so a view's "close a stopped-only panel once playback starts" rule must not reach it.
+      if (tape_panel()) handle_inspector();
+      else if (view_ == View::Arrangement && session_prototype_ && !name_edit_ && !inspector_open() &&
           input_.raw() == (kL | kY) && input_.pressed(kY)) {
         open_arrangement_performance();
       } else if (view_ == View::Session) {
@@ -2377,6 +2403,12 @@ bool App::frame(const InputState& state, Canvas& canvas) {
   }
   update_arp();
   handle_midi(state.input_discontinuity || state.quit_requested, exit_owns_input);
+  // All quit sources converge here: window manager, quit menu, and portable Save/Discard.
+  if (quit_ && (tape_uncommitted() || tape_drop_pending())) {
+    quit_ = false;
+    portable_->allow_quit = false;
+    message("Drop or close the tape before exiting.", 5);
+  }
   if (quit_ && !portable_->allow_quit) {
     if (portable_busy()) {
       quit_ = false; message("Portable operation in progress. Quit again when it finishes.", 4);
@@ -2501,7 +2533,8 @@ void App::do_quit_item() {
   } else if (what == QuitItem::Quit) {
     quit_ = true;
   } else {
-    if ((capture_ && capture_->take) || capture_saving() || instrument_->recorder_open()) {
+    if ((capture_ && capture_->take) || capture_saving() || instrument_->recorder_open() ||
+        tape_uncommitted() || tape_drop_pending()) {
       message("Finish or discard the recording before sleeping", 4);
       return;
     }
@@ -2650,6 +2683,7 @@ void App::draw(Canvas& c) {
         }
         else mixer_->draw(c);
         if (music_capture_panel()) draw_music_capture(c);
+        if (tape_panel()) draw_tape(c);
         if (inspector_open()) draw_inspector(c);
         if (name_edit_) draw_name_edit(c);
         if (notice_open()) draw_notice(c);

@@ -18,6 +18,7 @@
 
 #include "audio/MusicCapture.h"
 #include "audio/SpscQueue.h"
+#include "audio/TapeDeck.h"
 #include "engine/Effects.h"
 #include "engine/GroupMixer.h"
 #include "engine/PlaitsVoice.h"
@@ -127,6 +128,8 @@ class Engine {
   bool submit(std::unique_ptr<Snapshot> snapshot);
   void collect_garbage();                            // frees snapshots the audio thread let go of
   void play();
+  // UI thread only. The audio thread may not have consumed the queued Arrangement Play yet.
+  bool play_start_pending() const { return callbacks() < play_checked_after_; }
   uint64_t request_session(SessionRequest request);  // 0 means queue refused
   SongState song_state() const;                      // coherent, pointer-free transport feedback
   void stop_song();                                  // ordered, reliable; never stops an ordinary Session
@@ -216,6 +219,11 @@ class Engine {
   }
   bool release_music_capture(uint64_t take, bool discard = false) { return music_capture_->release(take, discard); }
   std::shared_ptr<MusicCapture> music_capture_reader() const { return music_capture_; }
+  // The tape deck: a fixed-length main buffer and its undo snapshot, handed over by the control
+  // thread and played or recorded by the callback. Closed, it writes nothing and adds nothing.
+  TapeDeck& tape() { return tape_; }
+  // Samples rendered since the engine started, as of the last audio callback.
+  uint64_t frames() const { return clock_frames_.load(std::memory_order_relaxed); }
   // A note played live (a MIDI keyboard): velocity 0 releases it. On MIDI Out tracks it goes
   // straight out.
   void live_note(int track, uint8_t pitch, uint8_t velocity, MixInputTarget mix = {});
@@ -562,6 +570,7 @@ class Engine {
   std::array<std::atomic<uint64_t>, kLiveKeys> urgent_off_{};
   std::atomic<bool> have_urgent_off_{false};
   uint64_t command_sequence_ = 0;  // UI producer only
+  uint64_t play_checked_after_ = 0;  // UI producer only; see the callbacks() completion fence
   SpscQueue<MidiEvent, 1024> midi_out_;
   std::atomic<bool> playing_{false};
   std::atomic<uint64_t> stop_generation_{0};
@@ -758,6 +767,8 @@ class Engine {
   uint32_t rng_ = 0x2545F491;  // for note probability; fixed seed so renders repeat exactly
   std::unique_ptr<Effects> effects_;
   std::shared_ptr<MusicCapture> music_capture_;
+  TapeDeck tape_;
+  std::atomic<uint64_t> clock_frames_{0};
   void capture_boundary(bool frames);
   void loop_capture_clock(bool scheduled, double tps);
   bool audition_blocks_capture();

@@ -249,7 +249,11 @@ class App {
   void ask_quit();  // the main menu's Quit Twill: on a second press
   void message(const std::string& text, int seconds = 2);  // shown briefly in the hint bar
   const std::string& message_text() const { return message_; }  // the last, for tests
+  // Why Select + Start would refuse to exit right now, or null when nothing is in the way.
+  const char* save_exit_blocker() const;  // a pure query; exposed for the regression suite
   bool performance_macro_open() const { return perf_macro_.open; }
+  // The pitch pad `pad` plays on `track` now: a kit slot, a Slicer slice, or a scale degree.
+  uint8_t performance_pad_pitch(int track, size_t pad) const { return performance_pitch(track, pad); }
   bool audio_ok() const { return audio_ok_; }
   static constexpr const char* kNoSoundMessage = "No sound: the audio device didn't open (see log.txt)";
   // Adds the project file actions (save, load, new, render) to a settings panel's fields.
@@ -286,6 +290,42 @@ class App {
   // is the full Arrangement mix.
   int render_stems(bool* complete = nullptr);
   std::vector<float> render_offline(const Project& song, bool master);  // the song's length + 3 s
+  // Bounce: one Clip rendered alone for its exact bar length, published as a WAV beside the
+  // project's samples, then loaded on an audible empty track as a Slicer or a melodic Sampler.
+  // Stop before bouncing. The source is muted and the target's pads open in one undoable edit.
+  void add_bounce_field(std::vector<InspectorField>& fields, ClipId clip, int source, SessionSlotKey slot = {});
+  bool bounce_clip(int source, ClipId clip, bool to_sampler);
+  // The exact frame count of `ticks` at this song's tempo: one rounding, from the tick count.
+  static int bounce_frames(const Project& project, Tick ticks);
+  // The tape deck: a fixed-length main buffer and its undo snapshot, allocated here once and handed
+  // to the engine, which plays or records it. A closed tape changes nothing about the signal path.
+  bool tape_open();     // allocates both buffers and hands them over
+  bool tape_close();    // asks the engine to let go; tape_reclaim() frees them
+  bool tape_arm();      // Empty -> Armed: records from the next bar head
+  bool tape_overdub();  // Playing -> snapshot, then mix new input for one pass
+  bool tape_undo();     // back to the snapshot before the last overdub
+  bool tape_cancel();   // Armed -> Empty
+  void tape_reclaim();  // frees the buffers once the engine has published that it let go
+  void pump_tape_input();  // device input -> the deck's lock-free mailbox
+  int tape_frames_for(int bars) const;  // exact frames of `bars` bars at this tempo
+  int tape_bars() const { return tape_bars_; }
+  TapeDeck::Source tape_source() const { return tape_source_; }
+  void set_tape_bars(int bars) { tape_bars_ = bars; }
+  void set_tape_source(TapeDeck::Source source) { tape_source_ = source; }
+  // Varispeed and reverse are read modes: they change what the tape plays, never what it records.
+  bool tape_set_speed(TapeDeck::Speed speed);
+  bool tape_set_reverse(bool reverse);
+  // The tape panel, opened from the existing internal-record entry beside "Record music".
+  void open_tape();
+  bool tape_panel() const;
+  // The tape's unified exit: one pass of the tape exactly as it is heard now (speed and direction
+  // included), published as a WAV beside the project's samples, then loaded as a Slicer or a
+  // melodic Sampler on the first empty track, or as a Session Clip on the current track.
+  enum class TapeDrop : uint8_t { Slicer = 0, Sampler, Clip };
+  bool tape_drop(TapeDrop target);  // queues a stable PCM read; completion happens in frame()
+  bool tape_drop_pending() const { return tape_drop_token_ != 0; }
+  // True while the tape holds a take the project does not have: exiting would lose it.
+  bool tape_uncommitted() const;
   bool has_unsaved_changes();  // compared with its file in projects/ (true if it has none)
 
   // Samples, by path (relative to the data folder unless absolute), loaded once and kept while the
@@ -414,6 +454,44 @@ class App {
   void pump_capture_preview();
   void preview_music_capture();
   bool capture_has_memory(uint64_t bytes) const;
+  // Bounce's own state: which target the composite row shows, and where a bounce may land.
+  bool bounce_to_sampler_ = false;
+  // The tape's settings and its two buffers. The buffers live here until the engine has adopted
+  // them, and come back here only after it has published that it let go.
+  int tape_bars_ = 4;
+  TapeDeck::Source tape_source_ = TapeDeck::Source::MasterPerf;
+  std::unique_ptr<float[]> tape_main_, tape_undo_;
+  std::vector<float> tape_input_, tape_push_;  // device input, and its stereo downmix
+  bool tape_input_open_ = false, tape_closing_ = false;
+  int tape_input_channels_ = 1;
+  TapeDrop tape_drop_ = TapeDrop::Slicer;   // which target the composite row shows
+  bool tape_committed_ = true;  // cleared as soon as any take-changing command is accepted
+  bool tape_arm_pending_ = false, tape_input_lost_ = false, tape_solo_degraded_ = false;
+  uint64_t tape_saved_version_ = 0;
+  uint64_t tape_project_ = 0, tape_solo_id_ = 0, tape_solo_reset_ = 0;
+  float tape_open_tempo_ = 0;
+  Tick tape_open_bar_ = 0;
+  uint64_t tape_drop_token_ = 0, tape_drop_track_ = 0, tape_drop_track_reset_ = 0;
+  TapeDrop tape_drop_target_ = TapeDrop::Slicer;
+  int tape_find_track(uint64_t mix_id) const;
+  int tape_source_track() const;
+  bool tape_empty_target(int track, TapeDrop target) const;
+  bool tape_drop_allowed();
+  void finish_tape_drop();
+  bool tape_close_for_project();
+  void tape_lose_input(const char* reason);
+  int tape_open_bars_ = 4;                  // the length the open deck actually took
+  TapeDeck::State tape_seen_state_ = TapeDeck::State::Closed;
+  void refresh_tape_panel();                // rebuilds the panel when the deck's state changes
+  void draw_tape(Canvas& c);
+  int bounce_target_track(int source) const;  // first empty, auditionable Session track
+  static const char* bounce_render_problem(const Snapshot& snapshot, int source);
+  // Validate and prepare a 48 kHz stereo take before verified publication; bind only on success.
+  bool publish_rendered_sample(const std::vector<uint8_t>& wav, const std::string& base,
+                               std::string& logical, std::string& path, std::string& error,
+                               uint64_t extra_resident_bytes = 0);
+  // render_offline with an exact frame count instead of the song's length plus its tail.
+  std::vector<float> render_offline_frames(const Project& song, bool master, int frames, int bounce_source = -1);
   void cancel_capture_for_project();
   void shutdown_capture();
   void draw_music_capture(Canvas& c);
@@ -582,7 +660,7 @@ class App {
     uint64_t track_reset = 0, stop_generation = 0;
     bool armed = false, was_playing = false, control = false;
     uint32_t inhibited_buttons = 0;  // held pads must go up before use in a newly selected layer
-    int octave_reference = 60, kit_bank = 0;
+    int octave_reference = 60, kit_bank = 0, slice_bank = 0;
     std::array<PerformancePad, 8> pads{};
     struct Axes {
       uint64_t source = 0, last_us = 0;
@@ -614,6 +692,7 @@ class App {
   void draw_performance_macro(Canvas& canvas);
   bool session_loop_exporting() const;
   bool performance_open() const { return performance_.focus.epoch != 0; }
+  int performance_slice_count(const Track& track) const;
   static bool same_performance_run(const Engine::SessionCaptureStamp& a, const Engine::SessionCaptureStamp& b) {
     return a.run && a.run == b.run && a.epoch == b.epoch && a.track == b.track &&
            a.scene == b.scene && a.clip == b.clip && a.length == b.length;
@@ -742,7 +821,6 @@ class App {
   uint64_t last_revision_seen_ = 0;
   bool quit_ = false;
   bool save_exit_wait_neutral_ = false;
-  const char* save_exit_blocker() const;
   void save_and_exit();
 
   // Layout and drawing.

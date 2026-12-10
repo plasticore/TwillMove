@@ -98,6 +98,8 @@ add_library(twill_core STATIC
   src/app/CaptureFile.cpp
   src/app/AppPortable.cpp
   src/app/AppSession.cpp
+  src/app/AppTape.cpp
+  src/app/AppBounce.cpp
   src/app/AppArp.cpp
   src/app/AppSong.cpp
   src/app/AppPerformance.cpp
