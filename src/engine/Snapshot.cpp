@@ -170,6 +170,7 @@ void project_session(Snapshot& snapshot, const Project& project, const SessionGr
     for (int scene = 0; scene < SessionGrid::kScenes; ++scene) {
       auto& slot = projected.slots[scene];
       slot.id = grid.columns[column].clips[scene];
+      slot.stop = grid.columns[column].stops[scene] && projected.render_index >= 0;
       if (!slot.id || projected.render_index < 0) continue;
       size_t found = project.clips.size();
       for (size_t i = 0; i < project.clips.size(); ++i) {

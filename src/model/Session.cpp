@@ -67,7 +67,7 @@ void SessionGrid::refresh(Project& project, int playable_tracks) {
     std::swap(columns[0], columns[1]);
   for (int col = 0; col < kColumns; ++col)
     if (before[col].track != columns[col].track || before[col].reset != columns[col].reset ||
-        before[col].clips != columns[col].clips) {
+        before[col].clips != columns[col].clips || before[col].stops != columns[col].stops) {
       ++generation;
       break;
     }
@@ -76,8 +76,14 @@ void SessionGrid::refresh(Project& project, int playable_tracks) {
 void SessionGrid::replace_scene(int row) {
   if (row < 0 || row >= kScenes || next_scene_ == UINT64_MAX) return;
   scenes[row] = ++next_scene_;
-  for (auto& column : columns) column.clips[row] = 0;
-  for (auto& column : removed_tracks_) column.clips[row] = 0;
+  for (auto& column : removed_tracks_) {
+    column.clips[row] = 0;
+    column.stops[row] = false;
+  }
+  for (auto& column : columns) {
+    column.clips[row] = 0;
+    column.stops[row] = false;
+  }
   ++generation;
 }
 
@@ -104,8 +110,29 @@ bool SessionGrid::bind(const Project& project, int scene, int column, uint32_t c
             [&](const Placement& p) { return p.clip_id == clip && p.length > 0; })) return false;
   }
   columns[column].clips[scene] = clip;
+  columns[column].stops[scene] = false;
   ++generation;
   return true;
+}
+
+bool SessionGrid::set_stop(const Project& project, int scene, int column) {
+  if (!bind(project, scene, column, 0)) return false;
+  columns[column].stops[scene] = true;
+  return true;
+}
+
+void SessionGrid::seed(const Project& project) {
+  for (int col = 0; col < kColumns; ++col) {
+    const int track = track_index(project, col);
+    if (track < 0) continue;
+    int row = 0;
+    for (const auto& placement : project.tracks[track].arrangement) {
+      if (!placement.clip_id || std::find(columns[col].clips.begin(), columns[col].clips.end(),
+                                         placement.clip_id) != columns[col].clips.end())
+        continue;
+      if (bind(project, row, col, placement.clip_id) && ++row == kScenes) break;
+    }
+  }
 }
 
 }  // namespace twill

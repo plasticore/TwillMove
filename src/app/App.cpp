@@ -45,7 +45,7 @@ App::App(Platform& platform, bool session_prototype)
   (void)session_prototype;
 }
 #else
-      session_prototype_(session_prototype && !platform.real_time()) {}
+      session_prototype_(session_prototype && platform.allows_serial_session()) {}
 #endif
 App::~App() = default;
 
@@ -61,7 +61,11 @@ bool App::start() {
     if (!error.empty()) p_.log("autosave not loaded: %s", error.c_str());
     project_ = make_demo_song();
   }
-  if (session_prototype_) session_grid_.install(project_);
+  if (session_prototype_) {
+    session_grid_.install(project_);
+    session_grid_.refresh(project_, p_.max_tracks());
+    session_grid_.seed(project_);
+  }
   open_.assign(project_.tracks.size(), Placement{});
   validate_open_clips();
 
@@ -846,7 +850,11 @@ void App::replace_project(Project p) {
   retire_plugins();  // its slots name other plugins in the new song
 #endif
   project_ = std::move(p);
-  if (session_prototype_) session_grid_.install(project_);
+  if (session_prototype_) {
+    session_grid_.install(project_);
+    session_grid_.refresh(project_, p_.max_tracks());
+    session_grid_.seed(project_);
+  }
   history_.clear();
   open_.assign(project_.tracks.size(), Placement{});
   track_ = 0;
@@ -1551,10 +1559,12 @@ void App::handle_global() {
     return;
   }
   // L2 / R2: the previous / next view, in one press (Select + Left / Right does the same).
-  if (!name_edit_ && (in.pressed(kL2) || in.pressed(kR2))) {
+  const bool live_now = view_ == View::Session && in.held(kR) && in.pressed(kR2) && !in.pressed(kL2);
+  if (!name_edit_ && !live_now && (in.pressed(kL2) || in.pressed(kR2))) {
     step_view(in.pressed(kR2) ? 1 : -1);
     return;
   }
+  if (view_ == View::Session && !in.held(kSelect)) return;
   if (session_locked()) {
     if (in.held(kSelect) && (in.pressed(kLeft) || in.pressed(kRight)))
       step_view(in.pressed(kRight) ? 1 : -1);
@@ -1596,9 +1606,9 @@ void App::handle_global() {
 }
 
 void App::start_or_stop() {
-  if (engine_->playing()) {
-    engine_->stop();
-  } else if (view_ == View::Session || session_locked()) {
+  if (view_ == View::Session) {
+    send_session(Engine::SessionAction::LaunchScene);
+  } else if (engine_->playing() || session_locked()) {
     engine_->stop();
   } else if (!audio_ok_) {
     message(kNoSoundMessage, 4);
@@ -1629,6 +1639,7 @@ void App::play_from(Tick position) {
   if (position < project_.loop_start || position >= project_.loop_end) position = project_.loop_start;
   ++transport_changes_;
   sync_engine();
+  if (engine_->session_mode() && !send_session(Engine::SessionAction::Exit)) return;
   engine_->locate(position);
   engine_->play();
   invalidate(top_bar_);
@@ -2179,8 +2190,12 @@ void App::draw_hint_bar(Canvas& c) {
     if (adjusts) hints.push_back({"R+", "bigger steps"});
     hints.push_back({"X/B", "close"});
   } else if (view_ == View::Session) {
-    hints = {{"A", "launch clip"}, {"X", "launch scene"}, {"B", "stop track"},
-             {"Y", "bind / clear"}, {"L", "mode"}, {"Start", "stop all"}};
+    if (input_.held(kR)) {
+      hints = {{"L1", "stop track"}, {"Start", "stop all"}, {"R2", "launch now"}};
+    } else {
+      hints = {{"L1", "launch / cancel"}, {"Start", "launch row"}, {"A", "bind"},
+               {"X", "STOP cell"}, {"L2/R2", "pages"}};
+    }
   } else if (session_locked()) {
     hints = {{"Start", "stop all"}, {"Sel+Left/Right", "view"}};
   } else {

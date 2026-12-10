@@ -107,18 +107,10 @@ int main(int argc, char** argv) {
   const std::string out = argv[1];
   if (argc == 3 && std::string(argv[2]) == "--session") {
     Driver session(true);
-    session.app.show(App::View::Session);
-    session.tap(kY);
-    session.tap(kRight);
-    session.tap(kY);
+    session.tap(kL2);
+    session.tap(kStart);
     session.tap(kDown);
-    session.tap(kLeft);
-    session.tap(kY);
-    session.tap(kUp);
-    session.tap(kL);
-    session.tap(kX);
-    session.tap(kDown);
-    session.tap(kX);
+    session.tap(kStart);
     const bool ok = session.shot(out + "/session.png") && session.app.engine().playing();
     session.app.stop();
     return ok ? 0 : 1;

@@ -614,10 +614,12 @@ bool Sdl2Platform::audio_open(int rate, int block, AudioCallback cb, void* user)
     return false;
   }
   audio_info_ = AudioInfo{have.freq, have.samples};
+#ifndef TWILL_SESSION_TEST_PAK
   if (handheld_) {
     const std::string note = compressor_.disable();
     if (!note.empty()) log("%s", note.c_str());
   }
+#endif
   SDL_PauseAudioDevice(audio_dev_, 0);
   return true;
 }

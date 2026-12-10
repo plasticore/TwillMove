@@ -112,6 +112,7 @@ struct SnapSession {
   struct Slot {
     uint32_t id = 0;             // nonzero with null clip is an invalid binding
     const SnapClip* clip = nullptr;
+    bool stop = false;
     uint8_t cc = 0;              // CC A/B used by lanes or note locks
   };
   struct Column {

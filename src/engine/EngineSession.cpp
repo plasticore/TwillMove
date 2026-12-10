@@ -66,7 +66,9 @@ void Engine::apply_session(const SessionRequest& request, uint64_t sequence) {
     reply_session(sequence, SessionResult::Applied);
     return;
   }
-  if (!session_mode_.load()) {
+  const bool already_session = session_mode_.load();
+  const bool running = playing_.load();
+  if (!already_session && running) {
     reply_session(sequence, SessionResult::Busy);
     return;
   }
@@ -87,11 +89,17 @@ void Engine::apply_session(const SessionRequest& request, uint64_t sequence) {
       return;
     }
   }
-  const bool running = playing_.load();
+  if (request.cancel_cue && target >= 0 && session_pending_[target].scene >= 0) {
+    session_pending_[target] = {};
+    publish_session();
+    reply_session(sequence, SessionResult::Applied);
+    return;
+  }
   const double bar = snap_->bar_ticks;
-  const double boundary = running && session_grid_started_ ? (std::floor((tick_ + kTickTolerance) / bar) + 1) * bar : 0;
+  const double boundary = running && session_grid_started_ ?
+      (request.immediate ? tick_ + 2 * kTickTolerance : (std::floor((tick_ + kTickTolerance) / bar) + 1) * bar) : 0;
   auto candidate = session_pending_;
-  bool content = false;
+  bool content = false, changed = false;
   for (int col = 0; col < kColumns; ++col) {
     if (!scene && col != target) continue;
     if (!stop) {
@@ -101,37 +109,31 @@ void Engine::apply_session(const SessionRequest& request, uint64_t sequence) {
         return;
       }
       content |= slot.clip != nullptr;
-      if (!scene && !slot.clip) {
-        reply_session(sequence, SessionResult::Empty);
-        return;
-      }
-      candidate[col] = {slot.clip ? row : kScenes, sequence, boundary};
+      if (!slot.clip && !slot.stop) continue;
+      candidate[col] = {slot.clip ? row : kScenes, sequence, boundary, request.immediate};
     } else {
-      candidate[col] = {kScenes, sequence, boundary};
+      candidate[col] = {kScenes, sequence, boundary, request.immediate};
     }
+    changed = true;
   }
-  if (!running && !content) {
+  if (!changed || (!running && !content)) {
     reply_session(sequence, SessionResult::Empty);
     return;
   }
-  const auto controllers = [&](int col) {
+  std::array<int, kColumns> rows{};
+  for (int col = 0; col < kColumns; ++col) {
     const auto& item = candidate[col];
-    const int row = item.scene >= 0 && item.tick == boundary ? item.scene : session_runs_[col].scene;
-    return row >= 0 && row < kScenes ? grid.columns[col].slots[row].cc : uint8_t(0);
-  };
-  const uint8_t left = controllers(0), right = controllers(1);
-  if (left && right) {
-    const auto& a = snap_->tracks[grid.columns[0].render_index];
-    const auto& b = snap_->tracks[grid.columns[1].render_index];
-    if (a.instrument == InstrumentType::MidiOut && b.instrument == InstrumentType::MidiOut &&
-        (a.midi_channel & 15) == (b.midi_channel & 15)) {
-      for (int i = 0; i < 2; ++i)
-        for (int j = 0; j < 2; ++j)
-          if ((left & (1 << i)) && (right & (1 << j)) && (a.midi_cc[i] & 127) == (b.midi_cc[j] & 127)) {
-            reply_session(sequence, SessionResult::Conflict);
-            return;
-          }
-    }
+    rows[col] = item.scene >= 0 && item.tick == boundary ? item.scene : session_runs_[col].scene;
+  }
+  if (session_cc_conflict(rows)) {
+    reply_session(sequence, SessionResult::Conflict);
+    return;
+  }
+  if (!already_session) {
+    arrangement_resume_tick_ = tick_;
+    arrangement_tempo_override_ = tempo_override_;
+    tempo_override_ = 0;
+    session_mode_.store(true);
   }
   session_pending_ = candidate;
   if (!running) {
@@ -143,6 +145,25 @@ void Engine::apply_session(const SessionRequest& request, uint64_t sequence) {
   }
   publish_session();
   reply_session(sequence, SessionResult::Queued);
+}
+
+bool Engine::session_cc_conflict(const std::array<int, kColumns>& rows) const {
+  const auto& grid = snap_->session;
+  const auto controllers = [&](int col) {
+    const int row = rows[col];
+    return row >= 0 && row < kScenes ? grid.columns[col].slots[row].cc : uint8_t(0);
+  };
+  const uint8_t left = controllers(0), right = controllers(1);
+  if (!left || !right) return false;
+  const auto& a = snap_->tracks[grid.columns[0].render_index];
+  const auto& b = snap_->tracks[grid.columns[1].render_index];
+  if (a.instrument != InstrumentType::MidiOut || b.instrument != InstrumentType::MidiOut ||
+      (a.midi_channel & 15) != (b.midi_channel & 15)) return false;
+  for (int i = 0; i < 2; ++i)
+    for (int j = 0; j < 2; ++j)
+      if ((left & (1 << i)) && (right & (1 << j)) && (a.midi_cc[i] & 127) == (b.midi_cc[j] & 127))
+        return true;
+  return false;
 }
 
 void Engine::release_session(int column) {
@@ -211,21 +232,34 @@ void Engine::session_grid(double tps) {
   session_grid_started_ = true;
   tick_ = anchor_tick_ + double(clock_ - anchor_clock_) * tps;
   elapsed_ = double(clock_ - anchor_clock_) * tps;
+  std::array<int, kColumns> rows{};
+  bool any_due = false;
+  for (int col = 0; col < kColumns; ++col) {
+    const auto& pending = session_pending_[col];
+    const bool due = pending.scene >= 0 && pending.tick <= tick_ + kTickTolerance;
+    any_due |= due;
+    rows[col] = due ? pending.scene : session_runs_[col].scene;
+  }
+  // A later launch or cancellation can change the plan after it was accepted.
+  const bool conflict = any_due && session_cc_conflict(rows);
   uint64_t applied = 0;
   for (int col = 0; col < kColumns; ++col) {
     auto& pending = session_pending_[col];
     if (pending.scene < 0 || pending.tick > tick_ + kTickTolerance) continue;
-    release_session(col);
-    auto& active = session_runs_[col];
-    active = pending.scene == kScenes ? SessionRun{} :
-        SessionRun{pending.scene, ++session_run_counter_, pending.sequence, pending.tick, -1};
-    session_trace(SessionEvent::Switch, active.run, pending.scene, float(pending.tick), clock_);
+    if (!conflict) {
+      release_session(col);
+      const double origin = pending.immediate ? tick_ : pending.tick;
+      auto& active = session_runs_[col];
+      active = pending.scene == kScenes ? SessionRun{} :
+          SessionRun{pending.scene, ++session_run_counter_, pending.sequence, origin, -1};
+      session_trace(SessionEvent::Switch, active.run, pending.scene, float(origin), clock_);
+    }
     applied = std::max(applied, pending.sequence);
     pending = {};
   }
   if (applied) {
     publish_session();
-    reply_session(applied, SessionResult::Applied);
+    reply_session(applied, conflict ? SessionResult::Conflict : SessionResult::Applied);
   }
 
   // The view of the active source is shared by the lane and note consumers.

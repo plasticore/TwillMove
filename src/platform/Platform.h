@@ -154,6 +154,7 @@ class Platform {
   // False when time is simulated (tests): the app then sends MIDI from its frame loop at once
   // rather than from a thread on the wall clock.
   virtual bool real_time() const { return true; }
+  virtual bool allows_serial_session() const { return !real_time(); }
 
   // True where Menu is the system's way to quit and sleep (sndstation, whose SDK also reports Select
   // then Start as Menu): Menu opens the app's quit menu (Sleep, Quit), and the screen's settings are

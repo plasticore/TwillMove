@@ -196,7 +196,7 @@ void quantization(int block, float tempo, int beats, int unit) {
     std::printf("S2 meter=%d/%d frames=%d ideal=%.6f actual=%llu local=%.5f\n",
                 beats, unit, block, ideal, static_cast<unsigned long long>(match->sample), match->local);
   }
-  CHECK(r.engine.session_state(0).active == 1 && r.engine.session_state(1).active == -1);
+  CHECK(r.engine.session_state(0).active == 1 && r.engine.session_state(1).active == 0);
   CHECK(std::none_of(r.trace.begin(), r.trace.end(), [&](const auto& e) {
     return e.kind == Event::On && e.clip == r.p.clips[2].id && e.sample < due;
   }));
@@ -241,6 +241,8 @@ void repeated_boundary_after_deadline() {
 void atomic_scenes() {
   for (bool scene_last : {false, true}) {
     Rig r;
+    CHECK(r.model.set_stop(r.p, 1, 1));
+    r.publish();
     r.enter();
     if (scene_last) {
       r.send(Action::LaunchSlot, 1, 1);
@@ -270,7 +272,8 @@ void atomic_scenes() {
   r.render(12);
   r.send(Action::LaunchScene, 2);
   r.render(96000);
-  CHECK(r.engine.playing() && r.engine.session_state(0).active == -1 && r.engine.session_state(1).active == -1);
+  CHECK(r.result() == Result::Empty && r.engine.playing());
+  CHECK(r.engine.session_state(0).active == 0 && r.engine.session_state(1).active == 0);
   r.stop();
 }
 
@@ -543,7 +546,7 @@ void ui_and_pressure() {
   Canvas canvas;
   canvas.resize(1024, 768);
   CHECK(app.start());
-  app.show(App::View::Session);
+  CHECK(app.view() == App::View::Arrangement);
   CHECK(app.engine().workers() == 0);
   const auto frame = [&](uint32_t buttons) {
     platform.set_held(buttons);
@@ -556,22 +559,38 @@ void ui_and_pressure() {
   };
   const auto tap = [&](uint32_t button) { frame(button); frame(0); };
   frame(0);
+  tap(kL2);
+  CHECK(app.view() == App::View::Session);
   tap(kDown); tap(kUp);
-  CHECK(!app.engine().playing());
-  tap(kY);
-  CHECK(!app.engine().playing());
+  CHECK(!app.engine().playing() && !app.engine().session_mode());
+
+  // A seeded clip runs with one L1 press. The next L1 queues and then cancels.
   tap(kL);
-  CHECK(app.engine().session_mode());
-  tap(kA);
-  CHECK(app.engine().playing() && app.engine().session_state(0).active == 0);
-  app.show(App::View::Arrangement);
-  frame(0);
-  CHECK(app.engine().session_mode() && app.engine().playing());
-  app.show(App::View::Session);
+  CHECK(app.engine().session_mode() && app.engine().session_state(0).active == 0);
+  tap(kDown);
+  tap(kL);
+  CHECK(app.engine().session_state(0).queued == 1);
+  tap(kL);
+  CHECK(app.engine().session_state(0).active == 0 && app.engine().session_state(0).queued == -1);
+  tap(kR | kR2);
+  CHECK(app.view() == App::View::Session && app.engine().session_state(0).active == 1);
+  tap(kR | kL);
+  CHECK(app.engine().playing() && app.engine().session_state(0).active == -1);
+
+  tap(kR2);
+  CHECK(app.view() == App::View::Arrangement && app.engine().playing());
+  tap(kL2);
+  tap(kUp);
+  tap(kStart);
+  CHECK(app.engine().session_state(0).queued == 0 && app.engine().session_state(1).queued == 0);
+  tap(kR | kStart);
+  CHECK(!app.engine().playing() && app.engine().session_state(0).queued == -1);
+  CHECK(save_project(app.project()) == bytes);
+  tap(kR2);
+  tap(kStart);
+  CHECK(app.engine().playing() && !app.engine().session_mode());
   tap(kStart);
   CHECK(!app.engine().playing());
-  tap(kL);
-  CHECK(!app.engine().session_mode());
   app.stop();
   CHECK(platform.files[App::kAutosaveName] == bytes);
   App reopened(platform, true);

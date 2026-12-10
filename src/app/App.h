@@ -453,7 +453,7 @@ class App {
   uint64_t session_request_ = 0, session_seen_reply_ = 0;
   bool session_locked() const;
   void handle_session();
-  void send_session(Engine::SessionAction action);
+  bool send_session(Engine::SessionAction action, bool immediate = false, bool cancel_cue = false);
   void draw_session(Canvas& canvas);
   void pointer_session(const Gesture& gesture);
   void update_session_notice();

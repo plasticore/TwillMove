@@ -15,6 +15,7 @@ struct SessionGrid {
     uint64_t track = 0;
     uint64_t reset = 0;
     std::array<uint32_t, kScenes> clips{};
+    std::array<bool, kScenes> stops{};
   };
 
   uint64_t epoch = 0;
@@ -25,6 +26,8 @@ struct SessionGrid {
   void install(Project& project);
   void refresh(Project& project, int playable_tracks);
   void replace_scene(int row);
+  void seed(const Project& project);
+  bool set_stop(const Project& project, int scene, int column);
   bool bind(const Project& project, int scene, int column, uint32_t clip);
   bool uses_clip(uint32_t clip) const;
   int track_index(const Project& project, int column) const;

@@ -3,6 +3,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <memory>
 #include <string>
 
@@ -19,6 +20,16 @@
 #endif
 
 namespace {
+#ifdef TWILL_SESSION_TEST_PAK
+class SessionPakPlatform final : public twill::Sdl2Platform {
+ public:
+  bool allows_serial_session() const override { return true; }
+  void keep_awake(bool) override {}
+ protected:
+  std::unique_ptr<twill::MidiPort> make_midi() override { return {}; }
+};
+#endif
+
 // Writes the canvas as a binary PPM (for TWILL_SCREENSHOT test captures).
 bool write_ppm(const twill::Canvas& c, const char* path) {
   FILE* f = std::fopen(path, "wb");
@@ -121,7 +132,11 @@ void web_frame(void* user) {
 #endif
 }  // namespace
 
-int main(int, char**) {
+int main(int argc, char** argv) {
+#ifndef TWILL_SESSION_TEST_PAK
+  (void)argc;
+  (void)argv;
+#endif
 #ifdef __EMSCRIPTEN__
   Web* web = new Web;  // lives as long as the page
   if (!web->platform.init()) return 1;
@@ -132,8 +147,10 @@ int main(int, char**) {
   emscripten_set_main_loop_arg(web_frame, web, 0, false);
   return 0;
 #else
-#ifdef TWILL_SNDSTATION
+#if defined(TWILL_SNDSTATION)
   twill::SndstationPlatform platform;
+#elif defined(TWILL_SESSION_TEST_PAK)
+  SessionPakPlatform platform;
 #else
   twill::Sdl2Platform platform;
 #endif
@@ -154,8 +171,44 @@ int main(int, char**) {
       SDL_Delay(16);
     }
   }
+#ifdef TWILL_SESSION_TEST_PAK
+  twill::App app(platform, true);
+  const bool ready = app.start();
+  if (argc == 2 && std::strcmp(argv[1], "--session-smoke") == 0) {
+    const auto step = [&](uint32_t buttons) {
+      twill::InputState input;
+      input.held = buttons;
+      const auto size = platform.display_size();
+      if (canvas.width() != size.w || canvas.height() != size.h) canvas.resize(size.w, size.h);
+      app.frame(input, canvas);
+      platform.present(canvas.pixels(), canvas.stride(), canvas.take_dirty());
+      SDL_Delay(34);
+    };
+    if (!ready) return 1;
+    step(0);
+    step(twill::kL2);
+    step(0);
+    const bool tab = app.view() == twill::App::View::Session;
+    step(twill::kStart);
+    step(0);
+    const bool launched = app.engine().session_state(0).active == 0;
+    step(twill::kR | twill::kStart);
+    step(0);
+    const bool stopped = !app.engine().playing();
+    step(twill::kR2);
+    step(0);
+    const bool returned = app.view() == twill::App::View::Arrangement;
+    const bool serial = app.engine().workers() == 0;
+    platform.log("session smoke tab=%d launch=%d stop=%d return=%d serial=%d callbacks=%llu",
+                 tab, launched, stopped, returned, serial,
+                 static_cast<unsigned long long>(app.engine().callbacks()));
+    app.stop();
+    return tab && launched && stopped && returned && serial ? 0 : 1;
+  }
+#else
   twill::App app(platform);
   app.start();
+#endif
   while (!screenshot && platform.micros() - splash_start < kSplashMicros) {
     platform.present(canvas.pixels(), canvas.stride(), {twill::Rect{0, 0, canvas.width(), canvas.height()}});
     SDL_Delay(16);

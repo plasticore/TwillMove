@@ -51,6 +51,8 @@ class Engine {
     uint64_t generation = 0;
     uint64_t track = 0;
     uint64_t scene = 0;
+    bool immediate = false;
+    bool cancel_cue = false;
   };
   struct SessionState {
     int active = -1;
@@ -368,6 +370,7 @@ class Engine {
     int scene = -1;
     uint64_t sequence = 0;
     double tick = 0;
+    bool immediate = false;
   };
   std::array<SessionRun, SessionGrid::kColumns> session_runs_{};
   std::array<SessionPending, SessionGrid::kColumns> session_pending_{};
@@ -378,6 +381,7 @@ class Engine {
   void apply_session(const SessionRequest& request, uint64_t sequence);
   void reply_session(uint64_t sequence, SessionResult result);
   void publish_session();
+  bool session_cc_conflict(const std::array<int, SessionGrid::kColumns>& rows) const;
   void session_grid(double tps);
   void release_session(int column);
   void clear_session();

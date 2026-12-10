@@ -23,6 +23,7 @@ uint32_t buttons() {
       {SDL_SCANCODE_LEFT, kLeft}, {SDL_SCANCODE_RIGHT, kRight},
       {SDL_SCANCODE_A, kA}, {SDL_SCANCODE_B, kB}, {SDL_SCANCODE_X, kX},
       {SDL_SCANCODE_Y, kY}, {SDL_SCANCODE_L, kL}, {SDL_SCANCODE_R, kR},
+      {SDL_SCANCODE_1, kL2}, {SDL_SCANCODE_2, kR2},
       {SDL_SCANCODE_RETURN, kStart}, {SDL_SCANCODE_TAB, kSelect},
   };
   uint32_t result = 0;
@@ -60,7 +61,7 @@ int main(int argc, char** argv) {
   }
   struct Quit { ~Quit() { SDL_Quit(); } } quit;
   std::unique_ptr<SDL_Window, decltype(&SDL_DestroyWindow)> window(
-      SDL_CreateWindow("Twill Move | Session (silent, temporary)", SDL_WINDOWPOS_CENTERED,
+      SDL_CreateWindow("Twill Move | Offline · 1/2 pages · L/R shoulders · Enter Start", SDL_WINDOWPOS_CENTERED,
                        SDL_WINDOWPOS_CENTERED, width, height, 0), SDL_DestroyWindow);
   std::unique_ptr<SDL_Renderer, decltype(&SDL_DestroyRenderer)> renderer(
       window ? SDL_CreateRenderer(window.get(), -1, 0) : nullptr, SDL_DestroyRenderer);
