@@ -1,3 +1,45 @@
 build/
 .DS_Store
 compile_flags.txt
+
+# Native and cross-compiled CMake / Ninja output.
+out/
+cmake-build-*/
+CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+compile_commands.json
+build.ninja
+rules.ninja
+.ninja_deps
+.ninja_log
+Testing/
+
+# Local IDE and agent state; keep shared instructions such as AGENTS.md trackable.
+.vscode/
+.idea/
+*.code-workspace
+/.codex/
+/.claude/
+/.cursor/
+/.agent-tmp/
+/.agents/tmp/
+*.swp
+
+# Local Twill projects, test workspaces, and rendered exports.
+/.local/
+/session-data/
+/test-output/
+/test-artifacts/
+/projects/
+/exports/
+/renders/
+*.twill
+/*.wav
+/*.flac
+/*.aif
+/*.aiff
+/*.mp3
+/*.ogg
+/*.mid
+/*.midi
