@@ -194,7 +194,9 @@ void App::validate_open_clips() {
   if (session_roll()) {
     const int column = session_grid_.column_for_track(session_editor_.track);
     const int track = session_grid_.track_index(project_, column);
-    if (track < 0 || !session_grid_.slot(session_editor_)) show(View::Session);
+    const auto slot = session_grid_.slot(session_editor_);
+    if (track < 0 || !slot || slot->stop || (session_editor_clip_ && slot->clip != session_editor_clip_))
+      show(View::Session);
     else set_track(track);
   }
   for (size_t t = 0; t < project_.tracks.size(); ++t) {
@@ -218,7 +220,8 @@ const Placement* App::open_placement() const {
 Clip* App::open_clip() {
   if (session_roll()) {
     const auto slot = session_grid_.slot(session_editor_);
-    return slot && slot->clip ? project_.find_clip(slot->clip) : nullptr;
+    return slot && slot->clip && !slot->stop && (!session_editor_clip_ || slot->clip == session_editor_clip_)
+        ? project_.find_clip(slot->clip) : nullptr;
   }
   const Placement* pl = open_placement();
   return pl ? project_.find_clip(pl->clip_id) : nullptr;
@@ -230,6 +233,7 @@ void App::open(int track, const Placement& pl) {
                          project_.tracks[size_t(track)].session_id != arp_.key.track))
     clear_arp("ARP placement changed; audition cleared");
   session_editor_ = {};
+  session_editor_clip_ = 0;
   open_[size_t(track)] = pl;
   set_track(track);
   invalidate_all();
@@ -284,6 +288,7 @@ void App::switch_view(View v, bool transfer_arp) {
   if (view_ == View::PianoRoll) {
     roll_->finish_edit();
     session_editor_ = {};
+    session_editor_clip_ = 0;
   }
   // Moving from the Arpeggiator directly to its own pads is an explicit handoff of the same
   // bound target (including an armed empty take). Ordinary tab navigation never holds its chord.
@@ -1099,6 +1104,7 @@ void App::install_song_grid(const SessionFileLayout& saved) {
   file_had_session_ = saved.present;
   if (session_prototype_ || file_had_session_ || session_grid_.epoch) session_grid_.install(project_);
   if (session_prototype_ || file_had_session_) {
+    session_note_edits_ = {};
     session_grid_.refresh(project_, p_.max_tracks());
     session_grid_.restore_layout(project_, saved);
     restore_session_cursor();
@@ -1849,6 +1855,7 @@ void App::open_inspector(std::string title, std::vector<InspectorField> fields, 
   if (music_capture_panel() && title != inspector_title_) stop_capture_preview();
   session_launch_press_ = {};
   session_route_panel_ = false;
+  session_edit_panel_ = false;
   inspector_title_ = std::move(title);
   inspector_note_ = std::move(note);
   inspector_fields_ = std::move(fields);
@@ -1872,6 +1879,7 @@ void App::close_inspector() {
   if (music_capture_panel()) stop_capture_preview();
   if (!inspector_fields_.empty() && inspector_title_ == "Checking portable project") cancel_portable_open();
   session_route_panel_ = false;
+  session_edit_panel_ = false;
   menu_panel_ = false;
   pad_adjust_ = {};
   drag_adjust_token_ = 0;
@@ -1959,12 +1967,29 @@ void App::handle_global() {
   // L2 / R2: the previous / next view, in one press (Select + Left / Right does the same).
   const bool live_now = view_ == View::Session && !song_open_ && in.held(kR) && in.pressed(kR2) && !in.pressed(kL2);
   if (!name_edit_ && !live_now && (in.pressed(kL2) || in.pressed(kR2))) {
-    step_view(in.pressed(kR2) ? 1 : -1);
+    if (session_roll() && in.pressed(kL2) && !in.pressed(kR2)) {
+      show(View::Session);           // return to the original focused cell, not the previous top tab
+      input_.wait_for_neutral();
+    } else step_view(in.pressed(kR2) ? 1 : -1);
     return;
   }
   if (view_ == View::Session && !in.held(kSelect)) return;
   // Do not let Select+undo, tab changes or another inspector retarget an open Song rename.
   if (song_name_entry_ >= 0) return;
+  if (session_roll_live()) {
+    if (in.held(kSelect)) {
+      if (in.pressed(kLeft) || in.pressed(kRight)) step_view(in.pressed(kRight) ? 1 : -1);
+      else if (in.pressed(kB | kA)) {
+        roll_->finish_edit();
+        undo_editor_notes(in.pressed(kA));
+      } else if (in.pressed(kY)) roll_->copy();
+      else if (in.pressed(kR)) roll_->paste();
+    } else if (in.pressed(kStart)) {
+      if (in.held(kR)) { engine_->stop(); input_.consume_held(); }
+      else message("R1+Start stops. L2 returns to Session.", 2);
+    }
+    return;
+  }
   if (session_locked()) {
     if (in.held(kSelect) && (in.pressed(kLeft) || in.pressed(kRight)))
       step_view(in.pressed(kRight) ? 1 : -1);
@@ -2087,7 +2112,17 @@ void App::sync_engine() {
 #endif
                                  );
   snapshot->mix_project_generation = mix_project_generation_;
-  if (session_prototype_) project_session(*snapshot, project_, session_grid_);
+  if (session_prototype_) {
+    project_session(*snapshot, project_, session_grid_);
+    for (const auto& edit : session_note_edits_) {
+      if (!edit.run || edit.key.epoch != session_grid_.epoch) continue;
+      const int col = session_grid_.column_for_track(edit.key.track);
+      const auto slot = session_grid_.slot(edit.key);
+      if (col >= 0 && slot && !slot->stop && slot->clip == edit.clip &&
+          edit.revision > snapshot->session.columns[col].note_edit.revision)
+        snapshot->session.columns[col].note_edit = edit;
+    }
+  }
   if (!engine_->submit(std::move(snapshot))) return;
   if (synced_session_ != session_grid_.generation) session_layout_snapshot_ = next;
   synced_session_ = session_grid_.generation;
@@ -2249,6 +2284,11 @@ bool App::frame(const InputState& state, Canvas& canvas) {
         } else if (song_open_) handle_song();
         else handle_session();
       } else if (music_capture_panel()) handle_inspector();
+      else if (session_roll_live()) {
+        if (!inspector_open()) roll_->handle_input();
+        else if (session_edit_panel_) handle_inspector();
+        else close_inspector();  // a stopped-only panel can never write through into playback
+      }
       else if (!session_locked()) {
         if (name_edit_) handle_name_edit();
         else if (inspector_open()) handle_inspector();

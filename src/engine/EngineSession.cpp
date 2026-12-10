@@ -164,6 +164,7 @@ Engine::SessionCaptureStamp Engine::session_capture(int column) const {
     out.clip = c.clip.load();
     out.length = c.length.load();
     out.elapsed = c.elapsed.load();
+    out.note_revision = c.note_revision.load();
     if (version == c.version.load() && out.length > 0) {
       out.local = Tick(out.elapsed % out.length);
       return out;
@@ -197,7 +198,8 @@ void Engine::publish_session_captures() {
     const Tick length = slot->clip->length;
     // A run is unique to its epoch+scene+track+clip and cannot be reused after relaunch.
     // Most grids need at most one store. A track move or a clip resize is a new publication.
-    if (previous == active.run && c.length.load(std::memory_order_relaxed) == length) {
+    if (previous == active.run && c.length.load(std::memory_order_relaxed) == length &&
+        c.note_revision.load(std::memory_order_relaxed) == active.note_applied_revision) {
       if (c.elapsed.load(std::memory_order_relaxed) != elapsed) c.elapsed.store(elapsed);
       continue;
     }
@@ -209,6 +211,7 @@ void Engine::publish_session_captures() {
     c.clip.store(slot->id);
     c.length.store(length);
     c.elapsed.store(elapsed);
+    c.note_revision.store(active.note_applied_revision);
     c.run.store(active.run);
     c.version.store(version + 2);
   }
@@ -540,6 +543,32 @@ void Engine::reconcile_session_snapshot(const Snapshot& next, bool reconcile_voi
              old_track.midi_cc[0] == next.tracks[j].midi_cc[0] &&
              old_track.midi_cc[1] == next.tracks[j].midi_cc[1]))))) {
         retained[dst] = active;
+        if (active.scene == kMute) continue;
+        auto& run = retained[dst];
+        const auto& before = was.slots[active.scene];
+        const auto& column = next.session.columns[dst];
+        const auto& after = column.slots[active.scene];
+        if (run.earlier_notes && (after.clip->length != run.earlier_notes->length ||
+                                 old_track.track_reset != next.tracks[j].track_reset)) {
+          run.note_owner = nullptr;
+          run.earlier_notes = nullptr;
+        }
+        const auto& edit = column.note_edit;
+        if (edit.revision > run.note_edit_revision && edit.run == run.run &&
+            edit.key.epoch == next.session.epoch && edit.key.track == column.track &&
+            edit.key.scene == next.session.scenes[active.scene] && edit.clip == after.id &&
+            before.clip->length == after.clip->length && before.cc == after.cc &&
+            old_track.track_reset == next.tracks[j].track_reset) {
+          if (!run.earlier_notes) {
+            run.note_owner = &old;
+            run.earlier_notes = before.clip;
+            const double length = before.clip->length;
+            run.note_edge = (std::floor(std::max(run.last, 0.0) / length) + 1.0) * length;
+          }
+          // Latest submitted content wins up to this boundary; the baseline
+          // remains the actual sounding variant, not an unheard intermediate.
+          run.note_edit_revision = edit.revision;
+        }
       } else {
         release_session(col);
         if (dst >= 0) retained[dst].scene = kMute;  // changed/deleted binding: do not play another clip
@@ -584,6 +613,28 @@ void Engine::reconcile_session_snapshot(const Snapshot& next, bool reconcile_voi
           cc_held_until_[to[i]][k] = held[i][k];
         }
     }
+}
+
+bool Engine::session_pins(const Snapshot* snapshot) const noexcept {
+  return std::any_of(session_runs_.begin(), session_runs_.end(), [snapshot](const auto& run) {
+    return run.note_owner == snapshot;
+  });
+}
+
+void Engine::publish_retired_snapshot(Snapshot* snapshot) noexcept {
+  const uint64_t revision = observer_ ? snapshot->revision : 0;
+  if (observer_) observer_->snapshot_event(Observer::SnapshotEvent::LastRead, revision);
+  outgoing_.push(snapshot);  // the sole producer has already reserved room
+  if (observer_) observer_->snapshot_event(Observer::SnapshotEvent::Published, revision);
+}
+
+void Engine::collect_session_note_owners() noexcept {
+  for (auto& owner : session_note_owners_) {
+    if (!owner || session_pins(owner)) continue;
+    if (!outgoing_.has_space()) return;  // never free or publish early on the audio thread
+    publish_retired_snapshot(owner);
+    owner = nullptr;
+  }
 }
 
 int Engine::session_column_for_track(int track) const {
@@ -727,6 +778,11 @@ void Engine::session_grid(double tps, double now) {
     if (active.scene == kMute) continue;
     const double at = std::max(0.0, now - active.origin);
     if (!snap_->tracks[track].audible) {
+      if (active.earlier_notes && at + kTickTolerance >= active.note_edge) {
+        active.earlier_notes = nullptr;
+        active.note_owner = nullptr;
+        active.note_applied_revision = active.note_edit_revision;
+      }
       active.last = at + kTickTolerance;  // advance silently, never replay an entire muted interval
       continue;
     }
@@ -750,15 +806,25 @@ void Engine::schedule_session_notes(int col, double end, double tps) {
   if (end <= active.last) return;
   const auto& column = snap_->session.columns[col];
   if (column.render_index < 0 || !snap_->tracks[column.render_index].audible) return;
-  const auto& clip = *column.slots[active.scene].clip;
-  const double length = clip.length;
-  for (double turn = std::floor(std::max(active.last, 0.0) / length) * length; turn <= end; turn += length) {
-    const auto begin = std::upper_bound(clip.notes.begin(), clip.notes.end(), active.last - turn,
-                                       [](double tick, const Note& note) { return tick < note.start; });
-    for (auto it = begin; it != clip.notes.end() && turn + it->start <= end; ++it)
-      start_note(column.render_index, *it, tps, clip, active.run);
+  const auto schedule = [&](const SnapClip& clip, double through) {
+    if (through <= active.last) return;
+    const double length = clip.length;
+    for (double turn = std::floor(std::max(active.last, 0.0) / length) * length; turn <= through; turn += length) {
+      const auto begin = std::upper_bound(clip.notes.begin(), clip.notes.end(), active.last - turn,
+                                         [](double tick, const Note& note) { return tick < note.start; });
+      for (auto it = begin; it != clip.notes.end() && turn + it->start <= through; ++it)
+        start_note(column.render_index, *it, tps, clip, active.run);
+    }
+    active.last = through;
+  };
+  if (active.earlier_notes) {
+    if (end < active.note_edge) { schedule(*active.earlier_notes, end); return; }
+    schedule(*active.earlier_notes, std::nextafter(active.note_edge, -INFINITY));
+    active.note_owner = nullptr;  // used only at onsets; voices keep their original gate and own data
+    active.earlier_notes = nullptr;
+    active.note_applied_revision = active.note_edit_revision;
   }
-  active.last = end;
+  schedule(*column.slots[active.scene].clip, end);
 }
 
 }  // namespace twill

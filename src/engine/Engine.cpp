@@ -117,6 +117,7 @@ Engine::~Engine() {
   while (incoming_.pop(s)) delete s;
   collect_garbage();
   delete snap_;
+  for (auto* owner : session_note_owners_) delete owner;
 }
 
 void Engine::sounding_zones(int track, std::vector<int>& out) const {
@@ -1929,6 +1930,7 @@ void Engine::render_block(float* out, int frames) {
   // Leave the incoming snapshot queued until there is room to retire the old one.
   // The callback is the only producer of outgoing_, so this reserves its next slot.
   for (size_t adopted = 0; adopted < kSnapshotQueueSize; ++adopted) {
+    collect_session_note_owners();
     Snapshot* s;
     if ((snap_ && !outgoing_.has_space()) || !incoming_.pop(s)) break;
     Snapshot* old = snap_;
@@ -1970,12 +1972,11 @@ void Engine::render_block(float* out, int frames) {
 #endif
     // All reads of old are complete, including the tempo comparison. Voice
     // jobs from the previous render block have joined before adoption starts.
-    if (old) {
-      const uint64_t generation = observer_ ? old->revision : 0;
-      if (observer_) observer_->snapshot_event(Observer::SnapshotEvent::LastRead, generation);
-      outgoing_.push(old);
-      if (observer_) observer_->snapshot_event(Observer::SnapshotEvent::Published, generation);
-    }
+    if (old && session_pins(old)) {
+      // There can be at most kColumns distinct pinned owners. Free unpinned
+      // entries before adoption; the reserved outgoing slot kept that bounded.
+      *std::find(session_note_owners_.begin(), session_note_owners_.end(), nullptr) = old;
+    } else if (old) publish_retired_snapshot(old);
     revision_.store(snap_->revision);
   }
   if (audition_cleanup_) clean_dormant_audition();  // source users are quiescent at this edge
@@ -1983,6 +1984,7 @@ void Engine::render_block(float* out, int frames) {
   // Commands after the snapshot, so an audition plays the newest settings when not capturing.
   retry_midi_offs();
   drain_commands();
+  collect_session_note_owners();
   if (snap_) read_performance_axes(true);
   // A snapshot may move, mute or remove a track even in a split callback with no new grid tick.
   publish_session_captures();

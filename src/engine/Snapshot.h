@@ -125,6 +125,13 @@ struct SnapTrack {
 };
 
 struct SnapSession {
+  // Optional control-thread admission for a note-only edit. The callback accepts it
+  // only for the exact still-playing run; future launches use the normal slot content.
+  struct NoteEdit {
+    SessionSlotKey key{};
+    ClipId clip = 0;
+    uint64_t run = 0, revision = 0;
+  };
   struct Slot {
     uint32_t id = 0;             // nonzero with null clip is an invalid binding
     const SnapClip* clip = nullptr;
@@ -135,6 +142,7 @@ struct SnapSession {
     uint64_t track = 0;
     int render_index = -1;
     std::array<Slot, SessionGrid::kScenes> slots{};
+    NoteEdit note_edit{};
   };
   uint64_t epoch = 0;
   uint64_t generation = 0;

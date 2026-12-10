@@ -89,7 +89,12 @@ class PianoRollView {
 
   void keep_cursor_visible(const Layout& l);
   void open_settings();  // X: the note panel for the selection (or the note under the cursor), else the clip's
-  void audition(int pitch) { app_.audition(app_.track(), pitch); }
+  void audition(int pitch) {
+    if (!app_.session_roll_live()) app_.audition(app_.track(), pitch);
+  }
+  uint32_t add_editor_note(ClipId id, Note note) { return app_.add_editor_note(id, note); }
+  bool change_editor_note(ClipId id, const Note& note) { return app_.change_editor_note(id, note); }
+  bool remove_editor_note(ClipId id, uint32_t note) { return app_.remove_editor_note(id, note); }
   void lane_input();
   // The pointer: the row (-1: none) and tick under a point; the note under it, and whether that's
   // near its right end (to change its length).
@@ -136,6 +141,7 @@ class PianoRollView {
   Tick y_anchor_tick_ = 0;
   int y_anchor_pitch_ = 60;
   int last_playhead_x_ = -1;
+  std::string session_status_;
   uint32_t shown_clip_ = 0;
   // Lane strip: -1 none, 0 velocity, otherwise the ParamId it automates.
   int lane_ = 0;

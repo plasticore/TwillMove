@@ -156,6 +156,7 @@ class EditHistory {
   bool can_redo() const { return !redo_.empty(); }
   bool undo();
   bool undo_removes_session_clip(const SessionGrid& grid) const;
+  bool clip_notes_pending(ClipId clip, bool redo) const;  // only unlocked Note commands on this exact clip
   // True if the next undo (redo=false) or redo would re-patch/reorder a track or change an
   // insert's topology. Guard these during playback without blocking numeric controls.
   bool mix_destination_pending(bool redo) const;

@@ -1466,6 +1466,162 @@ void ui_save_exit_portable_checkpoint() {
   std::filesystem::remove_all(path, cleanup);
   CHECK(!cleanup);
 }
+
+void staged_session_notes() {
+  using SnapEvent = Engine::Observer::SnapshotEvent;
+  struct LifetimeTrace : Trace {
+    std::array<std::array<bool, 4>, 32> lifetime{};
+    void snapshot_event(SnapEvent event, uint64_t revision) override {
+      if (revision < lifetime.size()) lifetime[revision][int(event)] = true;
+    }
+    bool seen(SnapEvent event, uint64_t revision) const { return lifetime[revision][int(event)]; }
+  } timeline;
+  Rig r(true, 257);
+  r.engine.set_observer(&timeline);
+  const auto key = r.model.slot_key(0, 0);
+  const ClipId clip = r.p.clips[0].id;
+  r.p.clips[0].notes = {note(0, 40, Q*3), note(Q, 41, Q/4)};
+  r.p.clips[0].lanes.clear();
+  r.publish();
+  r.send(Action::LaunchScene); r.render(12);
+  const auto start = r.engine.session_capture(0);
+  const auto other = r.engine.session_capture(1);
+  CHECK(start.run && other.run && start.clip == clip && !start.note_revision);
+  const uint64_t old_version = r.version;
+  const auto sw = std::find_if(timeline.begin(), timeline.end(), [&](const auto& e) {
+    return e.kind == Event::Switch && e.run == start.run;
+  });
+  CHECK(sw != timeline.end());
+  if (sw == timeline.end()) return;
+  const uint64_t edge = sw->sample + 48000, old_off = sw->sample + 72000;
+  auto stage = [&](int pitch, uint64_t serial) {
+    r.p.clips[0].notes = {note(0, uint8_t(pitch), Q/3), note(Q, 71, Q/4)};
+    auto snap = build_snapshot(r.p, 8, ++r.version);
+    project_session(*snap, r.p, r.model);
+    snap->session.columns[0].note_edit = {key, clip, start.run, serial};
+    return r.engine.submit(std::move(snap));
+  };
+  r.render(217);
+  CHECK(stage(69, 1)); r.render(7);
+  CHECK(stage(70, 2)); r.render(5);
+  CHECK(stage(72, 3)); r.render(11);
+  // Enough burst traffic to occupy the bounded input path. The oldest Note
+  // payload is still in use; failure leaves the last good candidate installed.
+  for (int i = 0; i < 9; ++i) {
+    auto snap = build_snapshot(r.p, 8, ++r.version);
+    project_session(*snap, r.p, r.model);
+    snap->session.columns[0].note_edit = {key, clip, start.run, 3};
+    if (!r.engine.submit(std::move(snap))) { --r.version; break; }
+  }
+  r.render(int(edge - r.samples));
+  CHECK(!(timeline.seen(SnapEvent::LastRead, old_version) || timeline.seen(SnapEvent::Published, old_version)));
+  CHECK(r.engine.session_capture(0).run == start.run && !r.engine.session_capture(0).note_revision);
+  auto seen = [&](Event::Kind kind, int pitch, uint64_t sample) {
+    return std::count_if(timeline.begin(), timeline.end(), [&](const auto& e) {
+      return e.kind == kind && e.id == pitch && e.sample == sample && e.run == start.run;
+    });
+  };
+  CHECK(seen(Event::On, 41, edge - 24000) == 1);
+  CHECK(seen(Event::On, 72, edge) == 0);
+  r.render(12);
+  const auto effective = r.engine.session_capture(0);
+  CHECK(effective.note_revision == 3 && effective.run == start.run && effective.local == 0);
+  CHECK(r.engine.session_capture(1).run == other.run);
+  CHECK(seen(Event::On, 72, edge) == 1 && seen(Event::On, 40, edge) == 0);
+  CHECK(seen(Event::On, 69, edge) == 0 && seen(Event::On, 70, edge) == 0);
+  r.engine.collect_garbage();
+  r.render(int(old_off + 6 - r.samples));
+  r.engine.collect_garbage();
+  CHECK(timeline.seen(SnapEvent::LastRead, old_version) && timeline.seen(SnapEvent::Collected, old_version));
+  CHECK(seen(Event::Off, 40, old_off) == 1);  // sustained note paid its ORIGINAL Off across the cutover
+  CHECK(!timeline.overflow);
+  r.stop();
+}
+
+void ui_edit_session_during_playback() {
+  auto p = project(true);
+  for (auto& t : p.tracks) t.arrangement.clear();
+  for (auto& clip : p.clips) {
+    clip.lanes.clear();
+    for (auto& n : clip.notes) n.id = clip.next_note_id++;
+  }
+  SessionFileLayout board;
+  board.present = true;
+  const auto a = p.clips[0].id, bass = p.clips[1].id;
+  board.tracks[0][0] = {a, false};
+  board.tracks[0][2] = {0, true};
+  board.tracks[1][0] = {bass, false};
+  board.tracks[1][1] = {a, false};  // a shared clip must not be mutable through this alias
+  SessionScreen ui(p, board);
+  auto& app = ui.app;
+  ui.frame(); ui.tap(kR2); ui.tap(kL);
+  const auto drum = app.engine().session_capture(0);
+  CHECK(drum.run && drum.clip == a);
+  ui.tap(kRight); ui.tap(kA);  // a different track, not started
+  CHECK(app.session_roll() && app.open_clip() && app.open_clip()->id == bass);
+  CHECK(app.engine().session_capture(0).run == drum.run && !app.editor_session_capture().run);
+  const auto n = app.open_clip()->notes.size();
+  ui.tap(kRight); ui.tap(kRight); ui.tap(kRight); ui.tap(kA); // past the held note at beat one
+  CHECK(app.open_clip()->notes.size() == n+1);
+  ui.tap(kSelect | kB);
+  CHECK(app.open_clip()->notes.size() == n);
+  ui.tap(kSelect | kA);
+  CHECK(app.open_clip()->notes.size() == n+1);
+  ui.tap(kL | kX);  // dual-mode editor remains available when no playhead belongs here
+  CHECK(!app.editor_session_capture().run);
+  ui.tap(kL2);
+  CHECK(app.view() == App::View::Session && app.engine().playing());
+  ui.focused(0,1);
+
+  ui.tap(kDown); ui.tap(kA);
+  CHECK(app.open_clip() && app.open_clip()->id == a && !app.editor_session_capture().run);
+  const auto old_drum = *app.open_clip();
+  CHECK(!app.add_editor_note(a, note(Q/3, 77, Q/4)));
+  CHECK(*app.open_clip() == old_drum);  // even though the assigned track has no playing clip
+  ui.tap(kL2); ui.tap(kUp); ui.tap(kLeft);
+  ui.tap(kX);
+  if (ui.menu_row("Duplicate to empty slot") >= 0) ui.tap(kA);
+  CHECK(app.inspector_title() == "Duplicate to empty slot");
+  CHECK(std::none_of(app.inspector_fields().begin(), app.inspector_fields().end(),
+                     [](const auto& f) { return f.label == "Scene 3"; }));  // preserve STOP
+  if (ui.menu_row("Scene 2") >= 0) ui.tap(kA);
+  ui.focused(1,0);
+  CHECK(app.project().clips.size() == p.clips.size()+1 && app.project().clips.back().id != a);
+  const auto copy = app.project().clips.back().id;
+  CHECK(app.engine().session_capture(0).run == drum.run);
+  ui.tap(kA);
+  CHECK(app.open_clip() && app.open_clip()->id == copy && !app.editor_session_capture().run);
+  CHECK(app.add_editor_note(copy, note(Q/3, 74, Q/4)));
+  ui.tap(kL2);
+  CHECK(app.engine().session_capture(0).clip == a && app.engine().session_state(0).queued == -1);
+  ui.tap(kL);
+  CHECK(app.engine().session_state(0).queued == 1);
+  ui.tap(kA);  // exact queued destination, still not actually playing
+  CHECK(app.editor_session_status(app.editor_session_capture()) == "EDIT / QUEUED");
+  CHECK(!app.add_editor_note(copy, note(Q/4, 76, Q/4)));
+  ui.tap(kL2); ui.tap(kL);  // same cue cancels with the existing tap policy
+  ui.tap(kUp); ui.tap(kA); ui.frame();
+  CHECK(app.editor_session_capture().run == drum.run);
+  CHECK(app.add_editor_note(a, note(Q/4, 42, Q/4)));
+  CHECK(app.editor_session_status(app.editor_session_capture()) == "PLAYING / NEXT LOOP");
+  CHECK(app.engine().session_capture(0).note_revision == 0);
+  ui.frame();
+  const auto audio = [&](int blocks) {
+    std::array<float, 2*256> out{};
+    while (blocks--) ui.platform.audio_cb(ui.platform.audio_user, out.data(), 256);
+  };
+  audio(190);
+  ui.frame();
+  CHECK(app.editor_session_capture().run == drum.run && app.editor_session_capture().note_revision > 0);
+  ui.tap(kL2); ui.tap(kDown); ui.tap(kL);
+  CHECK(app.engine().session_capture(0).run == drum.run && app.engine().session_state(0).queued == 1);
+  audio(380);
+  ui.frame(); ui.tap(kA);
+  CHECK(app.editor_session_capture().run != drum.run && app.editor_session_capture().clip == copy);
+  ui.tap(kR | kStart);
+  CHECK(!app.engine().playing() && !app.editor_session_capture().run);
+  app.stop();
+}
 }
 
 int main() {
@@ -1491,6 +1647,8 @@ int main() {
   ui_create_session_clip_lengths();
   ui_save_exit_checkpoint();
   ui_save_exit_portable_checkpoint();
+  staged_session_notes();
+  ui_edit_session_during_playback();
   std::printf("Session gates: %d failed checks\n", failures);
   return failures ? 1 : 0;
 }

@@ -138,7 +138,14 @@ class App {
   Clip* open_clip();
   const Clip* open_clip() const { return const_cast<App*>(this)->open_clip(); }
   bool session_roll() const { return view_ == View::PianoRoll && session_editor_.epoch != 0; }
+  bool session_roll_live() const { return session_roll() && (engine_->playing() || session_locked()); }
   bool create_clip_in_session_roll();
+  Engine::SessionCaptureStamp editor_session_capture() const;
+  std::string editor_session_status(const Engine::SessionCaptureStamp& stamp) const;
+  uint32_t add_editor_note(ClipId clip, Note note);
+  bool change_editor_note(ClipId clip, const Note& note);
+  bool remove_editor_note(ClipId clip, uint32_t id);
+  void set_session_edit_panel() { session_edit_panel_ = true; }
   void open(int track, const Placement& pl);  // makes `pl` the track's open clip
   void show(View v);
   // Moves through the displayed tabs, wrapping round.
@@ -534,6 +541,8 @@ class App {
   float scale_ = 1;
   const bool session_prototype_;
   SessionSlotKey session_editor_;
+  ClipId session_editor_clip_ = 0;  // a replaced slot must never retarget a held gesture
+  std::array<SnapSession::NoteEdit, SessionGrid::kColumns> session_note_edits_{};
   int session_row_ = 0, session_column_ = 0;
   SessionSlotKey session_cursor_{};  // keep the cell attached to its track/scene across view changes
   SessionSlotKey session_launch_press_{};  // L1 tap: remember its cell while checking for L1+Y
@@ -655,6 +664,7 @@ class App {
   int song_name_entry_ = -1;
   uint64_t session_request_ = 0, session_seen_reply_ = 0;
   bool session_route_panel_ = false;  // the only Session inspector accepting input while playing
+  bool session_edit_panel_ = false;   // only Note-safe Piano Roll panel rows stay actionable live
   std::array<uint16_t, SessionGrid::kColumns> session_seen_routes_{};
   bool session_seen_playing_ = false;
   bool session_locked() const;
@@ -663,6 +673,11 @@ class App {
   void restore_session_cursor();
   Tick new_session_clip_length() const;
   void open_session_editor(SessionSlotKey key);
+  void choose_session_variant(SessionSlotKey source);
+  bool can_duplicate_live_session_clip();
+  std::optional<SnapSession::NoteEdit> admit_editor_note(ClipId clip, bool locked);
+  void mark_editor_note(const SnapSession::NoteEdit& edit);
+  void undo_editor_notes(bool redo);
   void open_session_cell_menu();
   void open_session_reference_menu(SessionSlotKey key);
   void duplicate_session_clip(SessionSlotKey key, bool in_place);

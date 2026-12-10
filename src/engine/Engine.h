@@ -85,6 +85,7 @@ class Engine {
     ClipId clip = 0;
     Tick local = 0, length = 0;
     int64_t elapsed = 0;  // whole ticks since this launch; unlike local, never wraps at the clip end
+    uint64_t note_revision = 0;  // live Note payload actually applied to this run; not the mix snapshot revision
   };
   struct SessionEvent {
     enum Kind { Switch, On, Off, Lane, Parameter, Control } kind;
@@ -592,6 +593,7 @@ class Engine {
     std::atomic<ClipId> clip{0};
     std::atomic<Tick> length{0};
     std::atomic<int64_t> elapsed{0};
+    std::atomic<uint64_t> note_revision{0};
   };
   std::array<CaptureColumn, SessionGrid::kColumns> capture_columns_{};
   bool capture_visible_ = false;  // audio writer only
@@ -601,6 +603,10 @@ class Engine {
     uint64_t sequence = 0;
     double origin = 0;
     double last = -1;  // previous local tick visited, including earlier clip loops
+    const Snapshot* note_owner = nullptr;  // pins only the immutable Note payload below
+    const SnapClip* earlier_notes = nullptr;
+    double note_edge = 0;
+    uint64_t note_edit_revision = 0, note_applied_revision = 0;
   };
   struct SessionPending {
     int scene = -1;
@@ -611,6 +617,12 @@ class Engine {
     int source_row = -1;        // source cell for a launch, even if it resolved to STOP
   };
   std::array<SessionRun, SessionGrid::kColumns> session_runs_{};
+  // At most one old payload per active column. Both the pinned and not-yet-returned
+  // snapshots stay here until the original bounded retirement queue has room.
+  std::array<Snapshot*, SessionGrid::kColumns + 1> session_note_owners_{};  // one transient adoption slot
+  bool session_pins(const Snapshot* snapshot) const noexcept;
+  void collect_session_note_owners() noexcept;
+  void publish_retired_snapshot(Snapshot* snapshot) noexcept;
   std::array<SessionPending, SessionGrid::kColumns> session_pending_{};
   uint64_t session_run_counter_ = 0, session_note_counter_ = 0;
   // A second coordinate of the SAME transport: the unwrapped beat, for Session loop phase

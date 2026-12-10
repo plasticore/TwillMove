@@ -1014,6 +1014,16 @@ bool EditHistory::mix_destination_pending(bool redo) const {
   });
 }
 
+bool EditHistory::clip_notes_pending(ClipId clip, bool redo) const {
+  const auto& stack = redo ? redo_ : undo_;
+  if (stack.empty() || stack.back().empty()) return false;
+  return std::all_of(stack.back().begin(), stack.back().end(), [clip](const Edit& e) {
+    return e.clip_id == clip &&
+        (e.kind == Edit::Kind::AddNote || e.kind == Edit::Kind::RemoveNote || e.kind == Edit::Kind::ChangeNote) &&
+        !e.note.num_locks && !e.note_after.num_locks;
+  });
+}
+
 bool EditHistory::undo_removes_session_clip(const SessionGrid& grid) const {
   if (undo_.empty()) return false;
   return std::any_of(undo_.back().begin(), undo_.back().end(), [&](const Edit& edit) {

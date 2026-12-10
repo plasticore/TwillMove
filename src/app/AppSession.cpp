@@ -98,7 +98,7 @@ bool App::send_session_at(SessionSlotKey target, Engine::SessionAction action, b
     return false;
   }
   sync_engine();
-  if (synced_session_ != session_grid_.generation) {
+  if (synced_session_ != session_grid_.generation || synced_revision_ != history_.revision()) {
     message("Waiting for the audio snapshot", 2);
     return false;
   }
@@ -182,9 +182,9 @@ void App::handle_session() {
       message("Clear the STOP cell with X first", 3);
       return;
     }
+    if (slot->clip) { open_session_editor(key); return; }
     if (!edit_session_cell_allowed()) return;
-    if (slot->clip) open_session_editor(key);
-    else if (history_.create_session_clip(key, new_session_clip_length()))
+    if (history_.create_session_clip(key, new_session_clip_length()))
       message("Clip created. Press A to edit.", 3);
     else message("Could not create the Session clip", 3);
   }
@@ -252,16 +252,143 @@ void App::open_session_editor(SessionSlotKey key) {
     message("Session clip is unavailable", 3);
     return;
   }
+  if (view_ == View::PianoRoll) {
+    roll_->finish_edit();
+    close_inspector();
+  }
   set_track(session_grid_.track_index(project_, session_column_));
   show(View::PianoRoll);
   session_editor_ = key;
+  session_editor_clip_ = slot->clip;
+  input_.wait_for_neutral();  // opening/selecting a clip is not an editor note press
   invalidate_all();
+}
+
+Engine::SessionCaptureStamp App::editor_session_capture() const {
+  if (!session_roll() || !engine_->playing() || synced_session_ != session_grid_.generation ||
+      engine_->playing_revision() < session_layout_snapshot_) return {};
+  const int col = session_grid_.column_for_track(session_editor_.track);
+  const auto stamp = engine_->session_capture(col);
+  const Clip* clip = open_clip();
+  if (!clip || !stamp.run || stamp.epoch != session_editor_.epoch || stamp.scene != session_editor_.scene ||
+      stamp.track != session_editor_.track || stamp.clip != session_editor_clip_ ||
+      stamp.length != clip->loopLengthTicks() || stamp.local < 0 || stamp.local >= stamp.length) return {};
+  return stamp;
+}
+
+std::string App::editor_session_status(const Engine::SessionCaptureStamp& stamp) const {
+  if (!session_roll()) return {};
+  const int col = session_grid_.column_for_track(session_editor_.track);
+  const int row = session_grid_.row_for_scene(session_editor_.scene);
+  if (col < 0 || row < 0) return "SESSION / STALE";
+  const auto state = engine_->session_state(col);
+  if (stamp.run) {
+    if (std::any_of(session_note_edits_.begin(), session_note_edits_.end(), [&](const auto& edit) {
+          return edit.run == stamp.run && edit.key.epoch == stamp.epoch && edit.key.scene == stamp.scene &&
+                 edit.key.track == stamp.track && edit.clip == stamp.clip && edit.revision > stamp.note_revision;
+        })) return "PLAYING / NEXT LOOP";
+    return state.queued == row ? "PLAYING / QUEUED" : "EDIT / PLAYING";
+  }
+  if (state.queued == row) return "EDIT / QUEUED";
+  if (state.active == row && engine_->playing()) return "EDIT / SILENT";
+  return "EDIT / SESSION " + std::to_string(row + 1);
+}
+
+std::optional<SnapSession::NoteEdit> App::admit_editor_note(ClipId id, bool locked) {
+  const auto refuse = [this](const char* why) -> std::optional<SnapSession::NoteEdit> {
+    message(why, 2); return std::nullopt;
+  };
+  if (!session_roll()) return !session_locked() ? std::optional{SnapSession::NoteEdit{}} : std::nullopt;
+  if (id != session_editor_clip_ || !open_clip()) return refuse("The Session clip changed. Open it again.");
+  if (!session_roll_live()) return SnapSession::NoteEdit{};
+  if (!engine_->playing() || song_busy() || sampling_ || recording_ || music_capture_claimed() || arp_.take)
+    return refuse("Finish transport or recording before editing notes");
+  if (locked) return refuse("Stop playback to edit notes with parameter locks");
+  if (synced_session_ != session_grid_.generation || engine_->playing_revision() < session_layout_snapshot_ ||
+      Engine::reply_sequence(engine_->session_reply()) < session_request_)
+    return refuse("Track layout or launch not yet confirmed. Retry.");
+  const auto states = engine_->session_states();
+  const int edit_col = session_grid_.column_for_track(session_editor_.track);
+  const int edit_row = session_grid_.row_for_scene(session_editor_.scene);
+  Engine::SessionCaptureStamp stamp{};
+  for (int col = 0; col < SessionGrid::kColumns; ++col) {
+    const auto& column = session_grid_.columns[col];
+    const auto state = states[col];
+    if (state.queued >= 0 && state.queued < SessionGrid::kScenes && column.clips[state.queued] == id)
+      return refuse("That clip is queued. Wait or cancel its launch.");
+    if (state.active >= 0 && state.active < SessionGrid::kScenes && column.clips[state.active] == id) {
+      if (col != edit_col || state.active != edit_row)
+        return refuse("This shared clip is playing in another Session cell");
+      stamp = editor_session_capture();
+      if (!stamp.run) return refuse("Wait for the active clip to settle before editing");
+    }
+  }
+  for (const auto& track : project_.tracks) {
+    const int col = session_grid_.column_for_track(track.session_id);
+    const bool arrangement = col < 0 || (!states[col].muted && states[col].active < 0) ||
+                             states[col].queued == SessionGrid::kScenes + 1;
+    if (arrangement && std::any_of(track.arrangement.begin(), track.arrangement.end(),
+                                  [id](const Placement& pl) { return pl.clip_id == id; }))
+      return refuse("This shared clip can play in Arrangement. Stop or use an independent copy.");
+  }
+  return stamp.run ? SnapSession::NoteEdit{session_editor_, id, stamp.run, 0} : SnapSession::NoteEdit{};
+}
+
+void App::mark_editor_note(const SnapSession::NoteEdit& edit) {
+  if (!edit.run) return;  // only the exact active loop needs an audio-side cutover
+  const int col = session_grid_.column_for_track(edit.key.track);
+  if (col >= 0) {
+    session_note_edits_[col] = edit;
+    session_note_edits_[col].revision = history_.revision();
+  }
+}
+
+uint32_t App::add_editor_note(ClipId id, Note note) {
+  const auto edit = admit_editor_note(id, bool(note.num_locks));
+  if (!edit) return 0;
+  const auto added = history_.add_note(id, note);
+  if (added) mark_editor_note(*edit);
+  return added;
+}
+
+bool App::change_editor_note(ClipId id, const Note& note) {
+  const Clip* clip = project_.find_clip(id);
+  const Note* old = clip ? clip->find(note.id) : nullptr;
+  if (!old) return false;
+  const auto edit = admit_editor_note(id, old->num_locks || note.num_locks);
+  if (!edit || !history_.change_note(id, note)) return false;
+  mark_editor_note(*edit);
+  return true;
+}
+
+bool App::remove_editor_note(ClipId id, uint32_t note_id) {
+  const Clip* clip = project_.find_clip(id);
+  const Note* note = clip ? clip->find(note_id) : nullptr;
+  if (!note) return false;
+  const auto edit = admit_editor_note(id, bool(note->num_locks));
+  if (!edit || !history_.remove_note(id, note_id)) return false;
+  mark_editor_note(*edit);
+  return true;
+}
+
+void App::undo_editor_notes(bool redo) {
+  if (!history_.clip_notes_pending(session_editor_clip_, redo)) {
+    message("Only this clip's note edits can be undone during playback", 3);
+    return;
+  }
+  const auto edit = admit_editor_note(session_editor_clip_, false);
+  if (edit && (redo ? history_.redo() : history_.undo())) {
+    mark_editor_note(*edit);
+    message(redo ? "Redone" : "Undone");
+  }
 }
 
 bool App::create_clip_in_session_roll() {
   if (!session_roll() || !edit_session_cell_allowed()) return false;
   const auto slot = session_grid_.slot(session_editor_);
-  return slot && !slot->clip && !slot->stop && history_.create_session_clip(session_editor_, new_session_clip_length());
+  if (!slot || slot->clip || slot->stop || session_editor_clip_) return false;
+  session_editor_clip_ = history_.create_session_clip(session_editor_, new_session_clip_length());
+  return session_editor_clip_ != 0;
 }
 
 void App::play_session_editor() {
@@ -343,6 +470,52 @@ void App::duplicate_session_clip(SessionSlotKey key, bool in_place) {
   }
 }
 
+bool App::can_duplicate_live_session_clip() {
+  if (song_busy() || sampling_ || music_capture_claimed() || recording_ || arp_.take) {
+    message("Finish Song or recording before making a variant", 3);
+    return false;
+  }
+  const auto states = engine_->session_states();
+  if (synced_session_ != session_grid_.generation || engine_->playing_revision() < session_layout_snapshot_ ||
+      Engine::reply_sequence(engine_->session_reply()) < session_request_ ||
+      std::any_of(states.begin(), states.end(), [](const auto& state) { return state.queued >= 0; })) {
+    message("Wait for queued launches before making a variant", 3);
+    return false;
+  }
+  return true;
+}
+
+void App::choose_session_variant(SessionSlotKey source) {
+  const auto value = session_grid_.slot(source);
+  const int col = session_grid_.column_for_track(source.track);
+  if (!value || !value->clip || value->stop || session_grid_.track_index(project_, col) < 0 ||
+      !can_duplicate_live_session_clip()) return;
+  std::vector<InspectorField> choices;
+  const auto revision = history_.revision();
+  for (int row = 0; row < SessionGrid::kScenes; ++row) {
+    const auto destination = session_grid_.slot_key(row, col);
+    const auto vacant = session_grid_.slot(destination);
+    if (!vacant || vacant->clip || vacant->stop) continue;
+    choices.push_back({"Scene " + std::to_string(row + 1), [] { return std::string("Empty"); }, nullptr,
+      [this, revision, source, destination, source_id = value->clip] {
+        if (!can_duplicate_live_session_clip()) return;
+        const auto current = session_grid_.slot(source);
+        const Clip* original = current && !current->stop && current->clip == source_id
+            ? project_.find_clip(source_id) : nullptr;
+        if (revision != history_.revision() || !original || !focus_session_slot(destination) ||
+            !history_.write_session_clip(destination, {}, *original)) {
+          message("The source or destination changed. Choose the slot again.", 3);
+          return;
+        }
+        close_inspector();
+        message("Independent copy created. L1 launches it.", 3);
+      }});
+  }
+  if (choices.empty()) { message("No empty cell on this track", 3); return; }
+  open_inspector("Duplicate to empty slot", std::move(choices), "The original keeps playing. The copy has its own notes.");
+  session_route_panel_ = true;
+}
+
 void App::open_session_cell_menu() {
   const auto key = session_grid_.slot_key(session_row_, session_column_);
   const auto slot = session_grid_.slot(key);
@@ -377,6 +550,12 @@ void App::open_session_cell_menu() {
   };
   const bool playing = engine_->playing();
   if (playing || session_locked()) {
+    if (slot->clip && !slot->stop) {
+      items.push_back({"Edit clip", [] { return std::string("Piano Roll"); }, nullptr,
+                       [this, key] { open_session_editor(key); }});
+      items.push_back({"Duplicate to empty slot", [] { return std::string("Independent"); }, nullptr,
+                       [this, key] { choose_session_variant(key); }});
+    }
     items.push_back({"Return track to Arrangement", [] { return std::string(); }, nullptr, back_to_arrangement});
     items.push_back({"Mute track (STOP)", [] { return std::string(); }, nullptr, [this, key] {
       if (focus_session_slot(key) && send_session(Engine::SessionAction::StopTrack)) close_inspector();
@@ -517,12 +696,13 @@ void App::pointer_session(const Gesture& g) {
             set_performance_focus(session_grid_.slot_key(row, col));
           return;  // performance Control never edits Clips or invokes the Browse menu
         }
-        if (g.button == 2 || (g.taps >= 2 && (engine_->playing() || session_locked()))) {
-          open_session_cell_menu();
-        } else if (g.taps >= 2 && edit_session_cell_allowed()) {
+        if (g.button == 2) open_session_cell_menu();
+        else if (g.taps >= 2) {
           const auto key = session_grid_.slot_key(row, col);
           const auto slot = session_grid_.slot(key);
-          if (slot && (slot->clip || (!slot->stop && history_.create_session_clip(key, new_session_clip_length()))))
+          if (slot && slot->clip && !slot->stop) open_session_editor(key);
+          else if (slot && !slot->stop && edit_session_cell_allowed() &&
+                   history_.create_session_clip(key, new_session_clip_length()))
             open_session_editor(key);
         }
         return;
