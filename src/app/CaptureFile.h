@@ -15,6 +15,7 @@ constexpr uint64_t kCaptureFileMaxFrames = uint64_t(kCaptureFileRate) * 30;
 constexpr size_t kCaptureFloatHeaderBytes = 58;
 
 enum class CapturePublish { Saved, Failed, Uncertain };
+enum class CaptureDestination { RecordedSample, LoopRender };
 // Scoped test seam for real I/O: optional errno injection at a concrete boundary and an
 // upper bound on each read/write transfer. No global environment/authority overrides.
 enum class CapturePoint {
@@ -49,14 +50,16 @@ class CaptureFile {
   // Owned by a single non-RT consumer. Pins a copy of the Platform root; no borrowed App,
   // Engine, PCM, project, or pathname survives any call. The optional fault context must
   // remain valid if supplied. One writer instance per attempt; discard before reusing.
-  bool begin(int root_fd, std::string& error, const CaptureIo* io = nullptr);
+  bool begin(int root_fd, std::string& error, const CaptureIo* io = nullptr,
+             CaptureDestination destination = CaptureDestination::RecordedSample);
   bool append(uint64_t first_frame, const float* stereo, size_t frames, std::string& error);
   bool seal(uint64_t begin_frame, uint64_t end_exclusive, std::string& error);
   const CaptureOverview& overview() const;
   // Optional review by the caller. Allocate at most max_bytes and leave out alone on failure.
   bool read_sealed(std::vector<uint8_t>& out, size_t max_bytes, std::string& error) const;
   // basename has no extension. The final relative path includes the actual collision-free
-  // name under samples/Recorded. Uncertain never authorizes a project assignment; relative
+  // name under samples/Recorded or renders, selected at begin(). Uncertain never
+  // authorizes a project assignment; relative
   // is then populated only if we re-read and verified that exact published file.
   CapturePublish publish(const std::string& basename, std::string& relative, std::string& error);
   void discard() noexcept;

@@ -19,6 +19,7 @@ namespace {
 using Phase = AppCaptureState::Phase;
 
 constexpr const char* kMusicCaptureTitle = "Music capture";
+constexpr const char* kSessionOutputTitle = "Export Session";
 
 const char* capture_failure(MusicCaptureState state) {
   switch (state) {
@@ -29,6 +30,9 @@ const char* capture_failure(MusicCaptureState state) {
     case MusicCaptureState::ProjectChanged: return "Project changed; no take kept";
     case MusicCaptureState::AuditionBusy: return "An audition is still in the mix. Let it finish and retry.";
     case MusicCaptureState::Empty: return "No frames recorded";
+    case MusicCaptureState::LoopChanged: return "Playing clip changed or stopped; no loop saved";
+    case MusicCaptureState::LoopTooLong: return "Loop exceeds the 30 s WAV limit";
+    case MusicCaptureState::OutputBoost: return "Turn Output boost off. Restart if boost still affects the mix.";
     default: return "Capture did not finish";
   }
 }
@@ -52,6 +56,25 @@ std::string take_base(const App::CaptureTarget& target, bool device) {
   return name + (device ? "Input take" : "Music take");
 }
 
+bool loop_render_path(const std::string& path) {
+  constexpr std::string_view dir = "renders/";
+  return path.size() > dir.size() + 4 && path.compare(0, dir.size(), dir) == 0 &&
+      path.find('/', dir.size()) == std::string::npos && path.compare(path.size() - 4, 4, ".wav") == 0;
+}
+
+std::string loop_basename(const std::string& project) {
+  if (portable_leaf(project + " Loop")) return project + " Loop";
+  std::string base;
+  for (const unsigned char ch : project) {
+    if (base.size() >= 28) break;
+    const bool alnum = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9');
+    if (alnum || (!base.empty() && (ch == ' ' || ch == '-' || ch == '_'))) base += char(ch);
+  }
+  while (!base.empty() && base.back() == ' ') base.pop_back();
+  if (!base.empty() && portable_leaf(base + " Loop")) return base + " Loop";
+  return "Session Loop";
+}
+
 std::string capture_duration(uint64_t frames, bool with_limit = false) {
   char text[40];
   std::snprintf(text, sizeof text, with_limit ? "%.1f / 30 s" : "%.2f s", double(frames) / MusicCapture::kSampleRate);
@@ -68,8 +91,9 @@ uint64_t decode_cost(const PortableAudioInfo& info, size_t wav_bytes) {
 }
 }  // namespace
 
-void CaptureWork::drain(const std::shared_ptr<MusicCapture>& reader, int root, uint64_t take) {
-  if (file.begin(root, reason)) {
+void CaptureWork::drain(const std::shared_ptr<MusicCapture>& reader, int root, uint64_t take,
+                        CaptureDestination destination) {
+  if (file.begin(root, reason, nullptr, destination)) {
     std::array<float, 2 * 1024> buffer;
     while (!abandoned.load(std::memory_order_acquire)) {
       // Observe a terminal state before the final read: all prior committed samples
@@ -176,7 +200,87 @@ bool App::music_capture_claimed() const { return capture_ && capture_->work && !
 
 bool App::capture_saving() const { return capture_ && capture_->phase == Phase::Saving; }
 
+bool App::session_output_panel() const {
+  return inspector_open() && inspector_title() == kSessionOutputTitle;
+}
+
+void App::add_session_output_fields(std::vector<InspectorField>& items, SessionSlotKey key) {
+  if (p_.portable_root_fd() < 0) return;
+  items.push_back({"Export", [] { return std::string("Project / WAV"); }, nullptr,
+                   [this, key] { open_session_outputs(key); }});
+}
+
+void App::open_session_outputs(SessionSlotKey key) {
+  session_output_key_ = key;
+  std::vector<InspectorField> fields;
+  fields.push_back({"Save editable project", [] { return std::string("Portable copy"); }, nullptr,
+                    [this] { name_portable_copy(true); }});
+  const auto* state = capture_.get();
+  if (state && state->loop && state->work) {
+    fields.push_back({"Loop WAV", [this] {
+      const auto& a = *capture_;
+      switch (a.phase) {
+        case Phase::Starting: return std::string("Waiting for next downbeat");
+        case Phase::Recording: return capture_duration(received_frames(a.info));
+        case Phase::Cancelling: return std::string("Cancelling");
+        default: return std::string("Checking and saving");
+      }
+    }, nullptr});
+    if (state->phase != Phase::Saving && state->phase != Phase::Cancelling)
+      fields.push_back({"Cancel loop WAV", [] { return std::string(); }, nullptr,
+                        [this] { discard_music_capture(); }});
+  } else {
+    fields.push_back({"Save next loop WAV", [] { return std::string("Master mix"); }, nullptr,
+                      [this, key] { start_session_loop_export(key); }});
+  }
+  open_inspector(kSessionOutputTitle, std::move(fields),
+                 "Play the selected clip. WAV records the next full cycle of the whole mix (up to 30 s).");
+  session_route_panel_ = true;  // both actions leave transport and project content untouched
+}
+
+void App::start_session_loop_export(SessionSlotKey key) {
+  if ((capture_ && capture_->work) || instrument_->recorder_open()) {
+    message("Finish or cancel the other recording first", 4);
+    return;
+  }
+  if (!audio_ok_ || !capture_file_supported(p_.portable_root_fd())) {
+    message("No protected WAV export folder or audio output", 4);
+    return;
+  }
+  if (boost_db_) { message("Turn Output boost off before exporting the exact mix", 5); return; }
+  const auto slot = session_grid_.slot(key);
+  const auto source = engine_->session_capture(session_grid_.column_for_track(key.track));
+  if (!slot || !slot->clip || song_busy() || !source.run || source.epoch != key.epoch ||
+      source.scene != key.scene || source.track != key.track || source.clip != slot->clip) {
+    message("Launch this clip before exporting its next loop", 5);
+    return;
+  }
+  if (!capture_) capture_ = std::make_unique<AppCaptureState>();
+  const uint64_t take = engine_->start_session_loop_capture(mix_project_generation_, source);
+  if (!take) { message("Previous recording is still closing", 3); return; }
+  auto& a = *capture_;
+  a.target = {};
+  a.take = take;
+  a.info = {};
+  a.phase = Phase::Starting;
+  a.device = a.assign = a.stop_posted = false;
+  a.loop = true;
+  a.notice.clear();
+  a.loop_basename = loop_basename(project_.name);
+  a.work = std::make_unique<CaptureWork>();
+  auto* w = a.work.get();
+  const auto reader = engine_->music_capture_reader();
+  const int root = p_.portable_root_fd();
+  w->thread = std::thread([w, reader, root, take] { w->drain(reader, root, take, CaptureDestination::LoopRender); });
+  if (session_output_panel()) open_session_outputs(key);
+  message("Waiting for the next full loop", 4);
+}
+
 void App::open_music_capture(int track, int slot) {
+  if (capture_ && capture_->loop && capture_->work) {
+    message("Finish or cancel the loop WAV export first", 4);
+    return;
+  }
   if (instrument_->recorder_open() || (capture_ && capture_->work && capture_->device)) {
     message("Close Device Input before recording Music", 3);
     return;
@@ -248,7 +352,7 @@ void App::start_music_capture() {
   a.take = take;
   a.info = {};
   a.phase = Phase::Starting;
-  a.device = a.assign = a.stop_posted = false;
+  a.device = a.loop = a.assign = a.stop_posted = false;
   a.notice.clear();
   a.work = std::make_unique<CaptureWork>();
   auto* w = a.work.get();
@@ -267,8 +371,8 @@ void App::stop_music_capture() {
 
 void App::discard_music_capture(bool hide) {
   if (!capture_ || capture_->device) return;
-  stop_capture_preview();
   auto& a = *capture_;
+  if (!a.loop) stop_capture_preview();
   if (a.phase == Phase::Saving) {  // a clicked Keep publishes separately, never into the next project
     if (hide) a.assign = false;
   } else if (a.take && a.work) {
@@ -283,25 +387,27 @@ void App::discard_music_capture(bool hide) {
   }
   if (hide) {
     a.target = {};
-    if (music_capture_panel()) close_inspector();
-  } else if (music_capture_panel()) refresh_music_capture_panel();
+    if (music_capture_panel() || session_output_panel()) close_inspector();
+  } else if (a.loop && session_output_panel()) open_session_outputs(session_output_key_);
+  else if (music_capture_panel()) refresh_music_capture_panel();
 }
 
 void App::publish_music_capture(bool assign) {
   auto& a = *capture_;
-  if (a.phase != Phase::Review || !a.work || !a.work->sealed) return;
+  if (a.phase != Phase::Review || !a.work || !a.work->sealed || (a.loop && assign)) return;
   if (assign && !capture_target_current(a.target)) {
     message("Sample slot changed. Use Keep WAV instead.", 4);
     return;
   }
-  stop_capture_preview();
+  if (!a.loop) stop_capture_preview();
   a.assign = assign;
   a.phase = Phase::Saving;
   a.notice.clear();
   auto* w = a.work.get();  // the completed drain was joined before Review
   w->done.store(false, std::memory_order_relaxed);
-  w->thread = std::thread([w, base = take_base(a.target, false)] { w->publish(-1, base, {}); });
-  refresh_music_capture_panel();
+  const auto base = a.loop ? a.loop_basename : take_base(a.target, false);
+  w->thread = std::thread([w, base] { w->publish(-1, base, {}); });
+  if (!a.loop) refresh_music_capture_panel();
 }
 
 bool App::save_device_capture(const CaptureTarget& target, std::vector<uint8_t> wav, bool assign) {
@@ -402,8 +508,9 @@ void App::pump_capture() {
   const auto was = a.phase;
   if (a.phase == Phase::Saving && w.done.load(std::memory_order_acquire)) {
     w.join();
-    const bool device = a.device;
-    const bool saved = w.published == CapturePublish::Saved && recorded_sample_path(w.path);
+    const bool device = a.device, loop = a.loop;
+    const bool saved = w.published == CapturePublish::Saved &&
+        (loop ? loop_render_path(w.path) : recorded_sample_path(w.path));
     if (saved) {
       std::string error;
       const bool assigned = a.assign && assign_capture(a.target, w.path, w.published_bytes, error);
@@ -412,7 +519,7 @@ void App::pump_capture() {
       else if (a.assign) note += "; not assigned: " + error;
       message(note, 6);
     } else if (w.published == CapturePublish::Uncertain) {
-      show_notice("WAV not assigned", w.path.empty() ? "WAV publication could not be confirmed."
+      show_notice(loop ? "Loop WAV not confirmed" : "WAV not assigned", w.path.empty() ? "WAV publication could not be confirmed."
                                                       : "Verify the file before using it: " + w.path);
     } else {
       const std::string error = w.reason.empty() ? "An unverified file was not assigned" : w.reason;
@@ -421,14 +528,14 @@ void App::pump_capture() {
     if (device && w.published != CapturePublish::Failed) instrument_->finish_device_capture();
     // A failed Device save leaves the original take available for retry. The Music writer
     // retains its verified review stage only when publish has not crossed the commit point.
-    if (!device && w.published == CapturePublish::Failed) {
+    if (!device && !loop && w.published == CapturePublish::Failed) {
       a.phase = Phase::Review;
     } else {
       a.work.reset();
       a.phase = Phase::Ready;
       a.notice.clear();
     }
-    a.device = a.assign = false;
+    a.device = a.loop = a.assign = false;
   } else if (a.take) {
     auto info = engine_->music_capture_info(a.take);
     a.info = info;
@@ -445,20 +552,35 @@ void App::pump_capture() {
         const bool ok = !discard && w.sealed && info.successful();
         if (engine_->release_music_capture(a.take, !ok)) {
           a.take = 0;
-          if (ok) a.phase = Phase::Review;
-          else {
+          if (ok) {
+            a.phase = Phase::Review;
+            if (a.loop) publish_music_capture(false);  // "Save next loop WAV" already chose publication
+          } else {
             if (!discard) {
               a.notice = w.reason.empty() ? capture_failure(info.state) : w.reason;
               message(a.notice, 5);
             }
             a.work.reset();
+            a.loop = false;
             a.phase = discard ? Phase::Ready : Phase::Error;
           }
         }
       }
     }
   }
-  if (music_capture_panel()) {
+  if (session_output_panel()) {
+    if (was != a.phase) {
+      const auto selected = inspector_fields_[size_t(inspector_sel_)].label;
+      open_session_outputs(session_output_key_);
+      const auto next = std::find_if(inspector_fields_.begin(), inspector_fields_.end(),
+                                     [&selected](const InspectorField& f) { return f.label == selected; });
+      if (next != inspector_fields_.end()) select_inspector_row(int(next - inspector_fields_.begin()));
+      else if (input_.pressed(kA)) input_.consume_held();  // don't activate another row when Cancel disappears
+    } else if (a.loop && p_.micros() - a.last_redraw >= 150000) {
+      a.last_redraw = p_.micros();
+      invalidate(inspector_rect_);
+    }
+  } else if (music_capture_panel()) {
     if (was != a.phase) refresh_music_capture_panel();
     const uint64_t now = p_.micros();
     if (now - a.last_redraw >= 150000) {

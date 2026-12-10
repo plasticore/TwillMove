@@ -511,6 +511,7 @@ void Engine::apply_command(const Command& c) {
       finish_song(SessionResult::Applied);
       break;
     case Command::Stop:
+      music_capture_->refuse_loop(MusicCaptureState::LoopChanged);
       arp_transport_change(false);
       clear_performance_axes();
       performance_ = {};
@@ -544,6 +545,7 @@ void Engine::apply_command(const Command& c) {
       stop_generation_.fetch_add(1, std::memory_order_release);
       break;
     case Command::Locate:
+      music_capture_->refuse_loop(MusicCaptureState::LoopChanged);
       arp_transport_change(false);
       reset_midi_cc();
       tick_ = anchor_tick_ = phase_anchor_ = c.value;
@@ -556,7 +558,9 @@ void Engine::apply_command(const Command& c) {
   elapsed_ticks_.store(elapsed_, std::memory_order_relaxed);
       break;
     case Command::Audition: {
-      if (music_capture_->audio_active()) break;
+      if (music_capture_->audio_loop_active())
+        music_capture_->refuse_loop(MusicCaptureState::AuditionBusy);  // don't change the ordinary audition
+      if (music_capture_->audio_active()) break;  // preserve the manual pre-master capture policy
       const int track = resolve_mix_input(c, c.track);
       if (snap_ && track >= 0 && track < int(snap_->tracks.size())) {
         Note n;
@@ -593,6 +597,7 @@ void Engine::apply_command(const Command& c) {
       anchor_clock_ = clock_;
       break;
     case Command::Preview:
+      if (c.sample) music_capture_->refuse_loop(MusicCaptureState::AuditionBusy);
       preview_ = c.sample;
       preview_pos_ = 0;
       break;
@@ -1862,6 +1867,50 @@ void Engine::publish_insert_meters() {
   was_insert_metered_ = next;
 }
 
+namespace {
+MusicLoopTarget loop_target(const Engine::SessionCaptureStamp& s) {
+  return {s.epoch, s.scene, s.track, s.run, s.clip, s.length, s.note_revision};
+}
+}  // namespace
+
+uint64_t Engine::start_session_loop_capture(uint64_t project, const SessionCaptureStamp& source) {
+  if (!project || !source.epoch || !source.scene || !source.track || !source.run ||
+      !source.clip || source.length <= 0) return 0;
+  return music_capture_->request_start(project, loop_target(source));
+}
+
+void Engine::loop_capture_clock(bool scheduled, double tps) {
+  if (!music_capture_->audio_loop_active()) return;
+  if (!snap_ || !playing_.load(std::memory_order_relaxed) || !session_mode_.load(std::memory_order_relaxed) ||
+      song_sequence_ || master_bypass_) {
+    music_capture_->refuse_loop(MusicCaptureState::LoopChanged);
+    return;
+  }
+  if (preview_) {
+    music_capture_->refuse_loop(MusicCaptureState::AuditionBusy);
+    return;
+  }
+  if (output_boost_.load(std::memory_order_relaxed) != 1.f) {
+    music_capture_->refuse_loop(MusicCaptureState::OutputBoost);
+    return;
+  }
+  const auto& target = music_capture_->loop_target();
+  for (int col = 0; col < SessionGrid::kColumns; ++col) {
+    if (snap_->session.columns[col].track != target.track) continue;
+    const auto source = session_capture(col);  // pointer-free acknowledgement from this same producer
+    if (!target.matches(loop_target(source))) break;
+    if (music_capture_->loop_preflight() &&
+        (!(tps > 0) || !std::isfinite(tps) ||
+         double(source.length) > tps * (MusicCapture::kMaxFrames + kSubBlock))) {
+      music_capture_->refuse_loop(MusicCaptureState::LoopTooLong);
+      return;
+    }
+    music_capture_->loop_clock(clock_, source.elapsed, scheduled, kOutputDelay);
+    return;
+  }
+  music_capture_->refuse_loop(MusicCaptureState::LoopChanged);
+}
+
 void Engine::capture_boundary(bool frames) {
   const auto* snapshot = snap_;
   music_capture_->audio_boundary(clock_, snapshot != nullptr, frames,
@@ -2021,6 +2070,9 @@ void Engine::render_block(float* out, int frames) {
     // A plugin block ends here: each plugin plays it, and it sounds over the one starting.
     if (clock_ % kPluginBlock == 0) run_plugins();
 #endif
+    // Read the previous acknowledged turn before scheduling this one. A request
+    // serviced at the next edge can capture that edge, without waiting an extra turn.
+    if (music_capture_->audio_loop_active()) loop_capture_clock(false, tps);
     if (playing && grid_start) {
       grid_phase_ = transport_phase(clock_, tps);
       if (session) {
@@ -2030,6 +2082,7 @@ void Engine::render_block(float* out, int frames) {
         playing = playing_.load(std::memory_order_relaxed);
         session = session_mode_.load(std::memory_order_relaxed);
       }
+      if (music_capture_->audio_loop_active()) loop_capture_clock(true, tps);
     }
     if (playing && grid_start) {
       // Notes for the whole grid block start at its first sample. Ticks come from the anchor
@@ -2146,10 +2199,18 @@ void Engine::render_block(float* out, int frames) {
     const GroupMixer<kSubBlock>::Buses buses{out + 2 * pos, bus_chorus, bus_delay, bus_reverb};
     if (group_mix) group_mixer_.begin();
     const uint16_t inserted_tracks = track_insert_mask_;
+    // Check retained history BEFORE processing: a bank can become truly clean by the
+    // end of this block while still having emitted its final audition frames into it.
+    bool master_audition = false;
+    if (inserted_tracks)
+      for (const auto& insert : track_inserts_) master_audition |= insert.audition_history();
+    if (group_mix)
+      for (const auto& insert : group_inserts_) master_audition |= insert.audition_history();
     if (inserted_tracks) prepare_track_inserts(n, group_mix, grid_end);
     for (int k = 0; k < n_jobs_; ++k) {
       const VoiceOut& vo = job_out_[k];
       if (vo.audition) {
+        master_audition = true;
         if (vo.sends) mark_audition_sends(vo.send_c, vo.send_d, vo.send_r, n);
         if (group_mix) group_mixer_.mark_audition_for_route(vo.tl, group_inserts_);
       }
@@ -2213,7 +2274,10 @@ void Engine::render_block(float* out, int frames) {
         if (lv.id == kParamSendDelay) send_d = lv.value;
         if (lv.id == kParamSendReverb) send_r = lv.value;
       }
-      if (pt.audition) mark_audition_sends(send_c, send_d, send_r, n);
+      if (pt.audition) {
+        master_audition = true;
+        mark_audition_sends(send_c, send_d, send_r, n);
+      }
       const float pan = std::max(-1.0f, std::min(1.0f, track_pan));
       const float gl = (pan > 0 ? 1 - pan : 1) * track_level, gr = (pan < 0 ? 1 + pan : 1) * track_level;
       const int at = int(clock_ % kPluginBlock);
@@ -2248,13 +2312,19 @@ void Engine::render_block(float* out, int frames) {
 
     // Internal capture: Music is dry + shared returns, before both master chains and file preview.
     // No second render, hardware resampling, output boost, limiter delay or device monitor.
-    music_capture_->append(clock_, block, size_t(n));
+    music_capture_->append_music(clock_, block, size_t(n));
+    master_audition |= audition_wet_ != 0 || clock_ < audition_chorus_until_;
     if (audition_cleanup_ && audition_wet_)
       audition_wet_ = effects_->scrub_sleeping_audition_tails(audition_wet_);
-    if (!master_bypass_ && master_insert_.active()) master_insert_.process(block, n);
+    if (!master_bypass_ && master_insert_.active()) {
+      if (master_audition) master_insert_.mark_audition();
+      master_audition |= master_insert_.audition_history();
+      master_insert_.process(block, n);
+    }
 
     // The sample browser's preview skips the Music insert, as well as its shared sends.
     if (preview_) {
+      master_audition = true;
       for (int i = 0; i < n && preview_; ++i) {
         out[2 * (pos + i)] += 0.8f * preview_->left(preview_pos_);
         out[2 * (pos + i) + 1] += 0.8f * preview_->right(preview_pos_);
@@ -2264,9 +2334,15 @@ void Engine::render_block(float* out, int frames) {
     // Master, a grid block at a time so automation lands the same at any callback size: EQ
     // (bypassed when flat), compressor, then level and the limiter.
     if (!master_bypass_) {
-      effects_->master_eq(mix_, block, n);
-      effects_->master_compressor(mix_, block, n);
-      effects_->master_out(mix_, block, n, output_boost_.load(std::memory_order_relaxed));
+      master_audition = effects_->master_eq(mix_, block, n, master_audition);
+      master_audition = effects_->master_compressor(mix_, block, n, master_audition);
+      const uint8_t unsafe = effects_->master_out(mix_, block, n,
+          output_boost_.load(std::memory_order_relaxed), master_audition);
+      if (music_capture_->audio_loop_active()) {
+        if (unsafe & Effects::MasterBoost) music_capture_->refuse_loop(MusicCaptureState::OutputBoost);
+        else if (unsafe & Effects::MasterAudition) music_capture_->refuse_loop(MusicCaptureState::AuditionBusy);
+        else music_capture_->append_loop(clock_, block, size_t(n));
+      }
     }
     for (int i = 0; i < 2 * n; ++i) master_peak = std::max(master_peak, std::fabs(block[i]));
     clock_ += uint64_t(n);

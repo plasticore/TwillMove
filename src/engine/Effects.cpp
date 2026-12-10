@@ -129,8 +129,9 @@ void Effects::update_eq(const MixSettings& m) {
   }
 }
 
-void Effects::master_eq(const MixSettings& m, float* io, int n) {
-  if (m.eq_low == 0 && m.eq_mid == 0 && m.eq_high == 0) return;  // flat: leave the signal untouched
+bool Effects::master_eq(const MixSettings& m, float* io, int n, bool audition) {
+  if (m.eq_low == 0 && m.eq_mid == 0 && m.eq_high == 0) return audition;  // a flat EQ is an untouched wire
+  const bool contaminated = eq_audition_ || audition;
   update_eq(m);
   for (int i = 0; i < n; ++i)
     for (int ch = 0; ch < 2; ++ch) {
@@ -138,13 +139,18 @@ void Effects::master_eq(const MixSettings& m, float* io, int n) {
       for (Biquad& b : eq_) x = b.process(x, ch);
       io[2 * i + ch] = x;
     }
+  eq_audition_ = contaminated && std::any_of(std::begin(eq_), std::end(eq_), [](const Biquad& b) {
+    return b.z1[0] != 0 || b.z1[1] != 0 || b.z2[0] != 0 || b.z2[1] != 0;
+  });
+  return contaminated;
 }
 
-void Effects::master_compressor(const MixSettings& m, float* io, int n) {
+bool Effects::master_compressor(const MixSettings& m, float* io, int n, bool audition) {
   if (m.comp_threshold <= 0) {  // off: untouched
     comp_gr_db_ = 0;
-    return;
+    return audition;
   }
+  const bool contaminated = comp_audition_ || audition;
   const float threshold = comp_threshold_db(m.comp_threshold);
   const float slope = 1 - 1 / comp_ratio(m.comp_ratio);
   // Makeup: half the reduction a full-scale signal would get, so it doesn't just get quieter.
@@ -172,17 +178,28 @@ void Effects::master_compressor(const MixSettings& m, float* io, int n) {
   }
   comp_gr_db_ = gr;
   comp_env_ = env;
+  comp_audition_ = contaminated && (gr != 0 || env != 0);
+  return contaminated;
 }
 
-void Effects::master_out(const MixSettings& m, float* io, int n, float boost) {
+uint8_t Effects::master_out(const MixSettings& m, float* io, int n, float boost, bool audition) {
   constexpr int L = kLimiterDelay;
   constexpr float kCeiling = 0.966f;  // -0.3 dBFS
   const float release = 1 - std::exp(-1.0f / (0.1f * kRate));     // 100 ms
   const float level_glide = 1 - std::exp(-1.0f / (0.005f * kRate));  // 5 ms
   const float target = m.master * boost;
+  bool boosted = boost != 1.f;
+  if (boosted && !tracking_boost_) {
+    unboosted_master_gain_ = master_gain_ < 0 ? m.master : master_gain_;
+    tracking_boost_ = true;
+  }
   if (master_gain_ < 0) master_gain_ = target;
   for (int i = 0; i < n; ++i) {
     master_gain_ += (target - master_gain_) * level_glide;
+    if (tracking_boost_) {
+      unboosted_master_gain_ += (m.master - unboosted_master_gain_) * level_glide;
+      boosted |= master_gain_ != unboosted_master_gain_;
+    }
     const float l = io[2 * i] * master_gain_, r = io[2 * i + 1] * master_gain_;
     // The gain this frame needs, and the least any frame in the look-ahead window needs.
     const float peak = std::max(std::fabs(l), std::fabs(r));
@@ -212,6 +229,23 @@ void Effects::master_out(const MixSettings& m, float* io, int n, float boost) {
       for (float g : lim_hold_) lim_hold_sum_ += g;
     }
   }
+  if (boost == 1.f && master_gain_ == unboosted_master_gain_) tracking_boost_ = false;
+
+  // The 64-frame dry delay and detector/hold windows can carry prior preview or boost
+  // into later output. Persist release provenance if the limiter was actually reducing
+  // gain. Bypassed limiting leaves the fixed dry delay, never the detector's gain.
+  if (audition) master_audition_remaining_ = 2 * L + n;
+  if (boosted) master_boost_remaining_ = 2 * L + n;
+  const uint8_t current = (master_audition_remaining_ ? MasterAudition : 0) |
+                          (master_boost_remaining_ ? MasterBoost : 0);
+  master_audition_remaining_ = std::max(0, master_audition_remaining_ - n);
+  master_boost_remaining_ = std::max(0, master_boost_remaining_ - n);
+  if (lim_release_ < 1.f) limiter_capture_history_ |= current;
+  else if (limiter_capture_history_ && lim_hold_sum_ == L &&
+           std::all_of(std::begin(lim_need_), std::end(lim_need_), [](float v) { return v == 1.f; }) &&
+           std::all_of(std::begin(lim_hold_), std::end(lim_hold_), [](float v) { return v == 1.f; }))
+    limiter_capture_history_ = 0;
+  return current | (m.limiter ? limiter_capture_history_ : 0);
 }
 
 namespace {

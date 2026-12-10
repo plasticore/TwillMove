@@ -404,8 +404,8 @@ class App {
   SessionFileLayout current_file_layout();
   void add_portable_fields(std::vector<InspectorField>& fields);
   void open_portable_list();
-  void name_portable_copy();
-  bool begin_portable_save(const std::string& leaf, bool copy, bool exit_after_save = false);
+  void name_portable_copy(bool detached = false);
+  bool begin_portable_save(const std::string& leaf, bool copy, bool exit_after_save = false, bool detached = false);
   void pump_portable();
   void pump_capture();
   void pump_capture_preview();
@@ -416,6 +416,11 @@ class App {
   void draw_music_capture(Canvas& c);
   void refresh_music_capture_panel();
   void start_music_capture();
+  void add_session_output_fields(std::vector<InspectorField>& fields, SessionSlotKey key);
+  void open_session_outputs(SessionSlotKey key);
+  bool session_output_panel() const;
+  void start_session_loop_export(SessionSlotKey key);
+  SessionSlotKey session_output_key_{};
   void stop_music_capture();
   void discard_music_capture(bool hide = false);
   void publish_music_capture(bool assign);
@@ -724,7 +729,7 @@ class App {
   // Name editing (a character at a time, with the d-pad).
   bool name_edit_ = false;
   int name_track_ = -1;  // the track being named; -1: the song
-  bool name_portable_ = false;
+  bool name_portable_ = false, name_portable_export_ = false;
   bool name_sound_ = false;  // naming a sound preset (or kit) of name_track_'s, to save it
   void load_sound_preset(int track, const Track& sound, const std::string& name);
   bool write_sound_preset(int track, const std::string& name);  // false: not saved (asked first)

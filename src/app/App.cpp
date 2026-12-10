@@ -1125,7 +1125,7 @@ void App::replace_project(Project p, const SessionFileLayout& saved, const AppPo
   song_open_ = false;
   song_cursor_ = song_scroll_ = 0;
   song_name_entry_ = -1;
-  name_portable_ = name_edit_ = name_sound_ = false;
+  name_portable_ = name_portable_export_ = name_edit_ = name_sound_ = false;
   song_start_request_ = 0;
   leave_performance(false);  // never write a pending gesture into a replacement project
   if (session_roll()) show(View::Session);
@@ -1524,7 +1524,9 @@ bool App::finish_name_edit(bool accept) {
     while (!name.empty() && name.back() == ' ') name.pop_back();
     while (!name.empty() && name.front() == ' ') name.erase(name.begin());
     if (name_portable_) {
-      if (!save_portable_copy(name)) return false;
+      if (name_portable_export_) {
+        if (!begin_portable_save(name, true, false, true)) return false;
+      } else if (!save_portable_copy(name)) return false;
     } else if (song_name_entry_ >= 0) {
       if (!song_selection_current(song_name_revision_, song_name_epoch_) ||
           song_name_entry_ >= int(session_grid_.song.size())) return false;
@@ -1548,7 +1550,7 @@ bool App::finish_name_edit(bool accept) {
     }
   }
   name_edit_ = false;
-  name_portable_ = false;
+  name_portable_ = name_portable_export_ = false;
   song_name_entry_ = -1;
   if (track && !name_sound_) arrangement_->open_track_settings(name_track_, 0);  // back to the Name row
   name_sound_ = false;
@@ -1981,8 +1983,8 @@ void App::handle_global() {
     return;
   }
   if (view_ == View::Session && !in.held(kSelect)) return;
-  // Do not let Select+undo, tab changes or another inspector retarget an open Song rename.
-  if (song_name_entry_ >= 0) return;
+  // Do not retarget an open Song rename or fire edits through the detached-copy name panel.
+  if (song_name_entry_ >= 0 || (name_edit_ && name_portable_export_)) return;
   if (session_roll_live()) {
     if (in.held(kSelect)) {
       if (in.pressed(kLeft) || in.pressed(kRight)) step_view(in.pressed(kRight) ? 1 : -1);
@@ -2284,7 +2286,7 @@ bool App::frame(const InputState& state, Canvas& canvas) {
           input_.raw() == (kL | kY) && input_.pressed(kY)) {
         open_arrangement_performance();
       } else if (view_ == View::Session) {
-        if (song_open_ && name_edit_) handle_name_edit();
+        if (name_edit_ && (song_open_ || name_portable_)) handle_name_edit();
         else if (inspector_open() && input_.held(kR) && input_.pressed(kStart)) {
           close_inspector();
           engine_->stop();
@@ -2802,6 +2804,8 @@ void App::draw_hint_bar(Canvas& c) {
     hints = {{"A", "OK"}};
   } else if (song_open_ && name_edit_) {
     hints = {{"A", "save name"}, {"B", "cancel"}, {"X", "part names"}};
+  } else if (name_edit_ && name_portable_) {
+    hints = {{"A", "save copy"}, {"B", "cancel"}, {"Up/Down", "character"}, {"Y", "delete"}};
   } else if (performance_open()) {
     const char* back = view_ == View::Arrangement ? "back to arrange" : "browse";
     if (performance_.control && inspector_open())

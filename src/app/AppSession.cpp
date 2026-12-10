@@ -560,6 +560,7 @@ void App::open_session_cell_menu() {
     items.push_back({"Mute track (STOP)", [] { return std::string(); }, nullptr, [this, key] {
       if (focus_session_slot(key) && send_session(Engine::SessionAction::StopTrack)) close_inspector();
     }});
+    add_session_output_fields(items, key);
     items.push_back(quantization);
     items.push_back(clip_length);
     items.push_back(song_item);
@@ -597,6 +598,7 @@ void App::open_session_cell_menu() {
   if (arp_.key.epoch && (arp_.listening || arp_.take))
     items.push_back({"Return to ARP clip", [this] { return arp_take_text(); }, nullptr,
                      [this] { return_to_arp_clip(); }});
+  add_session_output_fields(items, key);
   items.push_back(quantization);
   items.push_back(clip_length);
   items.push_back(song_item);

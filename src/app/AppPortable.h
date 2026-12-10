@@ -22,6 +22,7 @@ struct AppPortableJob {
   size_t pcm_room = 0, new_pcm = 0;
   std::string data_dir, leaf, expected_head, generation, error, head_error;
   bool previous = false, recovery_offer = false, ok = false, with_layout = false, exit_after_save = false;
+  bool detached_copy = false;  // export, never switch the live project's container
   PortableCommit commit_result = PortableCommit::Failed;
   Project project;
   SessionFileLayout layout;

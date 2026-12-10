@@ -27,7 +27,7 @@ constexpr char kUnsupported[] = "Safe recording storage is unavailable on this p
 
 #ifdef TWILL_CAPTURE_FD
 using storage::Fd;
-constexpr char kSamples[] = "samples", kRecorded[] = "Recorded";
+constexpr char kSamples[] = "samples", kRecorded[] = "Recorded", kRenders[] = "renders";
 constexpr char kPrefix[] = "samples/Recorded/";
 constexpr size_t kBlockBytes = 8192;
 constexpr uint64_t kHashStart = UINT64_C(14695981039346656037);
@@ -226,14 +226,20 @@ class Stage {
   Stage(const Stage&) = delete;
   Stage& operator=(const Stage&) = delete;
 
-  bool create(int root_fd, const CaptureIo* faults, std::string& error) {
+  bool create(int root_fd, const CaptureIo* faults, std::string& error,
+              CaptureDestination destination = CaptureDestination::RecordedSample) {
     if (!capture_file_supported(root_fd)) return bad(error, kUnsupported);
     if (faults) io = *faults;
     root = Fd(::openat(root_fd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC));
     if (!root) return os_bad(error, "Pin recording data root", errno);
-    samples = ensure_dir(root.get(), kSamples, io, error);
-    if (!samples) return false;
-    recorded = ensure_dir(samples.get(), kRecorded, io, error);
+    loop = destination == CaptureDestination::LoopRender;
+    if (loop) {
+      recorded = ensure_dir(root.get(), kRenders, io, error);
+    } else {
+      samples = ensure_dir(root.get(), kSamples, io, error);
+      if (!samples) return false;
+      recorded = ensure_dir(samples.get(), kRecorded, io, error);
+    }
     if (!recorded) return false;
     if (!linked()) return bad(error, "Recording directory moved");
     for (unsigned i = 0; i < 64; ++i) {
@@ -346,7 +352,7 @@ class Stage {
         file = Fd(::openat(recorded.get(), leaf.c_str(), O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC));
         return uncertain(leaf, relative, error);
       }
-      relative = std::string(kPrefix) + leaf;
+      relative = std::string(loop ? "renders/" : kPrefix) + leaf;
       return CapturePublish::Saved;
     }
     bad(error, "All recording name suffixes are already taken");
@@ -355,6 +361,7 @@ class Stage {
 
  private:
   bool linked() const {
+    if (loop) return bound(root.get(), kRenders, recorded.get());
     return bound(root.get(), kSamples, samples.get()) && bound(samples.get(), kRecorded, recorded.get());
   }
   bool owns_temporary() const {
@@ -391,7 +398,7 @@ class Stage {
     const auto why = error;
     std::string verify;
     if (published_as(leaf) && verify_bytes(verify) && published_as(leaf)) {
-      relative = std::string(kPrefix) + leaf;
+      relative = std::string(loop ? "renders/" : kPrefix) + leaf;
       error = why + ". WAV verified at that path; safe recovery is not confirmed";
     } else {
       error = why + ". No published WAV could be verified";
@@ -406,7 +413,7 @@ class Stage {
   std::array<uint8_t, kCaptureFloatHeaderBytes> expected_header{};
   size_t header_bytes = 0;
   uint64_t bytes = 0, hash = kHashStart;
-  bool ready = false, terminal = false;
+  bool ready = false, terminal = false, loop = false;
 };
 
 bool checked_pcm16(const std::vector<uint8_t>& wav, WavFormat& fmt, std::string& error) {
@@ -450,11 +457,11 @@ bool capture_file_supported(int root_fd) {
 #endif
 }
 
-bool CaptureFile::begin(int root_fd, std::string& error, const CaptureIo* io) {
+bool CaptureFile::begin(int root_fd, std::string& error, const CaptureIo* io, CaptureDestination destination) {
 #ifdef TWILL_CAPTURE_FD
   if (state_) return bad(error, "Discard the previous recording before starting another");
   auto state = std::make_unique<State>();
-  if (!state->stage.create(root_fd, io, error)) return false;
+  if (!state->stage.create(root_fd, io, error, destination)) return false;
   const auto placeholder = float_header(0);
   if (!state->stage.write(placeholder.data(), placeholder.size(), 0, CapturePoint::HeaderWrite, error)) return false;
   state_ = std::move(state);
@@ -463,6 +470,7 @@ bool CaptureFile::begin(int root_fd, std::string& error, const CaptureIo* io) {
 #else
   (void)root_fd;
   (void)io;
+  (void)destination;
   return bad(error, kUnsupported);
 #endif
 }

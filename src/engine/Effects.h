@@ -28,16 +28,19 @@ class Effects {
   uint8_t scrub_sleeping_audition_tails(uint8_t dirty) noexcept;
 
   // The master EQ, in place.
-  void master_eq(const MixSettings& m, float* io, int n);
+  // The optional provenance bit only tracks whether an audition/preview can still
+  // affect the actual output. It does not change a sample or clear any filter history.
+  bool master_eq(const MixSettings& m, float* io, int n, bool audition = false);
   // The master compressor, in place: stereo-linked, 10 ms attack, automatic makeup gain.
-  void master_compressor(const MixSettings& m, float* io, int n);
+  bool master_compressor(const MixSettings& m, float* io, int n, bool audition = false);
   float gain_reduction_db() const { return comp_gr_db_; }  // the latest, for a meter
   // The last stage, in place: the master level (smoothed, so automating it doesn't click), then a
   // look-ahead peak limiter with its ceiling at -0.3 dBFS, or with the limiter off, a tanh soft
   // clip. Either way the audio is delayed by kLimiterDelay frames, so switching doesn't jump.
   // `boost` multiplies the master level, before the limiter (the device's output boost).
   static constexpr int kLimiterDelay = 64;  // 1.3 ms
-  void master_out(const MixSettings& m, float* io, int n, float boost = 1);
+  enum UnsafeMasterCapture : uint8_t { MasterAudition = 1, MasterBoost = 2 };
+  uint8_t master_out(const MixSettings& m, float* io, int n, float boost = 1, bool audition = false);
 
  private:
   struct Biquad {
@@ -61,6 +64,12 @@ class Effects {
   float lim_release_ = 1;                  // the gain before averaging
   int lim_pos_ = 0, lim_need_pos_ = 0;
   float comp_env_ = 0;    // the peak envelope it follows
+  // Provenance only; a limiter with contaminated detector/release history cannot certify
+  // an exact creative render. A prior boost is tracked against the same unboosted glide.
+  bool eq_audition_ = false, comp_audition_ = false, tracking_boost_ = false;
+  float unboosted_master_gain_ = 0;
+  int master_audition_remaining_ = 0, master_boost_remaining_ = 0;
+  uint8_t limiter_capture_history_ = 0;
 
   // Each effect sleeps once nothing has been sent to it for long enough that it has nothing left to
   // play (its ring all silence), and wakes with the next block sent to it.

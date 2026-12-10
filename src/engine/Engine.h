@@ -85,7 +85,7 @@ class Engine {
     ClipId clip = 0;
     Tick local = 0, length = 0;
     int64_t elapsed = 0;  // whole ticks since this launch; unlike local, never wraps at the clip end
-    uint64_t note_revision = 0;  // live Note payload actually applied to this run; not the mix snapshot revision
+    uint64_t note_revision = 0;  // staged Note content applied to this run; not the mix snapshot revision
   };
   struct SessionEvent {
     enum Kind { Switch, On, Off, Lane, Parameter, Control } kind;
@@ -197,6 +197,9 @@ class Engine {
   uint64_t start_music_capture(uint64_t project_generation) {
     return music_capture_->request_start(project_generation);
   }
+  // Exact, next full cycle of this already-playing Session source; self-completes at
+  // the scheduler's second loop edge, through the creative master but before device monitoring.
+  uint64_t start_session_loop_capture(uint64_t project_generation, const SessionCaptureStamp& source);
   bool stop_music_capture(uint64_t take) { return music_capture_->request_end(take, false); }
   bool cancel_music_capture(uint64_t take) { return music_capture_->request_end(take, true); }
   MusicCaptureInfo music_capture_info(uint64_t take) const { return music_capture_->info(take); }
@@ -713,6 +716,7 @@ class Engine {
   std::unique_ptr<Effects> effects_;
   std::shared_ptr<MusicCapture> music_capture_;
   void capture_boundary(bool frames);
+  void loop_capture_clock(bool scheduled, double tps);
   bool audition_blocks_capture();
   void clean_dormant_audition();
   void mark_audition_sends(float chorus, float delay, float reverb, int frames);

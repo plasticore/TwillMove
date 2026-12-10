@@ -223,7 +223,7 @@ std::shared_ptr<const SampleData> App::pick_sample_source(const std::string& pat
 std::string App::portable_project_name() const { return portable_->leaf; }
 bool App::portable_busy() const { return bool(portable_->job); }
 
-bool App::begin_portable_save(const std::string& leaf, bool copy, bool exit_after_save) {
+bool App::begin_portable_save(const std::string& leaf, bool copy, bool exit_after_save, bool detached) {
   auto& p = *portable_;
   if (portable_busy()) { message("A portable operation is still running"); return false; }
   if (p_.portable_root_fd() < 0) { message("Portable storage is unavailable here"); return false; }
@@ -235,6 +235,7 @@ bool App::begin_portable_save(const std::string& leaf, bool copy, bool exit_afte
   auto j = std::make_shared<AppPortableJob>();
   j->scope = p.scope; j->root = p_.portable_root_fd(); j->data_dir = p_.data_dir(); j->leaf = leaf;
   j->exit_after_save = exit_after_save;
+  j->detached_copy = copy && detached && !exit_after_save;
   j->layout = current_file_layout(); j->with_layout = session_prototype_ || file_had_session_;
   j->captured_song = save_project(project_, j->with_layout ? &j->layout : nullptr);
   if (j->captured_song.empty() || j->captured_song.size() > kPortableMaxSongBytes) {
@@ -252,8 +253,10 @@ bool App::begin_portable_save(const std::string& leaf, bool copy, bool exit_afte
   remember(p.origins); remember(p.imports);
   if (!copy) j->expected_head = p.generation;
   j->pcm_room = pcm_room(p_.sample_budget(), loaded_sample_bytes());
-  p.last_saved = false; p.job = j;
-  message(exit_after_save ? "Saving before exit..." : "Saving portable project...");
+  if (!j->detached_copy) p.last_saved = false;
+  p.job = j;
+  message(exit_after_save ? "Saving before exit..." :
+          j->detached_copy ? "Exporting an editable copy..." : "Saving portable project...");
   j->launch(); return true;
 }
 bool App::save_portable_copy(const std::string& leaf) { return begin_portable_save(leaf, true); }
@@ -317,7 +320,7 @@ void App::pump_portable() {
   }
   if (!j->ok) {
     if (j->commit_result == PortableCommit::Uncertain) {
-      if (j->leaf == portable_->leaf) portable_->uncertain = true;
+      if (!j->detached_copy && j->leaf == portable_->leaf) portable_->uncertain = true;
       show_notice("Commit result uncertain", "Reopen to verify before saving again. " + j->error);
     } else show_notice(j->kind == AppPortableJob::Save ? "Portable project not saved" : "Portable project not opened", j->error);
     return;
@@ -331,6 +334,10 @@ void App::pump_portable() {
        {"Open last verified version", [] { return std::string("read only"); }, nullptr,
         [this,j] { accept_portable_open(j); }}});
     show_notice("Current version unavailable", j->head_error + ". An earlier version was verified. Choose whether to open it.");
+    return;
+  }
+  if (j->detached_copy) {
+    message("Saved editable copy: " + j->leaf + ". Current project unchanged.", 5);
     return;
   }
   portable_->last_saved = true;
@@ -373,10 +380,11 @@ void App::open_portable_list() {
   }});
   open_inspector("Open portable", std::move(list), "Only folders in portable/ are listed.");
 }
-void App::name_portable_copy() {
+void App::name_portable_copy(bool detached) {
   if (portable_busy()) { message("A portable operation is still running"); return; }
   close_inspector(); name_edit_ = name_portable_ = true; name_sound_ = false; name_track_ = -1;
-  name_draft_ = initial_leaf(project_.name) + (portable_->leaf.empty() ? "" : " Copy");
+  name_portable_export_ = detached;
+  name_draft_ = initial_leaf(project_.name) + (detached || !portable_->leaf.empty() ? " Copy" : "");
   name_cursor_ = int(name_draft_.size()); invalidate_all();
 }
 void App::add_portable_fields(std::vector<InspectorField>& fields) {

@@ -1,4 +1,5 @@
-// Fixed-rate, pre-master PCM capture. The engine is the sole producer; one non-RT writer
+// Fixed-rate PCM capture. The take selects pre-master Music or one mastered Session loop.
+// The engine is the sole producer; one non-RT writer
 // consumes a pinned reader with no pointer to App, Project, or Engine.
 #pragma once
 
@@ -15,7 +16,8 @@ namespace twill {
 
 enum class MusicCaptureState : uint8_t {
   Idle, Pending, Recording, Complete, Limit, Cancelled, Overflow,
-  InvalidSample, Discontinuity, ProjectChanged, AuditionBusy, Empty
+  InvalidSample, Discontinuity, ProjectChanged, AuditionBusy, Empty,
+  LoopChanged, LoopTooLong, OutputBoost
 };
 
 struct MusicCaptureInfo {
@@ -24,6 +26,19 @@ struct MusicCaptureInfo {
   MusicCaptureState state = MusicCaptureState::Idle;
   bool terminal() const noexcept { return state >= MusicCaptureState::Complete; }
   bool successful() const noexcept { return state == MusicCaptureState::Complete || state == MusicCaptureState::Limit; }
+};
+
+// Pointer-free identity of the actual Session source the user selected. The next
+// complete cycle is measured by the scheduler, not the control thread's transport.
+struct MusicLoopTarget {
+  uint64_t epoch = 0, scene = 0, track = 0, run = 0;
+  uint32_t clip = 0;
+  int32_t length = 0;
+  uint64_t note_revision = 0;
+  bool matches(const MusicLoopTarget& live) const noexcept {
+    return epoch == live.epoch && scene == live.scene && track == live.track &&
+        run == live.run && clip == live.clip && length == live.length && note_revision == live.note_revision;
+  }
 };
 
 class Engine;
@@ -73,10 +88,13 @@ class MusicCapture {
 
   // One controller. New take admission requires explicit release after terminal and
   // after its sole consumer stops reading. IDs saturate rather than wrapping/aliasing.
-  uint64_t request_start(uint64_t project) noexcept {
+  uint64_t request_start(uint64_t project, MusicLoopTarget loop = {}) noexcept {
     if (requested_.load(std::memory_order_acquire) || next_take_ == (std::numeric_limits<uint64_t>::max() >> 8))
       return 0;
     project_.store(project, std::memory_order_relaxed);
+    // Publish with requested_. Only the callback reads this, once at admission;
+    // control cannot overwrite it before a terminal acknowledgement and release.
+    requested_loop_ = loop;
     const uint64_t take = ++next_take_;
     requested_.store(take, std::memory_order_release);
     return take;
@@ -102,6 +120,52 @@ class MusicCapture {
   }
 
   bool audio_active() const noexcept { return active_; }
+  bool audio_loop_active() const noexcept { return active_ && audio_loop_.run; }
+  const MusicLoopTarget& loop_target() const noexcept { return audio_loop_; }
+  bool loop_preflight() const noexcept { return loop_turn_ == kUnsetTurn; }
+
+  void refuse_loop(MusicCaptureState reason) noexcept {
+    if (audio_loop_active()) finish(reason);
+  }
+
+  void loop_clock(uint64_t frame, int64_t elapsed, bool scheduled, unsigned latency) noexcept {
+    if (!audio_loop_active() || elapsed < 0) return;
+    // A tempo or device pause must not leave a pending take pinned forever. Permit
+    // up to one maximal cycle plus sub-block and output-pipeline rounding.
+    if (!loop_first_ && frame - loop_armed_at_ > kMaxFrames + latency + 64) {
+      finish(MusicCaptureState::LoopTooLong);
+      return;
+    }
+    const uint64_t turn = uint64_t(elapsed / audio_loop_.length);
+    if (loop_turn_ == kUnsetTurn) { loop_turn_ = turn; return; }
+    if (!scheduled || loop_end_ || turn == loop_turn_) return;
+    if (turn != loop_turn_ + 1 || frame > UINT64_MAX - latency) {
+      finish(MusicCaptureState::Discontinuity);
+      return;
+    }
+    loop_turn_ = turn;
+    const uint64_t edge = frame + latency;
+    if (!loop_first_) {
+      loop_first_ = true;
+      first_frame_ = next_frame_ = edge;
+      first_.store(edge, std::memory_order_relaxed);
+      end_.store(edge, std::memory_order_relaxed);
+    } else if (edge <= first_frame_ || edge - first_frame_ > kMaxFrames) {
+      finish(MusicCaptureState::LoopTooLong);
+    } else {
+      loop_end_ = edge;
+    }
+  }
+
+  void append_loop(uint64_t frame, const float* stereo, size_t frames) noexcept {
+    if (!audio_loop_active() || !loop_first_ || !frames || frame + frames <= first_frame_) return;
+    const uint64_t from = std::max(frame, first_frame_);
+    const uint64_t to = loop_end_ ? std::min(loop_end_, frame + frames) : frame + frames;
+    const bool finished = loop_end_ && to == loop_end_;
+    if (to > from) append(from, stereo + kChannels * size_t(from - frame), size_t(to - from));
+    if (audio_loop_active() && finished)
+      finish(next_frame_ == loop_end_ ? MusicCaptureState::Complete : MusicCaptureState::Discontinuity);
+  }
 
   // Between PCM runs and before ordinary commands; no exported callback ever waits on control.
   template<class AuditionBusy>
@@ -112,18 +176,20 @@ class MusicCapture {
       else if (!have_snapshot || audio_project_ != project || audio_epoch_ != epoch)
         finish(MusicCaptureState::ProjectChanged);
       else if (stop_.load(std::memory_order_acquire) == seen_)
-        finish(next_frame_ == first_frame_ ? MusicCaptureState::Empty : MusicCaptureState::Complete);
+        finish(audio_loop_.run ? MusicCaptureState::Cancelled :
+               next_frame_ == first_frame_ ? MusicCaptureState::Empty : MusicCaptureState::Complete);
       return;
     }
     const uint64_t take = requested_.load(std::memory_order_acquire);
     if (!take || take == seen_) return;
     const bool cancel = cancel_.load(std::memory_order_acquire) == take;
     const bool stop = stop_.load(std::memory_order_acquire) == take;
-    if (!(cancel || stop) && (!have_frames || !have_snapshot)) return;
+    if (!(cancel || stop) && (!have_frames || (!have_snapshot && !requested_loop_.run))) return;
     begin(take, frame, epoch);
     if (cancel) finish(MusicCaptureState::Cancelled);
-    else if (stop) finish(MusicCaptureState::Empty);
+    else if (stop) finish(audio_loop_.run ? MusicCaptureState::Cancelled : MusicCaptureState::Empty);
     else if (audio_project_ != project) finish(MusicCaptureState::ProjectChanged);
+    else if (audio_loop_.run && !have_snapshot) finish(MusicCaptureState::LoopChanged);
     else if (audition_busy()) finish(MusicCaptureState::AuditionBusy);
     // Recording is acknowledged by append(), after the first real accepted PCM frame.
   }
@@ -132,10 +198,15 @@ class MusicCapture {
     if (active_ && (project != audio_project_ || epoch != audio_epoch_)) finish(MusicCaptureState::ProjectChanged);
   }
 
+  void append_music(uint64_t frame, const float* stereo, size_t frames) noexcept {
+    if (!audio_loop_.run) append(frame, stereo, frames);
+  }
+
   void append(uint64_t frame, const float* stereo, size_t frames) noexcept {
     if (!active_ || !frames) return;
     if (frame != next_frame_ || !stereo) { finish(MusicCaptureState::Discontinuity); return; }
     const size_t n = std::min<size_t>(frames, kMaxFrames - size_t(next_frame_ - first_frame_));
+    if (audio_loop_.run && n != frames) { finish(MusicCaptureState::LoopTooLong); return; }
     if (!n) { finish(MusicCaptureState::Limit); return; }
     const uint64_t w = written_.load(std::memory_order_relaxed);
     const uint64_t r = read_.load(std::memory_order_acquire);
@@ -151,7 +222,7 @@ class MusicCapture {
     next_frame_ += n;
     written_.store(w + n, std::memory_order_release);
     end_.store(next_frame_, std::memory_order_release);
-    if (next_frame_ - first_frame_ == kMaxFrames) finish(MusicCaptureState::Limit);
+    if (!audio_loop_.run && next_frame_ - first_frame_ == kMaxFrames) finish(MusicCaptureState::Limit);
     else if (first) publish(MusicCaptureState::Recording);
   }
 
@@ -165,6 +236,11 @@ class MusicCapture {
 
   void begin(uint64_t take, uint64_t frame, uint64_t epoch) noexcept {
     seen_ = take;
+    audio_loop_ = requested_loop_;
+    loop_armed_at_ = frame;
+    loop_turn_ = kUnsetTurn;
+    loop_first_ = false;
+    loop_end_ = 0;
     audio_project_ = project_.load(std::memory_order_relaxed);
     audio_epoch_ = epoch;
     first_frame_ = next_frame_ = frame;
@@ -190,6 +266,10 @@ class MusicCapture {
   alignas(64) std::atomic<uint64_t> read_{0};     // single consumer
   std::atomic<uint64_t> first_{0}, end_{0}, ring_origin_{0}, published_{0};
   std::atomic<uint64_t> requested_{0}, project_{0}, stop_{0}, cancel_{0};  // controller mailboxes
+  MusicLoopTarget requested_loop_{}, audio_loop_{};
+  static constexpr uint64_t kUnsetTurn = std::numeric_limits<uint64_t>::max();
+  uint64_t loop_turn_ = kUnsetTurn, loop_armed_at_ = 0, loop_end_ = 0;
+  bool loop_first_ = false;
   uint64_t next_take_ = 0;  // controller only
   uint64_t seen_ = 0, audio_project_ = 0, audio_epoch_ = 0;  // audio producer only
   uint64_t first_frame_ = 0, next_frame_ = 0;
