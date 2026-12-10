@@ -698,19 +698,23 @@ Engine::Voice* Engine::allocate(int track, const SnapTrack& t, uint8_t pitch) {
   // Mono tracks keep one note, like a mono synth (in a kit: one per drum). A synth keeps its voice,
   // for legato and glide (its envelope dips to the new note, Adsr::retrigger); a sample's note is
   // cut, fading out, and the new one starts on another voice.
-  if (t.voices == 1)
+  if (t.voices == 1) {
+    if (synth) for (auto& v : voices_)
+      if (same(*v) && v->fill_source) return v.get();
     for (auto& v : voices_)
       if (same(*v)) {
         if (synth) return v.get();
         cut(*v);
       }
+  }
   // At the track's polyphony: take its oldest held note.
   int held = 0;
   Voice* oldest_held = nullptr;
   for (auto& v : voices_)
     if (same(*v) && v->gate > 0) {
       ++held;
-      if (!oldest_held || v->started < oldest_held->started) oldest_held = v.get();
+      if (!oldest_held || (v->fill_source != oldest_held->fill_source ?
+                           v->fill_source : v->started < oldest_held->started)) oldest_held = v.get();
     }
   if (held >= t.voices && oldest_held) cut(*oldest_held);
   return any_voice(synth);
@@ -784,8 +788,9 @@ Engine::Voice* Engine::any_voice(bool synth) {
   for (auto& v : voices_) {
     if (v->track < 0 || v->cut_left > 0) continue;
     if (synth_only && v->instrument != InstrumentType::Macro) continue;
-    bool better = !best || (v->gate == 0 && best->gate > 0) ||
-                  ((v->gate == 0) == (best->gate == 0) && v->started < best->started);
+    const bool better = !best || (v->fill_source != best->fill_source ? v->fill_source :
+       (v->gate == 0 && best->gate > 0) ||
+       ((v->gate == 0) == (best->gate == 0) && v->started < best->started));
     if (better) best = v.get();
   }
   // Count it if what's cut off is a held note, or a tail still loud enough to notice going (above
@@ -797,7 +802,8 @@ Engine::Voice* Engine::any_voice(bool synth) {
   // The reserve is in use too (many cuts at once): the voice nearest the end of its fade, at once.
   Voice* last = nullptr;
   for (auto& v : voices_)
-    if (v->cut_left > 0 && (!last || v->cut_left < last->cut_left)) last = v.get();
+    if (v->cut_left > 0 && (!last || (v->fill_source != last->fill_source ?
+                                    v->fill_source : v->cut_left < last->cut_left))) last = v.get();
   return last ? last : best ? best : voices_[0].get();
 }
 
@@ -902,7 +908,8 @@ bool Engine::start_sampler(Voice& v, const SnapTrack& t, const SnapSampler& sm, 
   if (v.choke > 0)
     for (auto& o : voices_)
       if (o.get() != &v && o->track == v.track && o->choke == v.choke &&
-          (!v.fill_source || (o->sequenced && o->session_run == v.session_run))) o->env.kill(kChokeSeconds);
+          o->fill_source == v.fill_source && (!v.fill_source || o->session_run == v.session_run))
+        o->env.kill(kChokeSeconds);  // share the kit choke only within the ordinary source or this Fill run
   return true;
 }
 
@@ -1058,6 +1065,7 @@ bool Engine::start_multi(int track, const SnapTrack& t, const Note& n, int64_t g
   int oldest_pitch = -1;
   uint64_t oldest_fill = UINT64_MAX;
   int oldest_fill_pitch = -1;
+  uint64_t oldest_fill_run = 0;
   for (size_t i = 0; i < voices_.size(); ++i) {
     const Voice* v = voices_[i].get();
     if (v->track == track && v->gate > 0) {
@@ -1072,15 +1080,18 @@ bool Engine::start_multi(int track, const SnapTrack& t, const Note& n, int64_t g
       if (!first) continue;
       ++held;
       if (v->started < oldest) oldest = v->started, oldest_pitch = v->note.pitch;
-      if (fill && v->session_run == run && v->started < oldest_fill)
-        oldest_fill = v->started, oldest_fill_pitch = v->note.pitch;
+      if (v->fill_source && (!fill || v->session_run == run) && v->started < oldest_fill) {
+        oldest_fill = v->started;
+        oldest_fill_pitch = v->note.pitch;
+        oldest_fill_run = v->session_run;
+      }
     }
   }
   if (held >= t.voices && oldest_pitch >= 0) {
     if (fill && oldest_fill_pitch < 0) { fill_missed_.fetch_add(1, std::memory_order_relaxed); return true; }
     for (auto& v : voices_)
-      if (v->track == track && v->gate > 0 && (!fill || v->session_run == run) &&
-          (t.voices == 1 || v->note.pitch == (fill ? oldest_fill_pitch : oldest_pitch))) cut(*v);
+      if (v->track == track && v->gate > 0 && (!oldest_fill_run || v->session_run == oldest_fill_run) &&
+          (t.voices == 1 || v->note.pitch == (oldest_fill_run ? oldest_fill_pitch : oldest_pitch))) cut(*v);
   }
   for (int k = 0; k < count; ++k) {
     Voice* v = fill ? allocate_fill(track, t, n.pitch, run, true) : any_voice(false);

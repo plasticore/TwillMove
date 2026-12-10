@@ -506,7 +506,7 @@ void PianoRollView::open_settings() {
                           if (full) app.message("Up to 4 locks per note");
                         }});
     }
-    if (!live) fields.push_back({"Clear locks", [] { return std::string("press A"); }, nullptr,
+    if (!live && !app.fill_roll()) fields.push_back({"Clear locks", [] { return std::string("press A"); }, nullptr,
                       [change_all, &app] {
                         change_all([](Note& n) {
                           while (n.num_locks) n.clear_lock(n.locks[0].id);

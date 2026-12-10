@@ -1996,7 +1996,7 @@ void fill_phase(bool session, bool early, int frames) {
 }
 
 
-void fill_voice_ownership(bool kit) {
+void fill_voice_ownership(bool kit, bool reverse = false) {
   Project p;
   auto& track = p.tracks.emplace_back();
   track.voices = 1;
@@ -2027,11 +2027,16 @@ void fill_voice_ownership(bool kit) {
   CHECK(engine.submit(std::move(s)));
   std::array<float, 2 * 256> out{};
   engine.render(out.data(), 12);
-  CHECK(engine.live_input(0, 0, kit ? kKitFirstNote : 53, 100));
+  if (!reverse) CHECK(engine.live_input(0, 0, kit ? kKitFirstNote : 53, 100));
   engine.play();
   engine.render(out.data(), 12);
   engine.set_performance_macro({42, engine.stop_generation(), 0, 0, PerformanceFilter::Off, false,
                                 1, grid.epoch, grid.generation, 0});
+  if (reverse) {
+    // Fill hits first. An ordinary hit with the same choke group must not kill it either.
+    for (int i = 0; i < 18; ++i) engine.render(out.data(), 256);
+    CHECK(engine.live_input(0, 0, kKitFirstNote, 100));
+  }
   for (int i = 0; i < 18; ++i) {
     HeapCalls count;
     callback_heap = &count;
@@ -2050,6 +2055,43 @@ void fill_voice_ownership(bool kit) {
   engine.stop();
   engine.render(out.data(), 256);
   CHECK(engine.stop_generation() > before && !engine.fill_status().mask && !engine.playing());
+}
+
+
+void fill_yields_to_ordinary(bool same_track) {
+  Project p;
+  p.tracks.resize(2);
+  for (Track& track : p.tracks) track.voices = same_track ? 2 : 4;
+  SessionGrid grid;
+  grid.install(p); grid.refresh(p, 8);
+  const int destination = same_track ? 0 : 1;
+  auto& fill = p.add_clip(destination, p.bar_ticks());
+  fill.session_only = true;
+  fill.notes = {note(Q/8, 90, Q)};
+  CHECK(grid.set_slot(grid.fill_key(0, destination), {fill.id, false}));
+  auto s = build_snapshot(p, 8, 1);
+  s->mix_project_generation = 42;
+  project_session(*s, p, grid);
+  Engine e(same_track ? 8 : 2);
+  Trace trace; e.set_observer(&trace);
+  CHECK(e.submit(std::move(s)));
+  std::array<float, 2 * 256> out{};
+  e.render(out.data(), 12);
+  CHECK(e.live_input(0, 0, 49, 100));
+  e.play(); e.render(out.data(), 12);
+  e.set_performance_macro({42, e.stop_generation(), 0, 0, PerformanceFilter::Off, false,
+                           3, grid.epoch, grid.generation, 0});
+  for (int i = 0; i < 18; ++i) e.render(out.data(), 256);
+  const auto voices_held = [&](Event::Kind kind) {
+    return std::count_if(trace.begin(), trace.end(), [&](const auto& hit) {
+      return hit.clip == fill.id && hit.kind == kind && hit.id == 90;
+    });
+  };
+  CHECK(voices_held(Event::On) == 1 && voices_held(Event::Off) == 0);
+  CHECK(e.live_input(1, destination, 60, 100));
+  e.render(out.data(), 256);
+  CHECK(voices_held(Event::Off) == 1);  // the newcomer evicts Fill, not the older live owner
+  CHECK(e.fill_status().result == Engine::FillResult::Playing); // note pressure, not a source change
 }
 
 void ui_fill_author_and_trigger() {
@@ -2131,6 +2173,9 @@ int main() {
   fill_phase(true, false, 12);
   fill_voice_ownership(false);
   fill_voice_ownership(true);
+  fill_voice_ownership(true, true);
+  fill_yields_to_ordinary(true);
+  fill_yields_to_ordinary(false);
   ui_fill_author_and_trigger();
   std::printf("Session gates: %d failed checks\n", failures);
   return failures ? 1 : 0;
