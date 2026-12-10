@@ -223,7 +223,7 @@ std::shared_ptr<const SampleData> App::pick_sample_source(const std::string& pat
 std::string App::portable_project_name() const { return portable_->leaf; }
 bool App::portable_busy() const { return bool(portable_->job); }
 
-bool App::begin_portable_save(const std::string& leaf, bool copy) {
+bool App::begin_portable_save(const std::string& leaf, bool copy, bool exit_after_save) {
   auto& p = *portable_;
   if (portable_busy()) { message("A portable operation is still running"); return false; }
   if (p_.portable_root_fd() < 0) { message("Portable storage is unavailable here"); return false; }
@@ -234,6 +234,7 @@ bool App::begin_portable_save(const std::string& leaf, bool copy) {
   }
   auto j = std::make_shared<AppPortableJob>();
   j->scope = p.scope; j->root = p_.portable_root_fd(); j->data_dir = p_.data_dir(); j->leaf = leaf;
+  j->exit_after_save = exit_after_save;
   j->layout = current_file_layout(); j->with_layout = session_prototype_ || file_had_session_;
   j->captured_song = save_project(project_, j->with_layout ? &j->layout : nullptr);
   if (j->captured_song.empty() || j->captured_song.size() > kPortableMaxSongBytes) {
@@ -252,7 +253,7 @@ bool App::begin_portable_save(const std::string& leaf, bool copy) {
   if (!copy) j->expected_head = p.generation;
   j->pcm_room = pcm_room(p_.sample_budget(), loaded_sample_bytes());
   p.last_saved = false; p.job = j;
-  message("Saving portable project...");
+  message(exit_after_save ? "Saving before exit..." : "Saving portable project...");
   j->launch(); return true;
 }
 bool App::save_portable_copy(const std::string& leaf) { return begin_portable_save(leaf, true); }
@@ -338,6 +339,15 @@ void App::pump_portable() {
   // Do not replace the live Project or its history/transport. Aliases bind its captured source
   // names to verified objects; future edits are not marked saved by this older capture.
   const bool dirty = portable_->saved_song != song_bytes();
+  if (j->exit_after_save) {
+    if (dirty) {
+      show_notice("Still editing", "The earlier version was saved. Retry save and exit to keep the newer edits.");
+    } else {
+      engine_->stop();
+      portable_->allow_quit = quit_ = true;
+    }
+    return;
+  }
   message(dirty ? "Portable version saved. Newer edits still need Save." :
                   "Portable project saved. Use Save; no global autosave.", 5);
 }

@@ -1318,6 +1318,10 @@ bool Sdl2Platform::write_file(const char* name, const std::vector<uint8_t>& data
   return ok;
 }
 
+bool Sdl2Platform::write_checkpoint(const char* name, const std::vector<uint8_t>& data) {
+  return storage_.replace(name, data, true);
+}
+
 bool Sdl2Platform::list_dir(const char* path, std::vector<DirEntry>& out) {
   out.clear();
   const bool external = storage_.is_external_read(path);

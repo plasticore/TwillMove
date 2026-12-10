@@ -222,6 +222,22 @@ void App::leave_performance(bool finish_notes) {
   invalidate_all();
 }
 
+void App::finish_released_performance_pads(uint32_t held, const Engine::SessionCaptureStamp& stamp) {
+  for (size_t i = 0; i < kPads.size(); ++i) {
+    auto& pad = performance_.pads[i];
+    if (!pad.down) continue;
+    if (pad.onset.run) {
+      if (same_performance_run(pad.onset, stamp)) pad.last = stamp;
+      else end_performance_note(pad, stamp);  // the voice may still be held across a switch
+    }
+    if (held & kPads[i].button) continue;
+    engine_->live_input(Engine::kPerformanceInputStart + i, pad.track, pad.pitch, 0);
+    end_performance_note(pad, stamp);
+    pad = {};
+    invalidate(content_);
+  }
+}
+
 void App::handle_performance(const InputState& state, uint64_t now) {
   const auto& in = input_;
   const bool playing = engine_->playing();
@@ -239,15 +255,8 @@ void App::handle_performance(const InputState& state, uint64_t now) {
     return;
   }
   performance_.inhibited_buttons &= in.raw();
-  if (in.held(kMenu) && in.pressed(kStart)) {
-    leave_performance(true);
-    quit_ = true;
-    return;
-  }
   if (in.pressed(kSelect)) {
-    const bool quitting = p_.select_start_quits() && in.held(kStart);
     leave_performance(true);
-    if (quitting) quit_ = true;
     return;
   }
   // Never dispatch a modifier's fingers as notes, but still release a pad that was already down.
@@ -269,19 +278,7 @@ void App::handle_performance(const InputState& state, uint64_t now) {
   update_performance_axes(state, now, track, stamp, !modifiers && !performance_.control && audio_ok_ &&
                           synced_session_ == session_grid_.generation &&
                           engine_->playing_revision() >= session_layout_snapshot_);
-  for (size_t i = 0; i < kPads.size(); ++i) {
-    auto& pad = performance_.pads[i];
-    if (!pad.down) continue;
-    if (pad.onset.run) {
-      if (same_performance_run(pad.onset, stamp)) pad.last = stamp;
-      else end_performance_note(pad, stamp);  // this physical voice may still be held across a switch
-    }
-    if (in.raw() & kPads[i].button) continue;
-    engine_->live_input(Engine::kPerformanceInputStart + i, pad.track, pad.pitch, 0);
-    end_performance_note(pad, stamp);
-    pad = {};
-    invalidate(content_);
-  }
+  finish_released_performance_pads(in.raw(), stamp);
   // A launch requires the entire L1 gesture to be bare. A held/new pad, any chord,
   // overlay, controller loss or retarget cancels it. Test raw keys so an inhibited
   // but still physically held key cannot turn a shortcut into a stray launch.

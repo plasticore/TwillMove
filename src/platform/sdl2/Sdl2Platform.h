@@ -61,6 +61,7 @@ class Sdl2Platform : public Platform {
 
   bool read_file(const char* path, std::vector<uint8_t>& out) override;
   bool write_file(const char* path, const std::vector<uint8_t>& data) override;
+  bool write_checkpoint(const char* path, const std::vector<uint8_t>& data) override;
   bool list_dir(const char* path, std::vector<DirEntry>& out) override;
   bool make_dir(const char* path) override;
   bool remove_file(const char* path) override;

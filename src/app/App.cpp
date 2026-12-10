@@ -38,6 +38,11 @@ constexpr App::View kLegacyTabViews[] = {App::View::Arrangement, App::View::Pian
 bool exports_solo_tracks(const Project& project) {
   return has_mix_routing(project) || has_insert_fx_settings(project);
 }
+
+Tick recorded_clip_time(Tick position, const Placement& at, const Clip& clip) {
+  if (clip.length <= 0 || position < at.start || position >= int64_t(at.start) + at.length) return -1;
+  return Tick((int64_t(position) - at.start + at.offset) % clip.length);
+}
 }  // namespace
 
 namespace {
@@ -769,7 +774,7 @@ void App::open_controls() {
       {"Sel + B / A", "undo / redo"},
       {"R1 + X", "copy / paste clip"},
       {"Sel + X, or Menu", "settings"},
-      {"Menu + Start", "quit"},
+      {"Menu + Start", "save and exit"},
       {"ARRANGEMENT", ""},
       {"A", "new clip / select"},
       {"A + Left / Right", "clip length"},
@@ -831,10 +836,11 @@ void App::open_controls() {
   std::vector<InspectorField> fields;
   for (const auto& r : kRows) {
     std::string label = r[0], value = r[1];
+    if (!p_.can_quit() && label == "Menu + Start") continue;
     // Where Menu is for quitting and sleeping (sndstation), the settings are on Select + X alone.
     if (p_.menu_quits() && label == "Sel + X, or Menu") label = "Sel + X";
     if (p_.menu_quits() && label == "Menu + Start") label = "Menu", value = "quit, sleep";
-    else if (p_.select_start_quits() && label == "Menu + Start") label = "Sel or Menu + Start";  // both quit
+    else if (p_.select_start_quits() && label == "Menu + Start") label = "Sel or Menu + Start";
     InspectorField field{label, [value] { return value; }, nullptr};
     field.heading = value.empty();
     field.buttons = !field.heading;
@@ -963,6 +969,79 @@ bool App::confirm_discard(const char* what) {
 void App::ask_quit() {
   // Nothing is lost by quitting (the song is autosaved), but a stray A shouldn't stop the music.
   if (confirm_twice("quit", "Press A again to quit")) quit_ = true;
+}
+
+const char* App::save_exit_blocker() const {
+  if (portable_busy()) return "Portable operation in progress. Press the shortcut again when it finishes.";
+  if (capture_saving()) return "WAV still saving. Press the shortcut again when it finishes.";
+  if (capture_ && capture_->work) return "Keep or discard the music take before exiting.";
+  if (const Recorder* recorder = instrument_->recorder()) {
+    const auto state = recorder->state();
+    if (state == Recorder::State::Listening || state == Recorder::State::Recording || state == Recorder::State::Review)
+      return "Keep or discard the input take before exiting.";
+  }
+  if (arp_.take) return "Commit or discard the ARP take before exiting.";
+  if (name_edit_ && (name_portable_ || name_sound_)) return "Finish or cancel the named save before exiting.";
+  return nullptr;
+}
+
+void App::save_and_exit() {
+  if (const auto* reason = save_exit_blocker()) { message(reason, 5); return; }
+  if (portable_->leaf.empty() && (portable_->protect_autosave || uses_portable_assets(project_))) {
+    show_notice("Save and exit paused",
+                "Restart data is protected. Save the project from the main menu before exiting.");
+    return;
+  }
+  if (quit_menu_) close_quit_menu();
+  if (portable_->quit_pending) {
+    portable_->quit_pending = false;
+    notice_title_.clear();
+    notice_text_.clear();
+    invalidate_all();
+  }
+  session_launch_press_ = {};
+  leave_performance(true);  // complete held notes/automation against the still-current running clip
+  history_.end_gesture();
+  release_midi_inputs(true, true);
+  if (name_edit_ && !finish_name_edit(true)) {
+    show_notice("Save and exit paused", "Finish or cancel this edit, then press the shortcut again.");
+    return;
+  }
+#if TWILL_PLUGINS
+  close_plugin_screen();
+  if (!capture_plugin_states()) {
+    show_notice("Save and exit paused", "An instrument plug-in could not save its current state.");
+    return;
+  }
+#endif
+  close_inspector();
+  if (!portable_->leaf.empty()) {
+    begin_portable_save(portable_->leaf, false, true);
+    return;  // pump_portable checks publication AND that no newer edits arrived
+  }
+
+  // Use only the restart checkpoint: a project name is not proof that an unrelated
+  // file in projects/ belongs to this song. Validate with the same reader as startup.
+  const auto bytes = song_bytes();
+  Project checked;
+  SessionFileLayout layout;
+  std::string error;
+  if (bytes.empty() || !load_project(bytes.data(), bytes.size(), checked, error, &layout) ||
+      checked.tracks.empty()) {
+    show_notice("Project not saved", error.empty() ? "Check the Song scenes and mixer settings, then retry." : error);
+    return;
+  }
+  std::vector<uint8_t> on_disk;
+  if (!p_.write_checkpoint(kAutosaveName, bytes) || !p_.read_file(kAutosaveName, on_disk) || on_disk != bytes) {
+    show_notice("Still open", "Could not confirm the restart save. Check the storage and retry.");
+    return;
+  }
+  saved_revision_ = history_.revision();
+#if TWILL_PLUGINS
+  plugin_dirty_ = false;
+#endif
+  engine_->stop();
+  quit_ = true;
 }
 
 bool App::confirm_twice(const char* what, const std::string& prompt) {
@@ -1220,10 +1299,25 @@ void App::release_midi_input(size_t slot) {
   held = {};
 }
 
-void App::release_midi_inputs(bool wait_for_physical_off) {
+void App::finish_recorded_midi_note(const LiveInput& held, Tick at) {
+  if (!held.note_id || song_busy()) return;  // never start an edit against the active chain
+  const Clip* clip = project_.find_clip(held.recorded_at.clip_id);
+  const Note* note = clip ? clip->find(held.note_id) : nullptr;
+  const Tick ct = clip ? recorded_clip_time(at, held.recorded_at, *clip) : -1;
+  if (!note || ct < 0) return;
+  constexpr Tick q = kTicksPerQuarter / 4;
+  const Tick length = ct >= held.note_start ? ct - held.note_start : clip->length - held.note_start;
+  Note updated = *note;
+  updated.length = std::max(q, std::min(clip->length - held.note_start, (length + q / 2) / q * q));
+  history_.change_note(clip->id, updated);
+}
+
+void App::release_midi_inputs(bool wait_for_physical_off, bool finish_notes) {
+  const Tick now = finish_notes ? engine_->position() : 0;
   for (size_t slot = 0; slot < live_inputs_.size(); ++slot) {
     const LiveInput held = live_inputs_[slot];
     release_midi_input(slot);
+    if (finish_notes) finish_recorded_midi_note(held, now);
     if (wait_for_physical_off && held.input_channel >= 0) {
       live_inputs_[slot] = LiveInput{held.input_channel, held.source, held.pitch};
       live_inputs_[slot].until_physical_off = true;
@@ -1231,7 +1325,7 @@ void App::release_midi_inputs(bool wait_for_physical_off) {
   }
 }
 
-void App::handle_midi(bool interrupt_arp_input) {
+void App::handle_midi(bool interrupt_arp_input, bool suspend_input) {
   MidiPort* port = p_.midi();
   if (!port) {
     if (had_midi_port_) {
@@ -1259,11 +1353,6 @@ void App::handle_midi(bool interrupt_arp_input) {
   }
   if (!in.empty()) last_midi_in_us_ = p_.micros();
   const Placement* pl = open_placement();
-  const auto clip_time = [this](const Placement& at, const Clip& clip) -> Tick {
-    const Tick pos = engine_->position();
-    if (clip.length <= 0 || pos < at.start || pos >= at.start + at.length) return -1;
-    return (pos - at.start + at.offset) % clip.length;
-  };
   const Tick q = kTicksPerQuarter / 4;  // recorded notes snap to 1/16
   const Track* cur = track_ < int(project_.tracks.size()) ? &project_.tracks[size_t(track_)] : nullptr;
   const bool to_midi_out = cur && cur->instrument == InstrumentType::MidiOut;
@@ -1273,7 +1362,7 @@ void App::handle_midi(bool interrupt_arp_input) {
   for (MidiMessage m : in) {
     // Clock, start, continue, stop and song position: followed if the project says so.
     if (m.status >= 0xF8 || m.status == 0xF2) {
-      if (session_locked()) continue;
+      if (suspend_input || session_locked()) continue;
       if (project_.midi_clock != MidiClock::Follow) continue;
       if (m.time_us == 0) m.time_us = midi_now_us();
       const ClockFollower::Action a = clock_in_.feed(m);
@@ -1294,6 +1383,15 @@ void App::handle_midi(bool interrupt_arp_input) {
     });
     if (m.is_note_on()) {
       if (sampling || held != live_inputs_.end()) continue;
+      if (suspend_input) {
+        held = std::find_if(live_inputs_.begin(), live_inputs_.end(),
+                            [](const LiveInput& key) { return key.input_channel < 0; });
+        if (held != live_inputs_.end()) {
+          *held = LiveInput{m.channel(), m.source, m.data1};
+          held->until_physical_off = true;
+        }
+        continue;
+      }
       SessionSlotKey input_target{};
       if (!to_midi_out && cur) {
         if (performance_open()) input_target = performance_.focus;
@@ -1323,7 +1421,7 @@ void App::handle_midi(bool interrupt_arp_input) {
       }
 
       const Clip* clip = pl ? project_.find_clip(pl->clip_id) : nullptr;
-      const Tick ct = clip ? clip_time(*pl, *clip) : -1;
+      const Tick ct = clip ? recorded_clip_time(engine_->position(), *pl, *clip) : -1;
       if (!arp_input && !session_locked() && recording_ && engine_->playing() && ct >= 0) {
         Note n;
         n.start = std::min(clip->length - q, (ct + q / 2) / q * q);
@@ -1337,18 +1435,10 @@ void App::handle_midi(bool interrupt_arp_input) {
     } else if (held != live_inputs_.end()) {
       const LiveInput ended = *held;
       release_midi_input(size_t(held - live_inputs_.begin()));
-      if (ended.note_id == 0 || song_busy()) continue;  // never start an edit against the active chain
-      const Clip* clip = project_.find_clip(ended.recorded_at.clip_id);
-      const Note* note = clip ? clip->find(ended.note_id) : nullptr;
-      const Tick ct = clip ? clip_time(ended.recorded_at, *clip) : -1;
-      if (!note || ct < 0) continue;
-      Note updated = *note;
-      const Tick length = ct >= ended.note_start ? ct - ended.note_start : clip->length - ended.note_start;
-      updated.length = std::max(q, std::min(clip->length - ended.note_start, (length + q / 2) / q * q));
-      history_.change_note(clip->id, updated);
+      finish_recorded_midi_note(ended, engine_->position());
     }
   }
-  if (!session_locked()) follow_clock();
+  if (!suspend_input && !session_locked()) follow_clock();
   // MIDI out (notes on MIDI Out tracks, and clock) comes from the engine, stamped to the sample.
   // With simulated time (tests) it goes straight out here; otherwise MidiSender's thread sends it.
   if (!p_.real_time() && midi_sender_) midi_sender_->pump(INT64_MAX);
@@ -1410,45 +1500,46 @@ void App::handle_name_edit() {
     } else name_draft_ = track ? next_role_name(draft, 1) : fresh_song_name();
     name_cursor_ = int(name_draft_.size());
   }
-  if (in.pressed(kA) || in.pressed(kB)) {
-    if (in.pressed(kA)) {
-      std::string name = name_draft_;
-      while (!name.empty() && name.back() == ' ') name.pop_back();
-      while (!name.empty() && name.front() == ' ') name.erase(name.begin());
-      if (name_portable_) {
-        if (!save_portable_copy(name)) { invalidate_all(); return; }
-      } else if (song_name_entry_ >= 0) {
-        if (song_selection_current(song_name_revision_, song_name_epoch_) &&
-            song_name_entry_ < int(session_grid_.song.size())) {
-          auto sections = session_grid_.song;
-          sections[size_t(song_name_entry_)].caption = std::move(name);
-          commit_song_sections(sections, song_name_entry_);
-        }
-      } else if (!name.empty() && track && name_sound_) {
-        if (!write_sound_preset(name_track_, name)) {
-          invalidate_all();
-          return;  // asked before replacing one: the editor stays open
-        }
-      } else if (!name.empty() && track) {
-        Track t = project_.tracks[size_t(name_track_)];
-        if (t.name != name) {
-          t.name = name;
-          history_.change_track(name_track_, t);
-        }
-      } else if (!name.empty()) {
-        project_.name = name;  // a song's name isn't an undoable edit
-        ++transport_changes_;
-        last_edit_us_ = p_.micros();
-        saved_revision_ = ~0ull;  // autosave the new name
-      }
-    }
-    name_edit_ = false;
-    name_portable_ = false;
-    song_name_entry_ = -1;
-    if (track && !name_sound_) arrangement_->open_track_settings(name_track_, 0);  // back to the panel, on the Name row
-    name_sound_ = false;
-  }
+  if (in.pressed(kA) || in.pressed(kB)) finish_name_edit(in.pressed(kA));
   invalidate_all();
+}
+
+bool App::finish_name_edit(bool accept) {
+  const bool track = name_track_ >= 0 && name_track_ < int(project_.tracks.size());
+  if (accept) {
+    std::string name = name_draft_;
+    while (!name.empty() && name.back() == ' ') name.pop_back();
+    while (!name.empty() && name.front() == ' ') name.erase(name.begin());
+    if (name_portable_) {
+      if (!save_portable_copy(name)) return false;
+    } else if (song_name_entry_ >= 0) {
+      if (!song_selection_current(song_name_revision_, song_name_epoch_) ||
+          song_name_entry_ >= int(session_grid_.song.size())) return false;
+      auto sections = session_grid_.song;
+      sections[size_t(song_name_entry_)].caption = std::move(name);
+      if (!commit_song_sections(sections, song_name_entry_)) return false;
+    } else if (!name.empty() && track && name_sound_) {
+      if (!write_sound_preset(name_track_, name)) return false;  // awaiting overwrite confirmation
+    } else if (!name.empty() && track) {
+      Track t = project_.tracks[size_t(name_track_)];
+      if (t.name != name) {
+        t.name = name;
+        history_.change_track(name_track_, t);
+      }
+    } else if (!name.empty()) {
+      if (name_track_ >= 0) return false;  // a stale track's draft must never rename the project
+      project_.name = name;  // a song's name isn't an undoable edit
+      ++transport_changes_;
+      last_edit_us_ = p_.micros();
+      saved_revision_ = ~0ull;  // autosave the new name
+    }
+  }
+  name_edit_ = false;
+  name_portable_ = false;
+  song_name_entry_ = -1;
+  if (track && !name_sound_) arrangement_->open_track_settings(name_track_, 0);  // back to the Name row
+  name_sound_ = false;
+  return true;
 }
 
 const std::vector<std::string>& App::role_names() {
@@ -1849,15 +1940,6 @@ void App::handle_global() {
   // A held-button edit is over once neither A nor B is held, whether or not the view saw the
   // release (on its release frame, the view ends it itself, after acting on it).
   if (!in.held(kA) && !in.held(kB) && !in.released(kA) && !in.released(kB)) history_.end_gesture();
-  if (in.held(kMenu) && in.pressed(kStart)) {
-    quit_ = true;
-    return;
-  }
-  // Select + Start, in whichever order, where the launcher leaves it to the app.
-  if (p_.select_start_quits() && in.held(kSelect) && in.held(kStart) && in.pressed(kSelect | kStart)) {
-    quit_ = true;
-    return;
-  }
   // Menu on its own: the settings of what the screen shows (toggle_screen_menu()), but where Menu
   // is for quitting (the quit menu, in frame()).
   if (p_.menu_quits()) menu_used_ = true;
@@ -1920,8 +2002,7 @@ void App::handle_global() {
     }
     return;
   }
-  // L or R + Start: play from the cursor. (Select + Start is the handhelds' usual "close the app"
-  // shortcut, so it's left alone.)
+  // L or R + Start plays from the cursor. Any app-owned save-and-exit chord was handled first.
   if (view_ != View::Session && in.pressed(kStart) && (in.held(kL) || in.held(kR))) {
     play_from(view_ == View::PianoRoll ? roll_->cursor_song_position() : arrangement_->cursor_song_position());
     invalidate(top_bar_);
@@ -2049,13 +2130,23 @@ void App::autosave(bool force) {
 
 bool App::frame(const InputState& state, Canvas& canvas) {
   const uint64_t now = p_.micros();
-  input_.update(state.held, now);
+  // Detect the complete raw chord above every input owner. A Performance Select
+  // press alone may already have requested neutral, suppressing InputTracker edges.
+  const bool saving_for_exit = portable_->job && portable_->job->exit_after_save;
+  const bool exit_chord = p_.can_quit() && (state.held & kStart) &&
+      ((p_.select_start_quits() && (state.held & kSelect)) || (!p_.menu_quits() && (state.held & kMenu)));
+  if (!state.held) save_exit_wait_neutral_ = false;
+  const bool exit_pressed = exit_chord && !saving_for_exit && !save_exit_wait_neutral_ && !state.input_discontinuity;
+  if (exit_chord || (saving_for_exit && state.held)) save_exit_wait_neutral_ = true;
+  const bool exit_owns_input = save_exit_wait_neutral_ || saving_for_exit;
+  const char* const exit_blocker = exit_pressed ? save_exit_blocker() : nullptr;
+  input_.update(exit_owns_input ? 0 : state.held, now);
   if (state.input_discontinuity) {
     if (arp_.listening) engine_->reset_arp_input();
     if (view_ == View::Session) session_launch_press_ = {};
     if (view_ == View::Session || arp_.listening) input_.wait_for_neutral();
   }
-  if (state.quit_requested) quit_ = true;
+  if (state.quit_requested && !exit_owns_input) quit_ = true;
   if (canvas.width() != size_.w || canvas.height() != size_.h) layout(canvas);
   // Twice a second: the audio load's peak into the last 3 s, and a live panel redrawn to show it.
   if (now - live_redraw_us_ >= 500000) {
@@ -2068,6 +2159,19 @@ bool App::frame(const InputState& state, Canvas& canvas) {
   pump_portable();
   pump_capture();
   pump_loads();
+  if (exit_pressed) {
+    menu_used_ = true;
+    session_launch_press_ = {};
+    roll_->finish_edit();
+    arrangement_->pointer({Gesture::Cancel});  // finish a drag at its last applied position
+    pointer_.cancel();
+    if (exit_blocker) {
+      message(exit_blocker, 5);  // an in-flight save may have just completed; still require a fresh chord
+    } else {
+      save_and_exit();
+    }
+  }
+  if (exit_owns_input && quit_) return false;
   // While a preset loads: its progress in the hint bar, a few times a second.
   if (!loader_->idle() && now - load_redraw_us_ >= 150000) {
     load_redraw_us_ = now;
@@ -2077,7 +2181,13 @@ bool App::frame(const InputState& state, Canvas& canvas) {
   // Who has the buttons this frame: the quit menu (where Menu is for quitting), a plugin's screen,
   // or the app. The rest of the frame goes on as ever.
   bool app_has_buttons = false;
-  if (portable_->quit_pending) {
+  if (exit_owns_input) {
+    if (performance_open()) {  // a blocked exit must still honor physical Note Offs
+      if (state.input_discontinuity) release_performance(true);
+      else finish_released_performance_pads(state.held,
+          engine_->session_capture(session_grid_.column_for_track(performance_.focus.track)));
+    }
+  } else if (portable_->quit_pending) {
     quit_ = false;  // repeated OS quit events must not select "discard"
     const bool discard = input_.pressed(kX);
     const bool save = input_.pressed(kA), cancel = input_.pressed(kB);
@@ -2105,7 +2215,7 @@ bool App::frame(const InputState& state, Canvas& canvas) {
   const bool was_performing = performance_open();
   if (!app_has_buttons || inspector_open() || notice_open() || input_.held(kSelect) || input_.held(kMenu))
     session_launch_press_ = {};
-  if (was_performing && (state.quit_requested || !app_has_buttons)) {
+  if (!exit_owns_input && was_performing && (state.quit_requested || !app_has_buttons)) {
     leave_performance(true);  // system panels/quit must not strand a pad or lose a recorded note
   } else if (app_has_buttons && was_performing) {
     handle_performance(state, now);
@@ -2160,8 +2270,9 @@ bool App::frame(const InputState& state, Canvas& canvas) {
   }
 
   // The pointer, where there is one: the quit menu's, or the app's (a plugin's screen takes none).
-  pointer_.update(state.pointer, now, u(4));
-  if (quit_menu_) {
+  pointer_.update(state.pointer, now, u(4));  // consume physical releases even while input is reserved
+  if (exit_owns_input) pointer_.cancel();
+  if (!exit_owns_input && quit_menu_) {
     for (const Gesture& g : pointer_.gestures()) pointer_quit_menu(g);
   } else if (app_has_buttons && (was_performing || performance_open())) {
     // Desktop tabs and transport remain reachable. Only Control's visible grid gets cell taps.
@@ -2192,7 +2303,7 @@ bool App::frame(const InputState& state, Canvas& canvas) {
     invalidate_all();
   }
   update_arp();
-  handle_midi(state.input_discontinuity || state.quit_requested);
+  handle_midi(state.input_discontinuity || state.quit_requested, exit_owns_input);
   if (quit_ && !portable_->allow_quit) {
     if (portable_busy()) {
       quit_ = false; message("Portable operation in progress. Quit again when it finishes.", 4);
@@ -2218,7 +2329,7 @@ bool App::frame(const InputState& state, Canvas& canvas) {
 #if TWILL_PLUGINS
   tend_plugins();
 #endif
-  autosave(false);
+  if (!exit_owns_input) autosave(false);
 #if TWILL_PLUGINS
   if (screen_.inst) {  // drawn by run_plugin_screen, and the quit menu over it
     if (quit_menu_) draw_quit_menu(canvas);
@@ -2654,6 +2765,7 @@ void App::draw_hint_bar(Canvas& c) {
   } else if (input_.held(kSelect)) {
     // Most important first: the bar drops what doesn't fit (a 640-pixel screen shows about four).
     hints = {{"Left/Right", "view"}, {"X", "settings"}, {"B", "undo"}, {"A", "redo"}};
+    if (p_.select_start_quits() && p_.can_quit()) hints.insert(hints.begin(), {"Start", "save and exit"});
     if (view_ == View::Instrument) hints.push_back({"Up/Down", "track"});
     if (view_ == View::PianoRoll || view_ == View::Arrangement) {
       hints.push_back({"Y", "copy"});
@@ -2661,7 +2773,8 @@ void App::draw_hint_bar(Canvas& c) {
     }
     if (view_ == View::PianoRoll) hints.push_back({"Up/Down", "notes/lane"});
   } else if (input_.held(kMenu)) {
-    hints = {{"release", "settings: theme, tempo, save..."}, {"Start", "quit"}};
+    hints = {{"release", "settings: theme, tempo, save..."}};
+    if (p_.can_quit() && !p_.menu_quits()) hints.insert(hints.begin(), {"Start", "save and exit"});
   } else if (music_capture_panel()) {
     hints = {{"Up/Down", "choose"}, {"A", "action"}, {"B/X", "hide"}, {"Start", "transport"}};
   } else if (view_ == View::Mixer && mixer_->insert_open()) {
@@ -3010,14 +3123,17 @@ void App::run_plugin_screen(Canvas& c) {
   }
 }
 
-void App::capture_plugin_states() {
+bool App::capture_plugin_states() {
+  bool complete = true;
   for (Track& t : project_.tracks) {
     if (t.plugin.id.empty()) continue;
     auto it = plugins_.find(t.plugin.slot);
     if (it == plugins_.end() || it->second.id != t.plugin.id) continue;
     std::vector<uint8_t> state;
     if (it->second.inst->save_state(state)) t.plugin.state = std::move(state);
+    else complete = false;
   }
+  return complete;
 }
 
 void App::retire_plugins() {

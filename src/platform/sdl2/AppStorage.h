@@ -126,6 +126,12 @@ inline bool write_all(int fd, const void* bytes, size_t size) {
   return true;
 }
 
+inline bool sync_file(int fd) {
+  int rc;
+  do { rc = ::fsync(fd); } while (rc < 0 && errno == EINTR);
+  return rc == 0;
+}
+
 // SFZ / Decent Sampler packages routinely reference ../Samples from a Presets subdirectory.
 // Normalize that syntax for READS only. A relative lookup still cannot ascend above the pin.
 inline bool read_path(const char* name, std::string& out) {
@@ -311,16 +317,18 @@ class AppStorage {
     return walk_dirs(fresh_root(), rel, create);
   }
 
-  bool replace(const char* name, const std::vector<uint8_t>& bytes) {
+  bool replace(const char* name, const std::vector<uint8_t>& bytes, bool checkpoint = false) {
     std::string leaf, tmp;
     Fd parent = parent_of(name, leaf);
     if (!parent || !regular_target(parent.get(), leaf, true)) return false;
     Fd scratch = temp(parent.get(), tmp);
     if (!scratch) return false;
-    const bool wrote = write_all(scratch.get(), bytes.data(), bytes.size());
+    const bool wrote = write_all(scratch.get(), bytes.data(), bytes.size()) &&
+                       (!checkpoint || sync_file(scratch.get()));
     const bool closed = ::close(scratch.release()) == 0;
     if (wrote && closed && regular_target(parent.get(), leaf, true) &&
-        ::renameat(parent.get(), tmp.c_str(), parent.get(), leaf.c_str()) == 0) return true;
+        ::renameat(parent.get(), tmp.c_str(), parent.get(), leaf.c_str()) == 0)
+      return !checkpoint || sync_file(parent.get());
     ::unlinkat(parent.get(), tmp.c_str(), 0);
     return false;
   }

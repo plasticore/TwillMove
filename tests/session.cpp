@@ -1,14 +1,21 @@
 #include "app/App.h"
 #include "model/ProjectFile.h"
+#include "platform/PortableStore.h"
 #include "platform/null/NullPlatform.h"
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <fcntl.h>
+#include <filesystem>
 #include <new>
+#include <sys/file.h>
+#include <thread>
 #include <tuple>
+#include <unistd.h>
 #include <vector>
 
 namespace {
@@ -1307,6 +1314,158 @@ void ui_create_session_clip_lengths() {
         reopened.setting("session.launch_bars") == "2");
   reopened.stop();
 }
+
+struct ExitUi {
+  struct Host : NullPlatform {
+    int root = -1, checkpoints = 0;
+    bool refuse = false, stale_read = false;
+    int portable_root_fd() const override { return root; }
+    bool write_checkpoint(const char* path, const std::vector<uint8_t>& bytes) override {
+      ++checkpoints;
+      return !refuse && write_file(path, bytes);
+    }
+    bool read_file(const char* path, std::vector<uint8_t>& bytes) override {
+      const bool ok = NullPlatform::read_file(path, bytes);
+      if (ok && stale_read && checkpoints && std::string(path) == App::kAutosaveName && !bytes.empty())
+        bytes.back() ^= 1;
+      return ok;
+    }
+  } host;
+  App app{host, true};
+  Canvas canvas;
+  bool live = true;
+  void start() {
+    host.quits_on_select_start = true;
+    canvas.resize(1024, 768);
+    CHECK(app.start());
+    frame();
+  }
+  bool frame(uint32_t held = 0) {
+    InputState input;
+    input.held = held;
+    host.advance_ms(16);
+    live = app.frame(input, canvas);
+    std::array<float, 512> out{};
+    host.audio_cb(host.audio_user, out.data(), 256);
+    return live;
+  }
+  void tap(uint32_t key) { CHECK(frame(key)); CHECK(frame()); }
+  void wait_for_portable() {
+    for (int round = 0; live && app.portable_busy() && round < 1000; ++round) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      frame();
+    }
+    CHECK(!app.portable_busy());
+  }
+};
+
+void ui_save_exit_checkpoint() {
+  const auto clean = save_project(project());
+  {
+    ExitUi ui;
+    ui.host.files[App::kAutosaveName] = clean;
+    ui.host.files["projects/Untitled.twill"] = {3,1,4};
+    ui.start();
+    ui.app.edit_track_name(0);
+    ui.tap(kX);  // pending "Drums" draft
+    ui.host.refuse = true;
+    CHECK(ui.frame(kSelect) && ui.frame(kSelect | kStart | kA | kX));
+    CHECK(ui.frame(kSelect | kStart | kA | kX) && ui.host.checkpoints == 1);
+    CHECK(ui.app.notice_open() && ui.host.files[App::kAutosaveName] == clean && !ui.app.engine().playing());
+    CHECK(ui.app.project().tracks[0].name == "Drums");  // finalized, still present to retry
+    CHECK(ui.frame()); ui.tap(kB);
+    ui.host.refuse = false;
+    ui.host.stale_read = true;
+    CHECK(ui.frame(kSelect | kStart) && ui.app.notice_open() && ui.host.checkpoints == 2);
+    CHECK(ui.frame()); ui.tap(kB);
+    ui.host.stale_read = false;
+    CHECK(!ui.frame(kSelect | kStart | kB) && ui.host.checkpoints == 3);
+    ui.app.stop();
+    CHECK(ui.host.files["projects/Untitled.twill"] == (std::vector<uint8_t>{3,1,4}));
+    App reopened(ui.host, true);
+    CHECK(reopened.start() && reopened.project().tracks[0].name == "Drums");
+    reopened.stop();
+  }
+  {
+    ExitUi ui;
+    ui.start();  // no pre-existing .twill file or history revision
+    ui.host.quits_on_select_start = false;
+    CHECK(!ui.frame(kMenu | kStart));
+    CHECK(ui.host.checkpoints == 1 && !ui.host.files[App::kAutosaveName].empty());
+    ui.app.stop();
+  }
+  {
+    ExitUi ui;
+    const std::vector<uint8_t> damaged{9,8,7};
+    ui.host.files[App::kAutosaveName] = damaged;
+    ui.start();
+    CHECK(ui.frame(kSelect | kStart) && ui.app.notice_open() && ui.host.checkpoints == 0);
+    ui.app.stop();
+    CHECK(ui.host.files[App::kAutosaveName] == damaged);
+  }
+}
+
+void ui_save_exit_portable_checkpoint() {
+  const char* tmp = std::getenv("TMPDIR");
+  std::string path = std::string(tmp && *tmp ? tmp : "/tmp") + "/twill-save-exit-test-XXXXXX";
+  const bool made = ::mkdtemp(path.data()) != nullptr;
+  CHECK(made);
+  if (!made) return;
+  const int fd = ::open(path.c_str(), O_DIRECTORY | O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+  CHECK(fd >= 0);
+  if (fd >= 0) {
+    ExitUi ui;
+    ui.host.root = fd;
+    auto p = project();
+    for (auto& clip : p.clips)
+      for (auto& note : clip.notes) note.id = clip.next_note_id++;
+    const auto autosave = save_project(p);
+    ui.host.files[App::kAutosaveName] = autosave;
+    ui.start();
+    CHECK(ui.app.save_portable_copy("Exit Gate"));
+    CHECK(ui.frame(kSelect | kStart));  // a separate in-flight save is not an exit request
+    ui.wait_for_portable();
+    CHECK(ui.live && ui.app.portable_project_name() == "Exit Gate");
+    CHECK(ui.frame());
+    PortableBundle before, after;
+    std::string error;
+    CHECK(portable_open(fd, "Exit Gate", false, before, error));
+    auto set_level = [&](float level) {
+      auto track = ui.app.project().tracks[0];
+      track.level = level;
+      ui.app.history().change_track(0, track);
+    };
+    set_level(.45f);
+    const int container = ::openat(fd, "portable/Exit Gate.twillmove", O_DIRECTORY | O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    CHECK(container >= 0 && ::flock(container, LOCK_EX | LOCK_NB) == 0);
+    CHECK(ui.frame(kSelect | kStart));
+    ui.wait_for_portable();
+    CHECK(ui.live && ui.app.notice_open() && ui.host.checkpoints == 0);
+    CHECK(portable_open(fd, "Exit Gate", false, after, error) &&
+          after.manifest.generation == before.manifest.generation);
+    if (container >= 0) ::close(container);
+    CHECK(ui.frame()); ui.tap(kB);
+    CHECK(ui.frame(kSelect | kStart) && ui.app.portable_busy());
+    set_level(.7f);  // a later model edit cannot be falsely treated as part of that capture
+    ui.wait_for_portable();
+    CHECK(ui.live && ui.app.notice_open());
+    CHECK(ui.frame()); ui.tap(kB);
+    CHECK(ui.frame(kSelect | kStart) && ui.app.portable_busy());
+    ui.wait_for_portable();
+    CHECK(!ui.live && portable_open(fd, "Exit Gate", false, after, error));
+    CHECK(after.manifest.generation != before.manifest.generation);
+    Project saved;
+    SessionFileLayout layout;
+    CHECK(!after.song.empty() && load_project(after.song.data(), after.song.size(), saved, error, &layout));
+    CHECK(!saved.tracks.empty() && saved.tracks[0].level == .7f);
+    CHECK(ui.host.files[App::kAutosaveName] == autosave && ui.host.checkpoints == 0);
+    ui.app.stop();
+    ::close(fd);
+  }
+  std::error_code cleanup;
+  std::filesystem::remove_all(path, cleanup);
+  CHECK(!cleanup);
+}
 }
 
 int main() {
@@ -1330,6 +1489,8 @@ int main() {
   ui_performance_brick_keys();
   ui_session_focus_and_local_labels();
   ui_create_session_clip_lengths();
+  ui_save_exit_checkpoint();
+  ui_save_exit_portable_checkpoint();
   std::printf("Session gates: %d failed checks\n", failures);
   return failures ? 1 : 0;
 }

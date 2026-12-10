@@ -21,7 +21,7 @@ struct AppPortableJob {
   uint64_t scope = 0, edit_revision = 0, transport = 0, session_generation = 0;
   size_t pcm_room = 0, new_pcm = 0;
   std::string data_dir, leaf, expected_head, generation, error, head_error;
-  bool previous = false, recovery_offer = false, ok = false, with_layout = false;
+  bool previous = false, recovery_offer = false, ok = false, with_layout = false, exit_after_save = false;
   PortableCommit commit_result = PortableCommit::Failed;
   Project project;
   SessionFileLayout layout;

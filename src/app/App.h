@@ -4,7 +4,7 @@
 // Global buttons (design §7): Select + left/right switches view, Select + B undoes, Select + A
 // redoes, Select + up/down moves between notes and lanes in the roll, Menu or Select + X opens the
 // settings of what the screen shows, Start plays/stops, L or R + Start plays from the cursor, Menu +
-// Start quits.
+// Start saves and exits (where the app owns that chord).
 #pragma once
 #include <array>
 #include <cstdint>
@@ -398,7 +398,7 @@ class App {
   void add_portable_fields(std::vector<InspectorField>& fields);
   void open_portable_list();
   void name_portable_copy();
-  bool begin_portable_save(const std::string& leaf, bool copy);
+  bool begin_portable_save(const std::string& leaf, bool copy, bool exit_after_save = false);
   void pump_portable();
   void pump_capture();
   void pump_capture_preview();
@@ -425,7 +425,8 @@ class App {
   // Asks for a second press within a few seconds before discarding unsaved work.
   bool confirm_discard(const char* what);
   void handle_name_edit();
-  void handle_midi(bool interrupt_arp_input);
+  bool finish_name_edit(bool accept);
+  void handle_midi(bool interrupt_arp_input, bool suspend_input = false);
   // Following an external clock: the engine's tempo, nudged to keep it in step with the master.
   void follow_clock();
   int64_t midi_now_us() const;  // the clock incoming MIDI is stamped with
@@ -464,7 +465,8 @@ class App {
   std::array<LiveInput, Engine::kLiveInputSlots> live_inputs_{};
   bool had_midi_port_ = false;
   void release_midi_input(size_t slot);
-  void release_midi_inputs(bool wait_for_physical_off = false);
+  void release_midi_inputs(bool wait_for_physical_off = false, bool finish_notes = false);
+  void finish_recorded_midi_note(const LiveInput& note, Tick at);
   void draw_name_edit(Canvas& c);
 
   Platform& p_;
@@ -494,7 +496,7 @@ class App {
   std::vector<LoadedPlugin> retired_plugins_;        // another song's, freed once the engine let go
   std::map<uint32_t, std::string> plugin_errors_;    // by slot: not tried again every snapshot
   bool plugin_dirty_ = false;                        // a parameter moved since the last autosave
-  void capture_plugin_states();                      // into project_, before it is written
+  bool capture_plugin_states();                      // into project_, before it is written
   void tend_plugins();                               // every frame: idle(), and what nothing plays
   void retire_plugins();                             // a new song: every instance let go of
   uint32_t next_plugin_slot() const;
@@ -611,6 +613,7 @@ class App {
   int performance_track() const;
   uint8_t performance_pitch(int track, size_t pad) const;
   void handle_performance(const InputState& state, uint64_t now);
+  void finish_released_performance_pads(uint32_t held, const Engine::SessionCaptureStamp& stamp);
   void open_performance_axis_menu();
   void update_performance_axes(const InputState& state, uint64_t now, int track,
                                const Engine::SessionCaptureStamp& stamp, bool can_play);
@@ -683,6 +686,9 @@ class App {
   uint64_t saved_revision_ = 0, last_edit_us_ = 0;
   uint64_t last_revision_seen_ = 0;
   bool quit_ = false;
+  bool save_exit_wait_neutral_ = false;
+  const char* save_exit_blocker() const;
+  void save_and_exit();
 
   // Layout and drawing.
   Size size_;
@@ -722,7 +728,7 @@ class App {
   uint64_t voices_full_until_us_ = 0;  // "Voices full" shows in the top bar until then
   int inspector_scroll_ = 0;
   bool menu_used_ = false;
-  bool menu_panel_ = false;  // the panel open came from tapping Menu: another tap closes it  // another button went with Menu (Menu + Start quits), so no panel
+  bool menu_panel_ = false;  // the panel open came from tapping Menu: another tap closes it
   std::vector<Note> note_clipboard_;
   std::optional<ClipClipboard> clip_clipboard_;
   struct ClipTarget {

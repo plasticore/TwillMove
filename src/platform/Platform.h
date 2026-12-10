@@ -165,6 +165,10 @@ class Platform {
   // replaces the file whole or not at all.
   virtual bool read_file(const char* path, std::vector<uint8_t>& out) = 0;
   virtual bool write_file(const char* path, const std::vector<uint8_t>& data) = 0;
+  // Explicit save-and-exit checkpoint; native disk ports also synchronize the atomic replace.
+  virtual bool write_checkpoint(const char* path, const std::vector<uint8_t>& data) {
+    return write_file(path, data);
+  }
   struct DirEntry {
     std::string name;
     bool is_dir = false;
@@ -195,8 +199,8 @@ class Platform {
   virtual bool menu_quits() const { return false; }
   // False where closing the app means nothing (the browser): the main menu then has no Quit.
   virtual bool can_quit() const { return true; }
-  // True where Select + Start quits because nothing outside the app watches for it: PortMaster's
-  // packages have a helper that closes the app on it, a package of Twill's own (KNULLI) doesn't.
+  // True where Select + Start is handled by the app: its own packages save and exit;
+  // a PortMaster package can instead leave the chord to an external launcher helper.
   virtual bool select_start_quits() const { return false; }
   // The device sleeps, and this returns once it's awake. False, with why, where it can't.
   virtual bool sleep(std::string& why) {
