@@ -107,7 +107,7 @@ bool PianoRollView::drum_quick_input(const Layout& l, const Clip& clip, int dx, 
         if (n && n->id == drum_.note && n->velocity == drum_.from) {
           Note changed = *n;
           changed.velocity = uint8_t(drum_.to);
-          app_.history().change_note(clip.id, changed);  // one real note, one undo for the hold
+          change_editor_note(clip.id, changed);  // one undo; stage an audible edit at the next loop
         }
       }
     }
