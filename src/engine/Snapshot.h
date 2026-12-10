@@ -8,6 +8,7 @@
 #include <string>
 #include <vector>
 
+#include "engine/InsertProcessor.h"
 #include "model/Multisample.h"
 #include "model/Project.h"
 #include "model/Session.h"
@@ -116,6 +117,7 @@ struct SnapTrack {
   bool audible = true;  // scheduler admission; never controlled by a Group's fader/mute/solo
   uint8_t mix_group = 0;  // dry+weighted sends: 0 Direct, 1..kMixGroupCount; never a MIDI address
   bool mix_open = true;   // routed mixer gate: mute first, then union of track and group solos
+  InsertPlan insert_fx{};  // dry-only, pre-Group; immutable prepared DSP (no model functions on callback)
   // Sorted unique clip IDs on this track. Built on the UI thread; route admission by the
   // audio thread never scans an arbitrarily large Arrangement. Pointers live in this snapshot.
   std::vector<const SnapClip*> arrangement_clips;
@@ -160,6 +162,10 @@ struct Snapshot {
   bool mix_routing = false;       // audible track destinations or a Group solo require the new mix path
   struct GroupGain { float left = 1, right = 1; };
   std::array<GroupGain, kMixGroupCount> group_gains{};  // post-group stereo balance, level and mute
+  bool insert_fx_plan_valid = true;
+  bool has_track_insert = false, has_insert_fx = false;  // Engine::submit, actual audible plans
+  std::array<InsertPlan, kMixGroupCount> group_inserts{};
+  InsertPlan master_insert{};
   bool has_performance_lanes = false;
   std::vector<SnapClip> clips;    // placements point into this; never resized after building
   std::vector<SnapTrack> tracks;

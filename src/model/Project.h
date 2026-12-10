@@ -7,6 +7,7 @@
 #include <string>
 #include <vector>
 
+#include "model/InsertFx.h"
 #include "model/MixRouting.h"
 #include "model/PerformanceArpSettings.h"
 #include "model/Scale.h"
@@ -407,6 +408,7 @@ struct Track {
   bool mute = false, solo = false;
   std::vector<Placement> arrangement;  // sorted by start
   uint8_t mix_group = 0;               // 0 direct to Master, 1..kMixGroupCount; follows the track
+  InsertFxSettings insert_fx{};         // project mixer state, never copied into a sound preset
   PerfArpSettings performance_arp{};   // track-owned authored defaults, never in a sound preset
 
   bool operator==(const Track& o) const;
@@ -498,6 +500,8 @@ struct Project {
   PerformanceMapping performance_axes;     // project input assignment only (optional PROJ v12)
   MixSettings mix;                         // file version 3
   std::array<MixGroupSettings, kMixGroupCount> mix_groups{};  // ID minus one; optional ROUT
+  std::array<InsertFxSettings, kMixGroupCount> group_inserts{};  // same IDs, before group faders
+  InsertFxSettings master_insert{};  // music bus only; independent of the original master controls
   MidiClock midi_clock = MidiClock::Off;   // file version 4
   int swing = kSwingStraight;              // file version 10, with swing_grid
   SwingGrid swing_grid = SwingGrid::Sixteenths;

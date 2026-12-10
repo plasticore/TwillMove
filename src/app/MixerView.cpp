@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <string_view>
 
 namespace twill {
 
@@ -14,6 +15,27 @@ const char* const kRowNames[] = {"Level", "Pan", "Chorus", "Delay", "Reverb", "M
 const char* const kMasterRowNames[] = {"Level", "EQ low", "EQ mid", "EQ high", "", "", ""};
 const char* const kMasterRowShort[] = {"Level", "Low", "Mid", "High", "", "", ""};  // narrow strips
 constexpr const char* kRoutingTitle = "Group routing";
+constexpr const char* kInsertTitle = "Insert effect";
+
+const char* insert_name(InsertFxType type) {
+  switch (type) {
+    case InsertFxType::Empty: return "Empty";
+    case InsertFxType::EQ: return "3-band EQ";
+    case InsertFxType::Compressor: return "Compressor";
+  }
+  return "Invalid";
+}
+
+std::string insert_summary(const InsertFxSettings& slot) {
+  return std::string(insert_name(slot.type)) +
+    (slot.type != InsertFxType::Empty && slot.bypass ? " (bypassed)" : "");
+}
+
+std::string mix_song_format(const Project& p) {
+  if (has_insert_fx_settings(p)) return "Twill Move (inserts)";
+  return has_mix_routing(p) ? ".twill v2 (Move)" : ".twill v1";
+}
+
 
 std::string destination_name(int id) {
   if (id == 0) return "Direct";
@@ -69,7 +91,14 @@ ParamId MixerView::param_at(int strip, int row) const {
 
 void MixerView::open_effects() {
   App& app = app_;
+  strip_ = std::clamp(strip_, 0, strips() - 1);
+  const InsertTarget target{is_master(strip_) ? InsertBus::Master : InsertBus::Track, InsertBack::Effects,
+                            is_master(strip_) ? 0 : app.project().tracks[size_t(strip_)].mix_track_id, 0};
   std::vector<InspectorField> fields;
+  fields.push_back({target.bus == InsertBus::Master ? "Master insert" : "Track insert", [this, target] {
+                      const auto* fx = insert_settings(target);
+                      return fx ? insert_summary(*fx) : insert_unavailable(target);
+                    }, nullptr, [this, target] { open_insert(target); }});
   fields.push_back({"Group routing", [] { return std::string("open"); }, nullptr, [this] { open_routing(); }});
   for (const ParamInfo& info : effect_params()) {
     const ParamId id = info.id;
@@ -90,36 +119,39 @@ bool MixerView::routing_open() const {
   return app_.inspector_open() && app_.inspector_title() == kRoutingTitle;
 }
 
+bool MixerView::insert_open() const {
+  return app_.inspector_open() && app_.inspector_title() == kInsertTitle;
+}
+
 void MixerView::forget_project() {
-  if (routing_open()) app_.close_inspector();
-  routing_index_ = -1;
-  routing_track_id_ = routing_revision_ = 0;
+  if (routing_open() || insert_open()) app_.close_inspector();
+  routing_track_id_ = 0;
+  insert_ = {};
   bus_id_ = 1;
   bus_peaks_.fill(0);
 }
 
-void MixerView::select_routing_track(int index) {
+int MixerView::track_for_mix_id(uint64_t id) const {
+  if (!id) return -1;
   const auto& tracks = app_.project().tracks;
-  routing_index_ = index >= 0 && index < int(tracks.size()) ? index : -1;
-  routing_track_id_ = routing_index_ >= 0 ? tracks[size_t(routing_index_)].session_id : 0;
-  routing_revision_ = app_.history().revision();
-  // Panel track selection is not an audition, an ARP target change or a transport command.
-  if (routing_index_ >= 0) strip_ = routing_index_;
-}
-
-int MixerView::routing_track() const {
-  const auto& tracks = app_.project().tracks;
-  if (!routing_track_id_)
-    return routing_revision_ == app_.history().revision() && routing_index_ >= 0 &&
-           routing_index_ < int(tracks.size()) ? routing_index_ : -1;
   int found = -1;
   for (size_t i = 0; i < tracks.size(); ++i) {
-    if (tracks[i].session_id != routing_track_id_) continue;
-    if (found >= 0) return -1;
+    if (tracks[i].mix_track_id != id) continue;
+    if (found >= 0) return -1;  // never address an ambiguous target by its possibly stale index
     found = int(i);
   }
   return found;
 }
+
+void MixerView::select_routing_track(int index) {
+  const auto& tracks = app_.project().tracks;
+  const bool valid = index >= 0 && index < int(tracks.size());
+  routing_track_id_ = valid ? tracks[size_t(index)].mix_track_id : 0;
+  // Panel track selection is not an audition, an ARP target change or a transport command.
+  if (valid) strip_ = index;
+}
+
+int MixerView::routing_track() const { return track_for_mix_id(routing_track_id_); }
 
 void MixerView::change_destination(int step) {
   const int i = routing_track();
@@ -135,12 +167,10 @@ void MixerView::change_destination(int step) {
   const int id = std::clamp(int(t.mix_group) + step, 0, kMixGroupCount);
   if (id == t.mix_group) return;
   if (!app_.history().set_track_mix_group(i, id)) { app_.message("Output edit rejected"); return; }
-  routing_revision_ = app_.history().revision();
   if (id) bus_id_ = id;
 }
 
 void MixerView::change_bus(BusControl control, int step, bool coarse, bool toggle) {
-  const bool keep_legacy_selection = routing_track() >= 0;
   const auto& before = app_.project().mix_groups[size_t(bus_id_ - 1)];
   auto next = before;
   // Both are in linear percent. Integer step arithmetic makes unity and centre reachable
@@ -157,20 +187,22 @@ void MixerView::change_bus(BusControl control, int step, bool coarse, bool toggl
   }
   if (next == before) return;
   if (!app_.history().set_mix_group(bus_id_, next)) { app_.message("Group edit rejected"); return; }
-  if (keep_legacy_selection) routing_revision_ = app_.history().revision();
 }
 
-void MixerView::open_routing() {
-  select_routing_track(is_master(strip_) ? -1 : strip_);
-  const int i = routing_track();
-  if (i >= 0) {
-    const int id = app_.project().tracks[size_t(i)].mix_group;
-    if (id > 0 && id <= kMixGroupCount) bus_id_ = id;
+void MixerView::open_routing(bool return_to_insert) {
+  if (!return_to_insert) {
+    strip_ = std::clamp(strip_, 0, strips() - 1);
+    select_routing_track(is_master(strip_) ? -1 : strip_);
+    const int i = routing_track();
+    if (i >= 0) {
+      const int id = app_.project().tracks[size_t(i)].mix_group;
+      if (id > 0 && id <= kMixGroupCount) bus_id_ = id;
+    }
   }
   // Discard peaks from before the inspector was opened (including a different song).
   for (int bus = 0; bus < kMixGroupCount; ++bus) app_.engine().take_group_peak(bus);
   bus_peaks_.fill(0);
-  bus_peaks_us_ = app_.platform().micros();
+  mix_redraw_us_ = app_.platform().micros();
   std::vector<InspectorField> f;
   f.push_back({"Track", [this] {
       const int i = routing_track();
@@ -193,6 +225,10 @@ void MixerView::open_routing() {
   f.push_back({"GROUP BUS", nullptr, nullptr, nullptr, true});
   f.push_back({"Edit bus", [this] { return destination_name(bus_id_); },
     [this](int step, bool) { bus_id_ = std::clamp(bus_id_ + step, 1, kMixGroupCount); }});
+  const int insert_row = int(f.size());
+  f.push_back({"Bus insert", [this] {
+      return insert_summary(app_.project().group_inserts[size_t(bus_id_ - 1)]);
+    }, nullptr, [this] { open_insert({InsertBus::Group, InsertBack::Groups, 0, bus_id_}); }});
   f.push_back({"Members", [this] {
       const auto& tracks = app_.project().tracks;
       return std::to_string(std::count_if(tracks.begin(), tracks.end(), [this](const Track& t) {
@@ -221,19 +257,228 @@ void MixerView::open_routing() {
       std::snprintf(text, sizeof text, "%+.1f dBFS", 20.0f * std::log10(peak));
       return std::string(text);
     }, nullptr});
-  f.push_back({"Song format", [this] {
-      return std::string(has_mix_routing(app_.project()) ? ".twill v2 (Move)" : ".twill v1");
-    }, nullptr});
+  f.push_back({"Song format", [this] { return mix_song_format(app_.project()); }, nullptr});
   app_.open_inspector(kRoutingTitle, std::move(f));
+  if (return_to_insert) app_.select_inspector_row(insert_row);
 }
 
-void MixerView::tick_routing() {
-  if (!routing_open()) return;
+const InsertFxSettings* MixerView::insert_settings(InsertTarget target) const {
+  const Project& p = app_.project();
+  switch (target.bus) {
+    case InsertBus::Master: return &p.master_insert;
+    case InsertBus::Group:
+      return target.group >= 1 && target.group <= kMixGroupCount ? &p.group_inserts[size_t(target.group - 1)] : nullptr;
+    case InsertBus::Track: {
+      const int i = track_for_mix_id(target.track);
+      if (i < 0 || i >= app_.platform().max_tracks()) return nullptr;
+      const Track& t = p.tracks[size_t(i)];
+      return track_supports_insert_fx(t) ? &t.insert_fx : nullptr;
+    }
+  }
+  return nullptr;
+}
+
+std::string MixerView::insert_unavailable(InsertTarget target) const {
+  if (target.bus != InsertBus::Track) return "Unavailable";
+  const int i = track_for_mix_id(target.track);
+  if (i < 0) return "Track unavailable";
+  if (i >= app_.platform().max_tracks()) return "Track not played here";
+  return app_.project().tracks[size_t(i)].instrument == InstrumentType::MidiOut ? "MIDI Out only" : "Plugin track";
+}
+
+std::string MixerView::insert_value(InsertControl control) const {
+  const auto* fx = insert_settings(insert_);
+  if (!fx) return insert_unavailable(insert_);
+  char b[24];
+  float db = 0;
+  switch (control) {
+    case InsertControl::Type: return insert_name(fx->type);
+    case InsertControl::Bypass: return fx->bypass ? "On" : "Off";
+    case InsertControl::Low: db = fx->low_db; break;
+    case InsertControl::Mid: db = fx->mid_db; break;
+    case InsertControl::High: db = fx->high_db; break;
+    case InsertControl::Threshold: db = fx->threshold_db; break;
+    case InsertControl::Ratio:
+      std::snprintf(b, sizeof b, "%.1f : 1", fx->ratio);
+      return b;
+  }
+  std::snprintf(b, sizeof b, "%+.1f dB", db);
+  return b;
+}
+
+float MixerView::insert_reduction() const {
+  const auto* fx = insert_settings(insert_);
+  if (!fx || fx->type != InsertFxType::Compressor || fx->bypass) return 0.f;
+  switch (insert_.bus) {
+    case InsertBus::Track: return app_.engine().track_insert_reduction_db(track_for_mix_id(insert_.track));
+    case InsertBus::Group: return app_.engine().group_insert_reduction_db(insert_.group - 1);
+    case InsertBus::Master: return app_.engine().master_insert_reduction_db();
+  }
+  return 0.f;
+}
+
+void MixerView::open_strip_insert() {
+  strip_ = std::clamp(strip_, 0, strips() - 1);
+  const bool master = is_master(strip_);
+  open_insert({master ? InsertBus::Master : InsertBus::Track, InsertBack::Mixer,
+               master ? 0 : app_.project().tracks[size_t(strip_)].mix_track_id, 0});
+}
+
+void MixerView::open_insert(InsertTarget target, int keep_row) {
+  insert_ = target;
+  const auto* fx = insert_settings(insert_);
+  shown_insert_available_ = fx != nullptr;
+  shown_insert_type_ = fx ? fx->type : InsertFxType::Empty;
+  std::vector<InspectorField> fields;
+  fields.push_back({"Target", [this] {
+    switch (insert_.bus) {
+      case InsertBus::Master: return std::string("Master");
+      case InsertBus::Group: return destination_name(insert_.group);
+      case InsertBus::Track: {
+        const int i = track_for_mix_id(insert_.track);
+        if (i >= 0) return std::to_string(i + 1) + " " + app_.project().tracks[size_t(i)].name;
+        return std::string("Track unavailable");
+      }
+    }
+    return std::string("Unavailable");
+  }, nullptr});
+  InspectorField type{"Type", [this] { return insert_value(InsertControl::Type); }, nullptr};
+  if (fx) type.adjust = [this](int step, bool coarse) { change_insert(InsertControl::Type, step, coarse); };
+  fields.push_back(std::move(type));
+  // Near the top on a six-row screen: stored values may precede callback adoption.
+  fields.push_back({"Engine", [this] {
+    return insert_settings(insert_) ? std::string(app_.mix_snapshot_status()) : insert_unavailable(insert_);
+  }, nullptr});
+
+  if (fx && fx->type != InsertFxType::Empty) {
+    fields.push_back({"Bypass", [this] { return insert_value(InsertControl::Bypass); },
+      [this](int step, bool coarse) { change_insert(InsertControl::Bypass, step, coarse); },
+      [this] { change_insert(InsertControl::Bypass, 0, false, true); }});
+    const auto param = [&](const char* name, InsertControl control) {
+      fields.push_back({name, [this, control] { return insert_value(control); },
+        [this, control](int step, bool coarse) { change_insert(control, step, coarse); }});
+    };
+    if (fx->type == InsertFxType::EQ) {
+      param("Low gain", InsertControl::Low);
+      param("Mid gain", InsertControl::Mid);
+      param("High gain", InsertControl::High);
+    } else if (fx->type == InsertFxType::Compressor) {
+      param("Threshold", InsertControl::Threshold);
+      param("Ratio", InsertControl::Ratio);
+      fields.push_back({"Gain reduction", [this] {
+        if (const auto* current = insert_settings(insert_); current && current->bypass) return std::string("Bypassed");
+        if (std::string_view(app_.mix_snapshot_status()) != "Applied") return std::string("Not ready");
+        char b[24];
+        std::snprintf(b, sizeof b, "%.1f dB", insert_reduction());
+        return std::string(b);
+      }, nullptr});
+    }
+    fields.push_back({"Signal", [this] {
+      return std::string(insert_.bus == InsertBus::Track ? "Dry, after track fader" :
+                         insert_.bus == InsertBus::Group ? "Dry, before group fader" : "Music, not preview");
+    }, nullptr});
+  }
+  fields.push_back({"Song format", [this] { return mix_song_format(app_.project()); }, nullptr});
+  app_.open_inspector(kInsertTitle, std::move(fields));
+  app_.select_inspector_row(keep_row);
+  mix_redraw_us_ = app_.platform().micros();
+}
+
+void MixerView::back_from_insert(bool session_locked) {
+  const auto target = insert_;
+  app_.close_inspector();
+  if (target.back == InsertBack::Groups) open_routing(true);
+  else if (target.back == InsertBack::Effects && !session_locked) {
+    const int i = target.bus == InsertBus::Master ? strips() - 1 : track_for_mix_id(target.track);
+    if (i >= 0) strip_ = i;
+    open_effects();
+  }
+}
+
+std::vector<Hint> MixerView::insert_hints() const {
+  const auto& field = app_.inspector_fields()[size_t(app_.inspector_selection())];
+  std::vector<Hint> hints{{"Up/Down", "choose"}};
+  if (field.adjust) hints.push_back({"L/R", "change"});
+  if (field.press) hints.push_back({"A", "toggle bypass"});
+  else if (field.adjust && app_.inspector_selection() >= 4) hints.push_back({"R1+", "coarse"});
+  hints.push_back({"B", "back"});
+  hints.push_back({"X", "close"});
+  return hints;
+}
+
+void MixerView::change_insert(InsertControl control, int step, bool coarse, bool toggle) {
+  const auto* slot = insert_settings(insert_);
+  if (!slot || !insert_fx_valid(*slot)) { app_.message("Insert unavailable or invalid"); return; }
+  const bool topology = control == InsertControl::Type || control == InsertControl::Bypass;
+  if (topology && app_.mix_transport_busy()) {
+    app_.message("Stop and disarm recording to change Type or Bypass", 3);
+    return;
+  }
+  auto next = *slot;
+  const auto stepped = [step, coarse](float current, float unit, int multiplier, float min, float max) {
+    return std::clamp(unit * (std::round(current / unit) + (coarse ? multiplier : 1) * step), min, max);
+  };
+  switch (control) {
+    case InsertControl::Type: {
+      const auto type = InsertFxType(std::clamp(int(next.type) + step, 0, int(InsertFxType::Compressor)));
+      if (type == next.type) return;
+      if (type == InsertFxType::Empty) next = {};  // only explicit Empty removes the stored effect
+      else next.type = type;  // preserve dormant settings, and do not turn off Bypass on type changes
+      break;
+    }
+    case InsertControl::Bypass:
+      if (next.type == InsertFxType::Empty) return;
+      next.bypass = toggle ? !next.bypass : step > 0;
+      break;
+    case InsertControl::Low: case InsertControl::Mid: case InsertControl::High:
+      if (next.type != InsertFxType::EQ) return;  // a retained pointer gesture must not edit a stale shape
+      if (control == InsertControl::Low) next.low_db = stepped(next.low_db, .5f, 6, -kInsertEqMaxDb, kInsertEqMaxDb);
+      if (control == InsertControl::Mid) next.mid_db = stepped(next.mid_db, .5f, 6, -kInsertEqMaxDb, kInsertEqMaxDb);
+      if (control == InsertControl::High) next.high_db = stepped(next.high_db, .5f, 6, -kInsertEqMaxDb, kInsertEqMaxDb);
+      break;
+    case InsertControl::Threshold:
+      if (next.type != InsertFxType::Compressor) return;
+      next.threshold_db = stepped(next.threshold_db, 1.f, 6, kInsertCompMinThresholdDb, kInsertCompMaxThresholdDb);
+      break;
+    case InsertControl::Ratio:
+      if (next.type != InsertFxType::Compressor) return;
+      next.ratio = stepped(next.ratio, .1f, 10, kInsertCompMinRatio, kInsertCompMaxRatio);
+      break;
+  }
+  if (next == *slot) return;
+  EditHistory& h = app_.history();
+  const uint64_t gesture = topology ? 0 : app_.insert_adjustment_token();
+  bool ok = false;
+  switch (insert_.bus) {
+    case InsertBus::Track: ok = h.set_track_insert_fx(track_for_mix_id(insert_.track), next, gesture); break;
+    case InsertBus::Group: ok = h.set_group_insert_fx(insert_.group, next, gesture); break;
+    case InsertBus::Master: ok = h.set_master_insert_fx(next, gesture); break;
+  }
+  if (!ok) app_.message("Insert edit rejected");
+}
+
+void MixerView::tick_inspectors() {
+  const auto point_to_strip = [this](int index) {
+    if (index >= 0 && strip_ != index) {
+      strip_ = index;
+      app_.invalidate(app_.content_rect());
+    }
+  };
+  if (insert_open()) {
+    if (insert_.bus == InsertBus::Track) point_to_strip(track_for_mix_id(insert_.track));
+    else if (insert_.bus == InsertBus::Master) point_to_strip(strips() - 1);
+    const auto* slot = insert_settings(insert_);
+    if ((slot != nullptr) != shown_insert_available_ || (slot && slot->type != shown_insert_type_))
+      open_insert(insert_, app_.inspector_selection());  // type/track changes incl. Undo/Redo
+  } else if (routing_open()) point_to_strip(routing_track());
+  else return;
+
   const uint64_t now = app_.platform().micros();
-  if (now - bus_peaks_us_ < 150000) return;
-  bus_peaks_us_ = now;
-  for (int i = 0; i < kMixGroupCount; ++i) bus_peaks_[size_t(i)] = app_.engine().take_group_peak(i);
-  app_.invalidate(app_.inspector_rect());  // includes queue / adoption status even while stopped
+  if (now - mix_redraw_us_ < 150000) return;
+  mix_redraw_us_ = now;
+  if (routing_open())
+    for (int i = 0; i < kMixGroupCount; ++i) bus_peaks_[size_t(i)] = app_.engine().take_group_peak(i);
+  app_.invalidate(app_.inspector_rect());  // meters and queue/adoption status while playing or stopped
 }
 
 void MixerView::handle_input() {
@@ -438,7 +683,7 @@ void MixerView::pointer(const Gesture& g) {
 }
 
 void MixerView::tick() {
-  tick_routing();
+  tick_inspectors();
   // Meters: rise at once, fall back slowly.
   const int n = int(app_.project().tracks.size());
   meters_.resize(size_t(n), 0.0f);
@@ -474,9 +719,9 @@ std::vector<Hint> MixerView::hints() const {
   const InputTracker& in = app_.input();
   if (in.held(kL)) return {{"X", "group routing"}};
   if (in.held(kA)) return {{"D-pad", "change"}, {"R+", "bigger steps"}};
-  if (!is_master(strip_) && (row_ == kMute || row_ == kSolo)) return {{"A", "switch"}, {"Y", "listen"}, {"X", "effects"}};
-  if (is_master(strip_)) return {{"A+D-pad", "change"}, {"B", "reset"}, {"X", "effects"}, {"Start", "play"}};
-  return {{"A+D-pad", "change"}, {"B", "reset"}, {"Y", "listen"}, {"X", "effects"}, {"Start", "play"}};
+  if (!is_master(strip_) && (row_ == kMute || row_ == kSolo)) return {{"A", "switch"}, {"Y", "listen"}, {"X", "fx / insert"}};
+  if (is_master(strip_)) return {{"A+D-pad", "change"}, {"B", "reset"}, {"X", "fx / insert"}, {"Start", "play"}};
+  return {{"A+D-pad", "change"}, {"B", "reset"}, {"Y", "listen"}, {"X", "fx / insert"}, {"Start", "play"}};
 }
 
 void MixerView::draw(Canvas& c) {
@@ -519,7 +764,13 @@ void MixerView::draw(Canvas& c) {
     const int pad = int(app_.u(4));
     // Name, under a bar of the track's colour. A name too wide for a narrow strip gets a smaller
     // size first; only then is it cut short.
-    c.fill(Rect{sr.x + pad, l.top + int(app_.u(4)), sr.w - 2 * pad, int(app_.u(4))}, col);
+    const auto& insert = master ? p.master_insert : p.tracks[size_t(s)].insert_fx;
+    const char* badge = insert.type == InsertFxType::Empty ? "" : insert.bypass ? "BP" : "FX";
+    const int badge_w = *badge ? int(std::ceil(small.measure(badge))) + pad : 0;
+    const int colour_w = sr.w - 2 * pad - badge_w;
+    c.fill(Rect{sr.x + pad, l.top + int(app_.u(4)), std::max(0, colour_w), int(app_.u(4))}, col);
+    if (*badge && colour_w >= 0)
+      c.text(small, sr.right() - badge_w, l.top + int(app_.u(10)), badge, insert.bypass ? th.text_secondary : th.cursor);
     std::string name = caps(master ? "Master" : p.tracks[size_t(s)].name);
     if (!master && p.tracks[size_t(s)].mix_group) {
       const int id = p.tracks[size_t(s)].mix_group;

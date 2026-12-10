@@ -81,6 +81,7 @@ class App {
   }
   const char* mix_snapshot_status() const;  // accepted by the callback, not just edited in the UI
   MixInputTarget mix_input_target(int track) const;  // author an indexed Note On against the live model
+  uint64_t insert_adjustment_token() const { return insert_adjustment_token_; }
   // A track's own colour (it keeps it when moved), from the theme's set.
   Color track_colour(int track) const {
     return track >= 0 && track < int(project_.tracks.size()) ? theme_.track(int(project_.tracks[size_t(track)].colour))
@@ -254,8 +255,9 @@ class App {
   void new_project();
   bool render_song_to_wav();
   // Each audible arrangement track rendered in isolation, as a 32-bit float WAV without the
-  // master section. Legacy files remain in "<song> stems"; grouped ones in "<song> solo tracks"
-  // are NOT additive stems of a processed group. Render to WAV is the full mix.
+  // master section. Group/track inserts still process isolated tracks. Legacy files remain in
+  // "<song> stems"; routed/insert files in "<song> solo tracks" are not additive. Render to WAV
+  // is the full Arrangement mix.
   int render_stems(bool* complete = nullptr);
   std::vector<float> render_offline(const Project& song, bool master);  // the song's length + 3 s
   bool has_unsaved_changes();  // compared with its file in projects/ (true if it has none)
@@ -331,6 +333,8 @@ class App {
   void draw_quit_menu(Canvas& c);
   void screenshot_if_asked(const Canvas& c);
   uint64_t screenshot_checked_us_ = 0;
+  enum class AdjustSource { Pad, Tap, Drag };
+  bool adjust_inspector(int row, int step, bool coarse, AdjustSource source);
   void handle_inspector();
   void step_inspector(int dir);  // to the next row that isn't a heading, wrapping round
 
@@ -355,6 +359,10 @@ class App {
   bool press_was_selected_ = false;  // the row pressed was selected already (its tap may act)
   bool press_acted_ = false;         // the press did the row's job (its tap doesn't)
   float panel_drag_acc_ = 0, wheel_acc_ = 0;
+  // Only coalesce adjacent edits of the same insert parameter. Never leave an open history
+  // group that could absorb a MIDI note transaction while a d-pad or pointer is held.
+  struct PadAdjust { int row = -1, step = 0; uint64_t token = 0; } pad_adjust_;
+  uint64_t next_adjust_token_ = 0, drag_adjust_token_ = 0, insert_adjustment_token_ = 0;
 
   void pump_loads();  // takes a finished preset load, and starts the next
   void apply_pick(int track, const std::string& path, const Multisample& m);

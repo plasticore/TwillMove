@@ -80,6 +80,7 @@ Engine::Engine(int max_voices, int max_synth_voices) : effects_(std::make_unique
   max_synth_voices_ = max_synth_voices > 0 && max_synth_voices < max_voices ? max_synth_voices : 0;
   reset_midi_cc();
   for (auto& peak : group_peak_) peak.store(0.f, std::memory_order_relaxed);
+  for (auto& gr : insert_gr_) gr.store(0.f, std::memory_order_relaxed);
   for (auto& off : urgent_off_) off.store(0, std::memory_order_relaxed);
   publish_session();
   max_voices_ = std::max(1, max_voices);
@@ -124,10 +125,18 @@ bool Engine::submit(std::unique_ptr<Snapshot> snapshot) {
   collect_garbage();
   // The usual producer is build_snapshot, but a direct engine client can also supply a projection.
   // Never pass an untrusted bus subscript/gain to the callback or evict the last playable plan.
-  if (!snapshot || !snapshot->mix_routing_valid || snapshot->tracks.size() > kMaxTracks) return false;
-  for (const auto& t : snapshot->tracks)
-    if (t.mix_group && (!snapshot->mix_routing || t.mix_group > kMixGroupCount ||
-        (t.instrument != InstrumentType::Macro && t.instrument != InstrumentType::Sampler))) return false;
+  if (!snapshot || !snapshot->mix_routing_valid || !snapshot->insert_fx_plan_valid ||
+      snapshot->tracks.size() > kMaxTracks) return false;
+  snapshot->has_track_insert = false;
+  for (const auto& t : snapshot->tracks) {
+    const bool internal = t.instrument == InstrumentType::Macro || t.instrument == InstrumentType::Sampler;
+    if ((t.mix_group && (!snapshot->mix_routing || t.mix_group > kMixGroupCount || !internal)) ||
+        (t.insert_fx.active() && !internal)) return false;
+    snapshot->has_track_insert |= t.insert_fx.active();
+  }
+  snapshot->has_insert_fx = snapshot->has_track_insert || snapshot->master_insert.active() ||
+      std::any_of(snapshot->group_inserts.begin(), snapshot->group_inserts.end(),
+                  [](const InsertPlan& plan) { return plan.active(); });
   for (const auto& gain : snapshot->group_gains)
     if (!(gain.left >= 0 && gain.left <= kMixGroupMaxLevel &&
           gain.right >= 0 && gain.right <= kMixGroupMaxLevel)) return false;
@@ -206,7 +215,7 @@ bool Engine::live_input(size_t slot, int track, uint8_t pitch, uint8_t velocity,
 }
 
 bool Engine::has_authored_mix_target(const Command& c) const {
-  return c.mix_input.track_id && (c.mix_input.routed || group_mixer_.active());
+  return c.mix_input.track_id && (c.mix_input.routed || group_mixer_.active() || inserts_processing());
 }
 
 int Engine::resolve_mix_input(const Command& c, int track, bool session_bound) const {
@@ -1752,6 +1761,83 @@ void Engine::reconcile_mix_sources(const Snapshot& next, const MixTrackMatches& 
   }
 }
 
+bool Engine::inserts_processing() const {
+  return track_insert_mask_ || master_insert_.active() ||
+      std::any_of(group_inserts_.begin(), group_inserts_.end(),
+                  [](const InsertProcessor& slot) { return slot.active(); });
+}
+
+void Engine::adopt_inserts(const Snapshot* old, const Snapshot& next, const MixTrackMatches& matched) {
+  if (!next.has_insert_fx && !inserts_processing()) return;
+  const bool same_project = same_mix_project(old, next);
+  if (track_insert_mask_ || next.has_track_insert) {
+    // Only a genuine change of index needs a scratch copy. The copy is fixed-size and all
+    // state remains owned by the callback, never by a retiring Snapshot or a voice worker.
+    bool moved = false;
+    for (int i = 0; i < int(next.tracks.size()); ++i)
+      moved |= matched.old_for_new[i] >= 0 && matched.old_for_new[i] != i;
+    const auto apply = [&](const std::array<InsertProcessor, kMaxTracks>* previous) {
+      track_insert_mask_ = 0;
+      for (int i = 0; i < kMaxTracks; ++i) {
+        auto& insert = track_inserts_[i];
+        const int from = matched.old_for_new[i];
+        if (i >= int(next.tracks.size())) {
+          insert.adopt(InsertPlan{}, true);
+          continue;
+        }
+        if (from >= 0 && previous) insert = (*previous)[from];
+        insert.adopt(next.tracks[i].insert_fx, from < 0);
+        if (insert.active()) track_insert_mask_ |= uint16_t(1u << i);
+      }
+    };
+    if (moved) {
+      const auto previous = track_inserts_;
+      apply(&previous);
+    } else {
+      apply(nullptr);
+    }
+  }
+  for (int g = 0; g < kMixGroupCount; ++g)
+    group_inserts_[g].adopt(next.group_inserts[g], !same_project || !group_mixer_.active());
+  master_insert_.adopt(next.master_insert, !same_project || master_bypass_);
+}
+
+void Engine::prepare_track_inserts(int frames, bool group_mix, bool grid_end) {
+  const auto tracks = track_insert_mask_;
+  for (int t = 0; t < kMaxTracks; ++t)
+    if (tracks & (1u << t)) std::fill_n(track_insert_dry_[t].data(), 2 * frames, 0.f);
+  for (int k = 0; k < n_jobs_; ++k) {
+    const VoiceOut& v = job_out_[k];
+    if (!(tracks & (1u << v.tl))) continue;
+    auto& dry = track_insert_dry_[v.tl];
+    for (int i = 0; i < frames; ++i) {
+      dry[2 * i] += v.l[i];
+      dry[2 * i + 1] += v.r[i];
+    }
+  }
+  for (int t = 0; t < kMaxTracks; ++t) {
+    if (!(tracks & (1u << t))) continue;
+    auto& insert = track_inserts_[t];
+    auto* dry = track_insert_dry_[t].data();
+    if (group_mix) group_mixer_.process_track_insert(t, insert, dry, frames);
+    else insert.process(dry, frames);
+    // Keep the same addition order through the end of this scheduler grid even if the
+    // insert reaches exact bypass in the middle of a split callback.
+    if (grid_end && !insert.active()) track_insert_mask_ &= uint16_t(~(1u << t));
+  }
+}
+
+void Engine::publish_insert_meters() {
+  const bool next = inserts_processing();
+  if (!next && !was_insert_metered_) return;
+  for (int t = 0; t < kMaxTracks; ++t)
+    insert_gr_[t].store(track_inserts_[t].gain_reduction_db(), std::memory_order_relaxed);
+  for (int g = 0; g < kMixGroupCount; ++g)
+    insert_gr_[kMaxTracks + g].store(group_inserts_[g].gain_reduction_db(), std::memory_order_relaxed);
+  insert_gr_.back().store(master_bypass_ ? 0.f : master_insert_.gain_reduction_db(), std::memory_order_relaxed);
+  was_insert_metered_ = next;
+}
+
 void Engine::render_block(float* out, int frames) {
   // Consume the old route first: a coalesced frame preceding a rerouting snapshot must not
   // migrate to the new physical destination. An as-yet-unknown key gets another read after adoption.
@@ -1762,12 +1848,13 @@ void Engine::render_block(float* out, int frames) {
     Snapshot* s;
     if ((snap_ && !outgoing_.has_space()) || !incoming_.pop(s)) break;
     Snapshot* old = snap_;
-    const bool routed = old && (group_mixer_.active() || s->mix_routing);
-    const auto matches = routed ? match_mix_sources(old, *s) : MixTrackMatches{};
+    const bool identify_mix = old && (group_mixer_.active() || s->mix_routing ||
+                                      inserts_processing() || s->has_insert_fx);
+    const auto matches = identify_mix ? match_mix_sources(old, *s) : MixTrackMatches{};
     if (old) reconcile_arp(*s);  // no pointers into the retired route escape this callback
-    if (old && old->session.epoch) reconcile_session_snapshot(*s, !routed);  // may release old column
-    if (old) reconcile_performance_routes(*s, routed ? &matches : nullptr);
-    if (routed) reconcile_mix_sources(*s, matches);
+    if (old && old->session.epoch) reconcile_session_snapshot(*s, !identify_mix);  // may release old column
+    if (old) reconcile_performance_routes(*s, identify_mix ? &matches : nullptr);
+    if (identify_mix) reconcile_mix_sources(*s, matches);
     // A tempo change takes effect from here: re-anchor the tick position.
     if (!snap_ || (tempo_override_ <= 0 && snap_->tempo != s->tempo)) {
       if (snap_) arp_reanchor_preview(tempo() * kTicksPerQuarter / (60.0 * kSampleRate));
@@ -1778,7 +1865,8 @@ void Engine::render_block(float* out, int frames) {
       anchor_tick_ = tick_;
       anchor_clock_ = clock_;
     }
-    group_mixer_.adopt(old, *s, matches);  // last old-plan reads precede publishing it to outgoing_
+    group_mixer_.adopt(old, *s, matches);
+    adopt_inserts(old, *s, matches);  // last old-plan reads precede publishing it to outgoing_
     snap_ = s;
     // Sampler voices on a sample the new snapshot doesn't use stop here, so it can be freed.
     for (auto& v : voices_) {
@@ -1967,9 +2055,24 @@ void Engine::render_block(float* out, int frames) {
     const bool group_mix = group_mixer_.active();
     const GroupMixer<kSubBlock>::Buses buses{out + 2 * pos, bus_chorus, bus_delay, bus_reverb};
     if (group_mix) group_mixer_.begin();
+    const uint16_t inserted_tracks = track_insert_mask_;
+    if (inserted_tracks) prepare_track_inserts(n, group_mix, grid_end);
     for (int k = 0; k < n_jobs_; ++k) {
       const VoiceOut& vo = job_out_[k];
-      if (group_mix) {
+      const unsigned track_bit = 1u << vo.tl;
+      if (inserted_tracks & track_bit) {
+        // Inserted dry is added once below. Every send stays here in its original
+        // voice order, retaining its individual gain, including per-pad Kit sends.
+        if (group_mix) group_mixer_.add_voice_sends(vo, buses, n);
+        else if (vo.sends) {
+          for (int i = 0; i < n; ++i) {
+            const float l = vo.l[i], r = vo.r[i];
+            bus_chorus[2 * i] += l * vo.send_c, bus_chorus[2 * i + 1] += r * vo.send_c;
+            bus_delay[2 * i] += l * vo.send_d, bus_delay[2 * i + 1] += r * vo.send_d;
+            bus_reverb[2 * i] += l * vo.send_r, bus_reverb[2 * i + 1] += r * vo.send_r;
+          }
+        }
+      } else if (group_mix) {
         group_mixer_.add_voice(vo, buses, n);
       } else {
         // Compatibility path: no group or solo gate; retain the old voice sums and wet sends exactly.
@@ -1987,6 +2090,16 @@ void Engine::render_block(float* out, int frames) {
       }
       peaks[vo.tl] = std::max(peaks[vo.tl], vo.meter);
       ++active;
+    }
+    // Dry insert outputs go in fixed track order. Liveness (e.g. a voice cutting off inside
+    // a split callback) cannot move an EQ tail across the unaffected voices' original sums.
+    if (inserted_tracks) {
+      for (int t = 0; t < kMaxTracks; ++t) {
+        if (!(inserted_tracks & (1u << t))) continue;
+        const float* dry = track_insert_dry_[t].data();
+        if (group_mix) group_mixer_.add_track_dry(t, dry, buses, n);
+        else for (int j = 0; j < 2 * n; ++j) buses.dry[j] += dry[j];
+      }
     }
 
 #if TWILL_PLUGINS
@@ -2027,13 +2140,22 @@ void Engine::render_block(float* out, int frames) {
     }
 #endif
 
-    if (group_mix) group_mixer_.finish(buses, n, group_peaks);
+    if (group_mix) {
+      group_mixer_.finish(buses, n, group_peaks, group_inserts_);
+      if (!group_mixer_.active())
+        for (auto& insert : group_inserts_) insert.clear();  // disconnected group cannot leak a prior tail
+    }
 
     // Effects returns. They run every block (their tails keep ringing after a send goes to zero);
     // with nothing sent their output is exactly zero.
-    effects_->process(mix_, float(tempo()), bus_chorus, bus_delay, bus_reverb, out + 2 * pos, n, snap_->bar_beats);
+    float* block = out + 2 * pos;
+    effects_->process(mix_, float(tempo()), bus_chorus, bus_delay, bus_reverb, block, n, snap_->bar_beats);
 
-    // The sample browser's preview, straight to the output.
+    // V1D internal capture tap belongs here: Music = dry + shared returns, before *any*
+    // master processing and before browser preview. It must not advance an effect twice.
+    if (!master_bypass_ && master_insert_.active()) master_insert_.process(block, n);
+
+    // The sample browser's preview skips the Music insert, as well as its shared sends.
     if (preview_) {
       for (int i = 0; i < n && preview_; ++i) {
         out[2 * (pos + i)] += 0.8f * preview_->left(preview_pos_);
@@ -2043,7 +2165,6 @@ void Engine::render_block(float* out, int frames) {
     }
     // Master, a grid block at a time so automation lands the same at any callback size: EQ
     // (bypassed when flat), compressor, then level and the limiter.
-    float* block = out + 2 * pos;
     if (!master_bypass_) {
       effects_->master_eq(mix_, block, n);
       effects_->master_compressor(mix_, block, n);
@@ -2053,6 +2174,7 @@ void Engine::render_block(float* out, int frames) {
     clock_ += uint64_t(n);
     pos += n;
   }
+  publish_insert_meters();
   comp_gr_.store(effects_->gain_reduction_db(), std::memory_order_relaxed);
   for (int t = 0; t < kMaxTracks; ++t)
     if (peaks[t] > track_peak_[t].load(std::memory_order_relaxed)) track_peak_[t].store(peaks[t]);

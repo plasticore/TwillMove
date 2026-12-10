@@ -34,7 +34,8 @@ void App::handle_pointer() {
     }
     if (inspector_open() &&
         ((view_ == View::Session && !session_route_panel_ && (engine_->playing() || session_locked())) ||
-         (session_locked() && (session_roll() || (view_ == View::Mixer && !mixer_->routing_open())))))
+         (session_locked() && (session_roll() ||
+          (view_ == View::Mixer && !mixer_->routing_open() && !mixer_->insert_open())))))
       close_inspector();
     if (inspector_open()) {
       pointer_inspector(g);
@@ -135,8 +136,7 @@ void App::pointer_inspector(const Gesture& g) {
         press();
         tap_acted_ = true;
       } else if (f.adjust) {
-        auto adjust = f.adjust;
-        adjust(g.shift ? -1 : 1, false);
+        adjust_inspector(row, g.shift ? -1 : 1, false, AdjustSource::Tap);
       }
       invalidate_all();
       return;
@@ -147,13 +147,15 @@ void App::pointer_inspector(const Gesture& g) {
       panel_drag_ = inspector_rect_.contains(g.start_x, g.start_y) ? PanelDrag::None : PanelDrag::Off;
       panel_drag_row_ = inspector_row_at(g.start_x, g.start_y);
       panel_drag_acc_ = 0;
+      drag_adjust_token_ = 0;
       return;
     case Gesture::Drag:
     case Gesture::Pan: {
       if (g.kind == Gesture::Drag && panel_drag_ == PanelDrag::None) {
         const int row = panel_drag_row_;
         const bool across = std::abs(g.x - g.start_x) > std::abs(g.y - g.start_y);
-        if (across && row >= 0 && !inspector_fields_[size_t(row)].heading && inspector_fields_[size_t(row)].adjust) {
+        if (across && row >= 0 && row < int(inspector_fields_.size()) &&
+            !inspector_fields_[size_t(row)].heading && inspector_fields_[size_t(row)].adjust) {
           panel_drag_ = PanelDrag::Adjust;
           inspector_sel_ = row;
           invalidate_all();
@@ -173,11 +175,7 @@ void App::pointer_inspector(const Gesture& g) {
           const int dir = panel_drag_acc_ > 0 ? 1 : -1;
           panel_drag_acc_ -= float(dir) * step;
           // The panel may have been replaced by the last step: only the row it started on.
-          if (!inspector_open() || inspector_sel_ >= int(inspector_fields_.size())) return;
-          auto adjust = inspector_fields_[size_t(inspector_sel_)].adjust;
-          if (!adjust) return;
-          adjust(dir, false);
-          invalidate_all();
+          if (!inspector_open() || !adjust_inspector(inspector_sel_, dir, false, AdjustSource::Drag)) return;
         }
         return;
       }
@@ -194,6 +192,7 @@ void App::pointer_inspector(const Gesture& g) {
     case Gesture::DragEnd:
     case Gesture::Cancel:
       panel_drag_ = PanelDrag::Off;
+      drag_adjust_token_ = 0;
       return;
     case Gesture::Wheel: {
       if (!inspector_rect_.contains(g.x, g.y)) return;

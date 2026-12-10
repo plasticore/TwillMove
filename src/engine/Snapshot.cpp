@@ -53,6 +53,11 @@ std::unique_ptr<Snapshot> build_snapshot(const Project& p, int max_tracks, uint6
   s->loop_end = p.loop_end;
   s->mix = p.mix;
   s->mix_routing_valid = valid_mix_routing(p);
+  s->insert_fx_plan_valid = valid_insert_fx(p);
+  if (s->insert_fx_plan_valid) {
+    for (int g = 0; g < kMixGroupCount; ++g) s->group_inserts[g] = prepare_insert(p.group_inserts[g]);
+    s->master_insert = prepare_insert(p.master_insert);
+  }
   bool any_group_solo = false;
   for (int g = 0; g < kMixGroupCount; ++g) {
     const auto& group = p.mix_groups[g];
@@ -191,6 +196,7 @@ std::unique_ptr<Snapshot> build_snapshot(const Project& p, int max_tracks, uint6
     st.audible = !t.mute && (!any_solo || t.solo || st.mix_group != 0);
     const bool own_group_solo = st.mix_group && p.mix_groups[st.mix_group - 1].solo;
     st.mix_open = !t.mute && (!(any_solo || any_group_solo) || t.solo || own_group_solo);
+    if (s->insert_fx_plan_valid && track_supports_insert_fx(t)) st.insert_fx = prepare_insert(t.insert_fx);
     for (const Placement& pl : t.arrangement) {
       const SnapClip* c = snap_clip(pl.clip_id);
       if (!c || pl.length <= 0) continue;

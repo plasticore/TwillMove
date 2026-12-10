@@ -12,6 +12,11 @@ constexpr uint16_t kProjVersion = 10, kProjVersionWithScaleLock = 11, kProjVersi
 constexpr uint16_t kTrakVersion = 14, kTrakVersionWithPerformanceArp = 15;
 constexpr uint16_t kClipVersion = 2, kClipVersionWithMutedNotes = 3;
 constexpr uint16_t kSongVersion = 1;
+constexpr size_t kInsertFxFileBytes = 2 + 5 * 4;
+constexpr size_t route_payload_size(int tracks, bool inserts) {
+  return size_t(4 + kMixGroupCount * 9 + tracks) +
+         (inserts ? kInsertFxFileBytes * size_t(tracks + kMixGroupCount + 1) : 0);
+}
 
 class Writer {
  public:
@@ -97,6 +102,20 @@ class Reader {
   bool ok_ = true;
 };
 
+void write_insert_fx(Writer& w, const InsertFxSettings& fx) {
+  w.u8(uint8_t(fx.type));
+  w.u8(fx.bypass);
+  for (const float v : {fx.low_db, fx.mid_db, fx.high_db, fx.threshold_db, fx.ratio}) w.f32(v);
+}
+
+bool read_insert_fx(Reader& r, InsertFxSettings& fx) {
+  fx.type = InsertFxType(r.u8());
+  const uint8_t bypass = r.u8();
+  fx.bypass = bypass == 1;
+  for (float* v : {&fx.low_db, &fx.mid_db, &fx.high_db, &fx.threshold_db, &fx.ratio}) *v = r.f32();
+  return r.ok() && bypass <= 1 && insert_fx_valid(fx);
+}
+
 }  // namespace
 
 std::vector<uint8_t> save_project(const Project& p) {
@@ -104,11 +123,12 @@ std::vector<uint8_t> save_project(const Project& p) {
 }
 
 std::vector<uint8_t> save_project(const Project& p, const SessionFileLayout* session) {
-  if (!valid_mix_routing(p) || (session && !session->valid_song(p))) return {};
-  const bool routed = has_mix_routing(p);
+  if (!valid_mix_routing(p) || !valid_insert_fx(p) || (session && !session->valid_song(p))) return {};
+  const bool inserts = has_insert_fx_settings(p);
+  const bool mix_layout = inserts || has_mix_routing(p);
   Writer w;
   w.tag("TWIL");
-  w.u32(routed ? kProjectFormatRouting : kProjectFormatLegacy);
+  w.u32(mix_layout ? kProjectFormatRouting : kProjectFormatLegacy);
 
   size_t c = w.begin_chunk("PROJ");
   // Opt in only to tails the song actually needs. Legacy files and sound presets keep their
@@ -323,9 +343,9 @@ std::vector<uint8_t> save_project(const Project& p, const SessionFileLayout* ses
       w.end_chunk(c);
     }
   }
-  if (routed) {
+  if (mix_layout) {
     c = w.begin_chunk("ROUT");
-    w.u16(kMixRoutingChunkVersion);
+    w.u16(inserts ? kMixRoutingChunkVersionWithInserts : kMixRoutingChunkVersion);
     w.u8(kMixGroupCount);
     w.u8(uint8_t(p.tracks.size()));
     for (const auto& group : p.mix_groups) {
@@ -334,6 +354,11 @@ std::vector<uint8_t> save_project(const Project& p, const SessionFileLayout* ses
       w.u8(uint8_t(unsigned(group.mute) | (unsigned(group.solo) << 1)));
     }
     for (const auto& t : p.tracks) w.u8(t.mix_group);
+    if (inserts) {
+      for (const auto& t : p.tracks) write_insert_fx(w, t.insert_fx);
+      for (const auto& fx : p.group_inserts) write_insert_fx(w, fx);
+      write_insert_fx(w, p.master_insert);
+    }
     w.end_chunk(c);
   }
   return w.take();
@@ -357,10 +382,11 @@ bool load_sound(const uint8_t* data, size_t size, Track& out, std::string& error
     return false;
   }
   Track t;
-  // A preset changes the instrument, not the target's musical defaults or mix route,
+  // A preset changes the instrument, not the target's authored music or mixer state,
   // even if a whole project carrying TRAK v15/ROUT was passed as a sound.
   t.performance_arp = out.performance_arp;
   t.mix_group = out.mix_group;
+  t.insert_fx = out.insert_fx;
   t.mix_track_id = out.mix_track_id;
   t.mix_source_reset = out.mix_source_reset;
   copy_sound(p.tracks[0], t);
@@ -397,6 +423,8 @@ bool load_project(const uint8_t* data, size_t size, Project& out, std::string& e
   bool have_song = false;
   int route_tracks = -1;  // ROUT need not follow TRAK; bind its file-order IDs only after all tracks exist.
   std::array<uint8_t, kMaxTracks> routes{};
+  std::array<InsertFxSettings, kMaxTracks> track_inserts{};
+  bool routing_with_inserts = false;
   uint16_t proj_version = 0;
 #if TWILL_PLUGINS
   std::vector<std::pair<size_t, PluginSettings>> plugs;  // PLUG chunks, put on their tracks at the end
@@ -465,9 +493,10 @@ bool load_project(const uint8_t* data, size_t size, Project& out, std::string& e
     } else if (std::memcmp(tag, "ROUT", 4) == 0) {
       const auto version = r.u16();
       const int groups = r.u8(), tracks = r.u8();
+      const bool inserts = version == kMixRoutingChunkVersionWithInserts;
       if (!r.ok() || format != kProjectFormatRouting || route_tracks >= 0 ||
-          version != kMixRoutingChunkVersion || groups != kMixGroupCount || tracks > kMaxTracks ||
-          len != size_t(4 + kMixGroupCount * 9 + tracks)) {
+          !supported_mix_routing_chunk(version) || groups != kMixGroupCount || tracks > kMaxTracks ||
+          len != route_payload_size(tracks, inserts)) {
         error = "invalid or unsupported mix routing layout";
         return false;
       }
@@ -484,6 +513,23 @@ bool load_project(const uint8_t* data, size_t size, Project& out, std::string& e
         group.solo = flags & 2u;
       }
       for (int i = 0; i < tracks; ++i) routes[size_t(i)] = r.u8();
+      routing_with_inserts = inserts;
+      if (inserts) {
+        for (int i = 0; i < tracks; ++i) {
+          if (read_insert_fx(r, track_inserts[size_t(i)])) continue;
+          error = "invalid track insert settings";
+          return false;
+        }
+        for (auto& fx : p.group_inserts) {
+          if (read_insert_fx(r, fx)) continue;
+          error = "invalid group insert settings";
+          return false;
+        }
+        if (!read_insert_fx(r, p.master_insert)) {
+          error = "invalid master insert settings";
+          return false;
+        }
+      }
     } else if (std::memcmp(tag, "TRAK", 4) == 0) {
       if (format == kProjectFormatRouting && p.tracks.size() >= size_t(kMaxTracks)) {
         error = "too many tracks in routed project";
@@ -731,9 +777,16 @@ bool load_project(const uint8_t* data, size_t size, Project& out, std::string& e
       error = "missing mix routing layout or track count mismatch";
       return false;
     }
-    for (size_t i = 0; i < p.tracks.size(); ++i) p.tracks[i].mix_group = routes[i];
-    if (!valid_mix_routing(p) || !has_mix_routing(p)) {
-      error = "invalid track mix group or empty routing feature";
+    for (size_t i = 0; i < p.tracks.size(); ++i) {
+      p.tracks[i].mix_group = routes[i];
+      p.tracks[i].insert_fx = track_inserts[i];
+    }
+    if (!valid_mix_routing(p) || !valid_insert_fx(p)) {
+      error = "invalid track mixer routing or insert destination";
+      return false;
+    }
+    if (routing_with_inserts != has_insert_fx_settings(p) || (!routing_with_inserts && !has_mix_routing(p))) {
+      error = "empty routing or insert feature";
       return false;
     }
   }

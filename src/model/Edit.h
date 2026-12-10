@@ -48,6 +48,7 @@ struct Edit {
     SetTrackPerformanceArp,           // slot_key epoch/track, track_before/after.performance_arp only
     SetTrackMixGroup,                 // stable runtime track identity; before/after are route IDs
     SetMixGroup,                      // track = fixed 1-based group ID; group_before/after
+    SetTrackInsertFx, SetGroupInsertFx, SetMasterInsertFx,  // one reversible slot transaction
   };
   static Edit of(Kind k) {
     Edit e;
@@ -63,6 +64,8 @@ struct Edit {
   float before = 0, after = 0;  // SetTrackParam, SetTempo, SetKeyScale, SetTrackFlags
   PerformanceMapping axes_before, axes_after;
   MixGroupSettings group_before, group_after;
+  InsertFxSettings insert_before, insert_after;
+  uint64_t mix_track_identity = 0, insert_gesture = 0;
   Clip clip, clip_after;
   SessionSlotKey slot_key;
   SessionSlot slot_before, slot_after;
@@ -97,6 +100,11 @@ class EditHistory {
   // take a bus ID (1 or 2). Invalid requests leave project and undo history untouched.
   bool set_track_mix_group(int track, int group_id);
   bool set_mix_group(int group_id, const MixGroupSettings& settings);
+  // Fixed insert slots. A unique nonzero gesture token may coalesce consecutive adjustments
+  // of the same numeric control on the same target. Type, bypass and multi-field edits stay discrete.
+  bool set_track_insert_fx(int track, const InsertFxSettings& settings, uint64_t gesture = 0);
+  bool set_group_insert_fx(int group_id, const InsertFxSettings& settings, uint64_t gesture = 0);
+  bool set_master_insert_fx(const InsertFxSettings& settings, uint64_t gesture = 0);
   // The song's swing (kSwingStraight to kSwingMax) and its grid; consecutive changes merge.
   void set_swing(int swing, SwingGrid grid);
   void set_time_signature(int num, int den);  // clamped as Project::set_time_signature
@@ -106,7 +114,7 @@ class EditHistory {
   // Moves a track, with its clips and settings, to another position; the tracks between shift
   // over by one.
   void move_track(int from, int to);
-  // Moving a track shifts every intervening track; true if a routed track would shift.
+  // Moving a track shifts every intervening track; true if a grouped or insert-equipped track would shift.
   bool moves_routed_track(int from, int to) const;
   // Empties a track: no clips, default sound and settings, named for its position. Keeps its
   // colour. One undo step.
@@ -148,8 +156,8 @@ class EditHistory {
   bool can_redo() const { return !redo_.empty(); }
   bool undo();
   bool undo_removes_session_clip(const SessionGrid& grid) const;
-  // True if the next undo (redo=false) or redo would re-patch or reorder a routed track.
-  // The UI can guard these changes during playback without blocking gain/pan/mute/solo edits.
+  // True if the next undo (redo=false) or redo would re-patch/reorder a track or change an
+  // insert's topology. Guard these during playback without blocking numeric controls.
   bool mix_destination_pending(bool redo) const;
   // Forgets all undo and redo steps (after loading or starting a project).
   void clear() {
@@ -169,6 +177,8 @@ class EditHistory {
   using Group = std::vector<Edit>;
   bool apply(const Edit& e);
   Track* resolve_authored_track(const Edit& e, bool allow_uninstalled = false);
+  InsertFxSettings* resolve_insert_fx(const Edit& e);
+  bool set_insert_fx(Edit::Kind kind, int index, const InsertFxSettings& settings, uint64_t gesture);
   void change_track_settings(int track, const Track& updated, bool reset_mix_source);
   bool apply_song_append(const SongAppendRecord& record, bool forward);
   static Edit inverse(const Edit& e);

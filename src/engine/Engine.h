@@ -165,7 +165,15 @@ class Engine {
     return group >= 0 && group < kMixGroupCount ? group_peak_[group].exchange(0, std::memory_order_relaxed) : 0.f;
   }
   float take_master_peak() { return master_peak_.exchange(0); }
-  float compressor_reduction_db() const { return comp_gr_.load(); }  // the master compressor's, now
+  float compressor_reduction_db() const { return comp_gr_.load(); }  // the original master compressor's, now
+  // The one new slot per target; positive stereo-linked attenuation, zero at identity/EQ.
+  float track_insert_reduction_db(int track) const {
+    return track >= 0 && track < kMaxTracks ? insert_gr_[track].load(std::memory_order_relaxed) : 0.f;
+  }
+  float group_insert_reduction_db(int group) const {
+    return group >= 0 && group < kMixGroupCount ? insert_gr_[kMaxTracks + group].load(std::memory_order_relaxed) : 0.f;
+  }
+  float master_insert_reduction_db() const { return insert_gr_.back().load(std::memory_order_relaxed); }
   // Audio load: the time a callback takes to make its block, as a share of the time the block lasts
   // (1 = only just in time). Averaged over about a second; the highest since the last take; the
   // highest ever; and how many callbacks took longer than their block lasts (each a dropout).
@@ -229,7 +237,7 @@ class Engine {
   };
   bool pop_midi_out(MidiEvent& e) { return midi_out_.pop(e); }
   void set_observer(Observer* o) { observer_ = o; }  // set before rendering starts
-  // Offline stems: no master EQ, compressor, level or limiter. Set before rendering starts.
+  // Offline stems: no master insert, EQ, compressor, level or limiter. Set before rendering starts.
   void set_master_bypass(bool on) { master_bypass_ = on; }
   // Gain before the master limiter, for a device whose output is quiet (App's Output boost); live
   // playback only: offline renders use an engine of their own, at 0 dB. Any thread.
@@ -532,6 +540,18 @@ class Engine {
   static_assert(std::atomic<float>::is_always_lock_free, "Group meters may not lock the audio callback");
   std::array<std::atomic<float>, kMixGroupCount> group_peak_{};
   GroupMixer<kSubBlock> group_mixer_;
+  std::array<InsertProcessor, kMaxTracks> track_inserts_{};
+  std::array<InsertProcessor, kMixGroupCount> group_inserts_{};
+  InsertProcessor master_insert_{};
+  std::array<std::array<float, 2 * kSubBlock>, kMaxTracks> track_insert_dry_{};
+  static_assert(kMaxTracks <= 16, "Track insert mask bounds the fixed work");
+  uint16_t track_insert_mask_ = 0;
+  bool was_insert_metered_ = false;
+  std::array<std::atomic<float>, kMaxTracks + kMixGroupCount + 1> insert_gr_{};
+  bool inserts_processing() const;
+  void adopt_inserts(const Snapshot* old, const Snapshot& next, const MixTrackMatches& matched);
+  void prepare_track_inserts(int frames, bool group_mix, bool grid_end);
+  void publish_insert_meters();
   void reconcile_mix_sources(const Snapshot& next, const MixTrackMatches& matched);
   // Audio-thread sequence barriers: index-only attacks cannot go to a new index occupant.
   // Stable Session attacks may follow a move but never attach to a retired source generation.

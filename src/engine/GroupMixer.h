@@ -58,21 +58,56 @@ class GroupMixer {
 
   template<class VoiceBlock>
   void add_voice(const VoiceBlock& voice, Buses direct, int n) {
-    const auto& route = routes_[voice.tl];
-    if (route.send.settled()) {
-      if (route.target >= 0) add<false>(voice, direct, n, route, route.target);
-      return;
-    }
-    for (int path = 0; path <= kMixGroupCount; ++path)
-      if (route.send.from[path] != 0.f || route.send.to[path] != 0.f)
-        add<true>(voice, direct, n, route, path);
+    add_routed<true, true>(voice, direct, n);
   }
 
-  void finish(Buses out, int n, std::array<float, kMixGroupCount>& peaks) {
+  template<class VoiceBlock>
+  void add_voice_sends(const VoiceBlock& voice, Buses direct, int n) {
+    // The track insert consumes *only* dry. Preserve individual kit/voice sends and order.
+    if (voice.sends) add_routed<false, true>(voice, direct, n);
+  }
+
+  void add_track_dry(int track, const float* dry, Buses direct, int n) {
+    const auto& route = routes_[track];
+    for (int path = 0; path <= kMixGroupCount; ++path) {
+      if (!route_can_feed(route, path)) continue;
+      float* dest = routed_buses(path, direct, n).dry;
+      if (route.send.settled()) {
+        for (int j = 0; j < 2 * n; ++j) dest[j] += dry[j];
+      } else {
+        for (int i = 0; i < n; ++i) {
+          const float weight = route.send.value(path, i);
+          dest[2 * i] += dry[2 * i] * weight;
+          dest[2 * i + 1] += dry[2 * i + 1] * weight;
+        }
+      }
+    }
+  }
+
+  void process_track_insert(int track, InsertProcessor& insert, float* dry, int n) const {
+    const auto& route = routes_[track];
+    process_gated(insert, dry, n, [&](int frame) {
+      for (int path = 0; path <= kMixGroupCount; ++path)
+        if (route.send.value(path, frame) > 0.f && (!path || group_gate_open(path - 1, frame))) return true;
+      return false;
+    });
+  }
+
+  void finish(Buses out, int n, std::array<float, kMixGroupCount>& peaks,
+              std::array<InsertProcessor, kMixGroupCount>& inserts) {
     for (int g = 0; g < kMixGroupCount; ++g) {
-      if (touched_[g]) {
-        const auto in = groups_[g].view();
-        // Group dry insert point (C2). Never process these three pre-insert voice sends a second time.
+      auto& insert = inserts[g];
+      if (!touched_[g] && insert.active()) groups_[g].clear(n);
+      const auto in = groups_[g].view();
+      // Group dry insert comes before group balance/level. The three shared pre-insert
+      // sends must not be returned to it or processed a second time.
+      const bool inserted = insert.active() && process_gated(insert, in.dry, n, [&](int frame) {
+        if (!group_gate_open(g, frame)) return false;
+        for (int t = 0; t < count_; ++t)
+          if (routes_[t].send.value(g + 1, frame) > 0.f) return true;
+        return false;
+      });
+      if (touched_[g] || inserted) {
         for (int i = 0; i < n; ++i) {
           for (int c = 0; c < 2; ++c) {
             const int j = 2 * i + c;
@@ -136,22 +171,69 @@ class GroupMixer {
     }
   };
 
-  template<bool Fading, class VoiceBlock>
-  void add(const VoiceBlock& v, Buses dest, int n, const TrackPath& route, int path) {
-    if (path) {
-      const int g = path - 1;
-      if (!touched_[g]) { groups_[g].clear(n); touched_[g] = true; }
-      dest = groups_[g].view();
+  // Inaudibility follows the *same sample* of the same C1 ramp as dry and wet. Reset DSP
+  // histories only once a path is closed; a block split cannot alter the first muted sample.
+  template<class Gate>
+  static bool process_gated(InsertProcessor& insert, float* dry, int n, Gate&& gate) {
+    bool audible = false;
+    for (int from = 0; from < n;) {
+      const bool open = gate(from);
+      int to = from + 1;
+      while (to < n && gate(to) == open) ++to;
+      if (open) {
+        insert.process(dry + 2 * from, to - from);
+        audible = true;
+      } else {
+        insert.clear();
+        std::fill(dry + 2 * from, dry + 2 * to, 0.f);
+      }
+      from = to;
     }
+    return audible;
+  }
+
+  bool group_gate_open(int g, int frame) const {
+    return gains_[g].value(0, frame) > 0.f || gains_[g].value(1, frame) > 0.f;
+  }
+
+  static bool route_can_feed(const TrackPath& route, int path) {
+    return route.send.settled() ? route.target == path :
+        route.send.from[path] != 0.f || route.send.to[path] != 0.f;
+  }
+
+  Buses routed_buses(int path, Buses direct, int n) {
+    if (!path) return direct;
+    const int g = path - 1;
+    if (!touched_[g]) { groups_[g].clear(n); touched_[g] = true; }
+    return groups_[g].view();
+  }
+
+  template<bool Dry, bool Sends, class VoiceBlock>
+  void add_routed(const VoiceBlock& v, Buses direct, int n) {
+    const auto& route = routes_[v.tl];
+    if (route.send.settled()) {
+      if (route.target >= 0) add<false, Dry, Sends>(v, routed_buses(route.target, direct, n), n, route, route.target);
+      return;
+    }
+    for (int path = 0; path <= kMixGroupCount; ++path)
+      if (route_can_feed(route, path)) add<true, Dry, Sends>(v, routed_buses(path, direct, n), n, route, path);
+  }
+
+  template<bool Fading, bool Dry, bool Sends, class VoiceBlock>
+  static void add(const VoiceBlock& v, Buses dest, int n, const TrackPath& route, int path) {
     for (int i = 0; i < n; ++i) {
       float l = v.l[i], r = v.r[i];
       if constexpr (Fading) { const float w = route.send.value(path, i); l *= w; r *= w; }
       const int j = 2 * i;
-      dest.dry[j] += l; dest.dry[j + 1] += r;
-      if (v.sends) {
-        dest.chorus[j] += l * v.send_c; dest.chorus[j + 1] += r * v.send_c;
-        dest.delay[j] += l * v.send_d; dest.delay[j + 1] += r * v.send_d;
-        dest.reverb[j] += l * v.send_r; dest.reverb[j + 1] += r * v.send_r;
+      if constexpr (Dry) {
+        dest.dry[j] += l; dest.dry[j + 1] += r;
+      }
+      if constexpr (Sends) {
+        if (v.sends) {
+          dest.chorus[j] += l * v.send_c; dest.chorus[j + 1] += r * v.send_c;
+          dest.delay[j] += l * v.send_d; dest.delay[j + 1] += r * v.send_d;
+          dest.reverb[j] += l * v.send_r; dest.reverb[j + 1] += r * v.send_r;
+        }
       }
     }
   }

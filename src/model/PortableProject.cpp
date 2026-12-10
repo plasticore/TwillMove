@@ -234,7 +234,7 @@ bool portable_source_supported(const Bytes& b,std::string& error) {
     } else if (tag(type,"SESS") || tag(type,"SONG")) {
       if (version!=1) return fail(error,"Unsupported legacy Session or Song data for portable conversion");
     } else if (tag(type,"ROUT")) {
-      if (format!=kProjectFormatRouting || routing || version!=kMixRoutingChunkVersion)
+      if (format!=kProjectFormatRouting || routing || !supported_mix_routing_chunk(version))
         return fail(error,"Unsupported project routing for portable conversion");
       routing=true;
     } else return fail(error,"Unknown source chunk cannot be included in a portable project");
@@ -253,7 +253,7 @@ bool portable_source_supported(const Bytes& b,std::string& error) {
 
 bool portable_references(const Project& p,std::vector<PortableReference>& out,std::string& error) {
   if (p.tracks.size()>kMaxTracks) return fail(error,"Portable project has too many tracks");
-  if (!valid_mix_routing(p)) return fail(error,"Invalid portable project mix routing");
+  if (!valid_mix_routing(p) || !valid_insert_fx(p)) return fail(error,"Invalid portable mixer routing or insert settings");
   std::vector<PortableReference> refs;
   for (size_t i=0; i<p.tracks.size(); ++i) {
     const auto& t = p.tracks[i];
@@ -339,7 +339,7 @@ bool portable_envelope(const Bytes& b,std::string& error) {
     } else if (tag(type,"SONG")) {
       if (++chains!=1 || ver!=1) return fail(error,"Unsupported portable Song chain");
     } else if (tag(type,"ROUT")) {
-      if (format!=kProjectFormatRouting || ++routings!=1 || ver!=kMixRoutingChunkVersion)
+      if (format!=kProjectFormatRouting || ++routings!=1 || !supported_mix_routing_chunk(ver))
         return fail(error,"Unsupported portable mix routing");
     } else {
       return fail(error,"Unknown portable song chunk");

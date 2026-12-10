@@ -795,6 +795,32 @@ bool has_mix_routing(const Project& p) {
          std::any_of(p.tracks.begin(), p.tracks.end(), [](const Track& t) { return t.mix_group != 0; });
 }
 
+bool track_supports_insert_fx(const Track& t) {
+  return track_supports_mix_group(t);
+}
+
+bool valid_insert_fx(const Project& p) {
+  return p.tracks.size() <= kMaxTracks && insert_fx_valid(p.master_insert) &&
+         std::all_of(p.group_inserts.begin(), p.group_inserts.end(), insert_fx_valid) &&
+         std::all_of(p.tracks.begin(), p.tracks.end(), [](const Track& t) {
+           return insert_fx_valid(t.insert_fx) && (t.insert_fx == InsertFxSettings{} || track_supports_insert_fx(t));
+         });
+}
+
+bool has_insert_fx_settings(const Project& p) {
+  return p.master_insert != InsertFxSettings{} ||
+         std::any_of(p.group_inserts.begin(), p.group_inserts.end(),
+                     [](const InsertFxSettings& fx) { return fx != InsertFxSettings{}; }) ||
+         std::any_of(p.tracks.begin(), p.tracks.end(), [](const Track& t) { return t.insert_fx != InsertFxSettings{}; });
+}
+
+bool has_active_insert_fx(const Project& p) {
+  return p.master_insert.active() ||
+         std::any_of(p.group_inserts.begin(), p.group_inserts.end(),
+                     [](const InsertFxSettings& fx) { return fx.active(); }) ||
+         std::any_of(p.tracks.begin(), p.tracks.end(), [](const Track& t) { return t.insert_fx.active(); });
+}
+
 bool is_kit(const Track& t) { return t.instrument == InstrumentType::Sampler && t.sampler.mode == SamplerMode::Kit; }
 
 uint64_t Track::next_mix_track_id() noexcept {
@@ -809,7 +835,7 @@ bool Track::operator==(const Track& o) const {
          macro == o.macro && sampler == o.sampler && tone == o.tone && level == o.level && pan == o.pan &&
          send_chorus == o.send_chorus && send_delay == o.send_delay && send_reverb == o.send_reverb &&
          timing_ms == o.timing_ms && swing == o.swing && performance_arp == o.performance_arp &&
-         mix_group == o.mix_group &&
+         mix_group == o.mix_group && insert_fx == o.insert_fx &&
          std::equal(std::begin(mods), std::end(mods), std::begin(o.mods)) && midi_channel == o.midi_channel &&
          midi_cc[0] == o.midi_cc[0] && midi_cc[1] == o.midi_cc[1] &&
 #if TWILL_PLUGINS
@@ -823,6 +849,7 @@ bool Project::operator==(const Project& o) const {
          time_sig_den == o.time_sig_den && loop == o.loop && loop_start == o.loop_start &&
          loop_end == o.loop_end && key == o.key && scale == o.scale && scale_lock == o.scale_lock &&
          performance_axes == o.performance_axes && mix_groups == o.mix_groups &&
+         group_inserts == o.group_inserts && master_insert == o.master_insert &&
          mix == o.mix && midi_clock == o.midi_clock && swing == o.swing && swing_grid == o.swing_grid &&
          tracks == o.tracks &&
          clips == o.clips && next_clip_id == o.next_clip_id;

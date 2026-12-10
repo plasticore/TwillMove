@@ -41,6 +41,41 @@ Track* EditHistory::resolve_authored_track(const Edit& e, bool allow_uninstalled
   return target;
 }
 
+namespace {
+bool is_insert_edit(Edit::Kind kind) {
+  return kind == Edit::Kind::SetTrackInsertFx || kind == Edit::Kind::SetGroupInsertFx ||
+         kind == Edit::Kind::SetMasterInsertFx;
+}
+
+bool insert_topology_changed(const InsertFxSettings& a, const InsertFxSettings& b) {
+  return a.type != b.type || a.bypass != b.bypass;
+}
+
+// Nonzero only for one numeric field. Independent automation/locks don't address these IDs.
+unsigned insert_numeric_field(const InsertFxSettings& a, const InsertFxSettings& b) {
+  if (insert_topology_changed(a, b)) return 0;
+  const unsigned bits = unsigned(a.low_db != b.low_db) |
+      (unsigned(a.mid_db != b.mid_db) << 1) | (unsigned(a.high_db != b.high_db) << 2) |
+      (unsigned(a.threshold_db != b.threshold_db) << 3) | (unsigned(a.ratio != b.ratio) << 4);
+  return bits && !(bits & (bits - 1)) ? bits : 0;
+}
+}  // namespace
+
+InsertFxSettings* EditHistory::resolve_insert_fx(const Edit& e) {
+  if (e.slot_key.epoch != (session_ ? session_->epoch : 0)) return nullptr;
+  if (e.kind == Edit::Kind::SetMasterInsertFx) return &p_.master_insert;
+  if (e.kind == Edit::Kind::SetGroupInsertFx)
+    return e.track >= 1 && e.track <= kMixGroupCount ? &p_.group_inserts[size_t(e.track - 1)] : nullptr;
+  if (e.kind != Edit::Kind::SetTrackInsertFx || !e.mix_track_identity) return nullptr;
+  Track* target = nullptr;
+  for (auto& t : p_.tracks) {
+    if (t.mix_track_id != e.mix_track_identity) continue;
+    if (target) return nullptr;  // ambiguous copied identity, not an editable live target
+    target = &t;
+  }
+  return target && track_supports_insert_fx(*target) ? &target->insert_fx : nullptr;
+}
+
 bool EditHistory::apply(const Edit& e) {
   switch (e.kind) {
     case Edit::Kind::AddNote: {
@@ -177,9 +212,19 @@ bool EditHistory::apply(const Edit& e) {
       group = e.group_after;
       return true;
     }
+    case Edit::Kind::SetTrackInsertFx:
+    case Edit::Kind::SetGroupInsertFx:
+    case Edit::Kind::SetMasterInsertFx: {
+      auto* target = resolve_insert_fx(e);
+      if (!target || *target != e.insert_before || !insert_fx_valid(e.insert_after)) return false;
+      *target = e.insert_after;
+      return true;
+    }
     case Edit::Kind::ChangeTrack: {
       if (e.track < 0 || e.track >= int(p_.tracks.size()) || e.track_after.mix_group > kMixGroupCount ||
-          (e.track_after.mix_group && !track_supports_mix_group(e.track_after))) return false;
+          (e.track_after.mix_group && !track_supports_mix_group(e.track_after)) ||
+          !insert_fx_valid(e.track_after.insert_fx) ||
+          (has_insert_fx_settings(e.track_after.insert_fx) && !track_supports_insert_fx(e.track_after))) return false;
       Track t = e.track_after;
       const Track& current = p_.tracks[size_t(e.track)];
       t.arrangement = current.arrangement;
@@ -239,6 +284,11 @@ Edit EditHistory::inverse(const Edit& e) {
     case Edit::Kind::SetMixGroup:
       std::swap(inv.group_before, inv.group_after);
       break;
+    case Edit::Kind::SetTrackInsertFx:
+    case Edit::Kind::SetGroupInsertFx:
+    case Edit::Kind::SetMasterInsertFx:
+      std::swap(inv.insert_before, inv.insert_after);
+      break;
     case Edit::Kind::SetPerformanceAxis:
       std::swap(inv.axes_before, inv.axes_after);
       break;
@@ -265,6 +315,26 @@ void EditHistory::record(const Edit& e) {
     }
     undo_.back().push_back(e);
     last_mergeable_ = false;
+    return;
+  }
+  if (is_insert_edit(e.kind)) {
+    if (e.insert_gesture && last_mergeable_ && !undo_.empty() && undo_.back().size() == 1) {
+      Edit& last = undo_.back()[0];
+      if (last.kind == e.kind && last.insert_gesture == e.insert_gesture && last.track == e.track &&
+          last.mix_track_identity == e.mix_track_identity && last.slot_key.epoch == e.slot_key.epoch &&
+          last.insert_after == e.insert_before &&
+          insert_numeric_field(last.insert_before, last.insert_after) ==
+              insert_numeric_field(e.insert_before, e.insert_after)) {
+        last.insert_after = e.insert_after;
+        if (last.insert_before == last.insert_after) {
+          undo_.pop_back();  // dragging back to the original value leaves no empty undo step
+          last_mergeable_ = false;
+        }
+        return;
+      }
+    }
+    undo_.push_back(Group{e});
+    last_mergeable_ = e.insert_gesture != 0;
     return;
   }
   bool mergeable = e.kind == Edit::Kind::SetTrackParam || e.kind == Edit::Kind::SetTempo ||
@@ -471,6 +541,38 @@ bool EditHistory::set_mix_group(int group_id, const MixGroupSettings& settings) 
   return true;
 }
 
+bool EditHistory::set_insert_fx(Edit::Kind kind, int index, const InsertFxSettings& settings, uint64_t gesture) {
+  if (!insert_fx_valid(settings)) return false;
+  Edit e = Edit::of(kind);
+  e.track = index;
+  e.slot_key.epoch = session_ ? session_->epoch : 0;
+  if (kind == Edit::Kind::SetTrackInsertFx) {
+    if (index < 0 || index >= int(p_.tracks.size())) return false;
+    e.mix_track_identity = p_.tracks[size_t(index)].mix_track_id;
+  }
+  auto* target = resolve_insert_fx(e);
+  if (!target || !insert_fx_valid(*target)) return false;
+  if (*target == settings) return true;
+  e.insert_before = *target;
+  e.insert_after = settings;
+  if (insert_numeric_field(e.insert_before, e.insert_after)) e.insert_gesture = gesture;
+  if (!apply(e)) return false;
+  record(e);
+  return true;
+}
+
+bool EditHistory::set_track_insert_fx(int track, const InsertFxSettings& settings, uint64_t gesture) {
+  return set_insert_fx(Edit::Kind::SetTrackInsertFx, track, settings, gesture);
+}
+
+bool EditHistory::set_group_insert_fx(int group_id, const InsertFxSettings& settings, uint64_t gesture) {
+  return set_insert_fx(Edit::Kind::SetGroupInsertFx, group_id, settings, gesture);
+}
+
+bool EditHistory::set_master_insert_fx(const InsertFxSettings& settings, uint64_t gesture) {
+  return set_insert_fx(Edit::Kind::SetMasterInsertFx, 0, settings, gesture);
+}
+
 void EditHistory::change_track(int track, const Track& updated) {
   change_track_settings(track, updated, false);
 }
@@ -479,8 +581,12 @@ void EditHistory::change_track_settings(int track, const Track& updated, bool re
   if (track < 0 || track >= int(p_.tracks.size())) return;
   Track before = p_.tracks[size_t(track)];
   Track after = updated;
-  // A conversion must never silently disconnect a group: return to Direct first.
-  if (after.mix_group > kMixGroupCount || (after.mix_group && !track_supports_mix_group(after))) return;
+  // A sound edit (including a preset) does not edit the mixer insert. Clear Track is the
+  // distinct replacement action. Converting to MIDI/Plugin requires explicitly clearing
+  // the insert and returning to Direct before changing the engine.
+  if (!reset_mix_source) after.insert_fx = before.insert_fx;
+  if (after.mix_group > kMixGroupCount || (after.mix_group && !track_supports_mix_group(after)) ||
+      (has_insert_fx_settings(after.insert_fx) && !track_supports_insert_fx(after))) return;
   if (after.session_id != before.session_id) after.session_reset = before.session_reset;
   after.arrangement = before.arrangement;
   if (!reset_mix_source && after == before && after.session_reset == before.session_reset) return;
@@ -851,7 +957,7 @@ bool EditHistory::moves_routed_track(int from, int to) const {
   const auto [first, last] = std::minmax(from, to);
   if (first < 0 || last >= int(p_.tracks.size()) || first == last) return false;
   return std::any_of(p_.tracks.begin() + first, p_.tracks.begin() + last + 1,
-                     [](const Track& t) { return t.mix_group != 0; });
+                     [](const Track& t) { return t.mix_group != 0 || has_insert_fx_settings(t.insert_fx); });
 }
 
 void EditHistory::move_track(int from, int to) {
@@ -896,10 +1002,12 @@ bool EditHistory::mix_destination_pending(bool redo) const {
   const auto& stack = redo ? redo_ : undo_;
   return !stack.empty() && std::any_of(stack.back().begin(), stack.back().end(), [this](const Edit& e) {
     // Reversing a move reverses its endpoints, but not the span of shifted tracks.
-    // Without any route edit, the first move that shifts a routed track necessarily
-    // has a span containing that track in its current position.
+    // Without an earlier topology edit, the first move shifting an affected track
+    // necessarily contains that track in its current position.
     return e.kind == Edit::Kind::SetTrackMixGroup ||
-           (e.kind == Edit::Kind::ChangeTrack && e.track_before.mix_group != e.track_after.mix_group) ||
+           (is_insert_edit(e.kind) && insert_topology_changed(e.insert_before, e.insert_after)) ||
+           (e.kind == Edit::Kind::ChangeTrack &&
+            (e.track_before.mix_group != e.track_after.mix_group || e.track_before.insert_fx != e.track_after.insert_fx)) ||
            (e.kind == Edit::Kind::MoveTrack && moves_routed_track(int(e.before), int(e.after)));
   });
 }

@@ -34,6 +34,9 @@ constexpr App::View kTabViews[] = {App::View::Arrangement, App::View::Session, A
                                    App::View::Mixer, App::View::PianoRoll};
 constexpr App::View kLegacyTabViews[] = {App::View::Arrangement, App::View::PianoRoll,
                                          App::View::Instrument, App::View::Mixer};
+bool exports_solo_tracks(const Project& project) {
+  return has_mix_routing(project) || has_insert_fx_settings(project);
+}
 }  // namespace
 
 namespace {
@@ -550,7 +553,7 @@ MixInputTarget App::mix_input_target(int track) const {
   if (track < 0 || track >= int(project_.tracks.size())) return {};
   const Track& t = project_.tracks[size_t(track)];
   return {mix_project_generation_, t.mix_track_id, t.mix_source_reset, t.mix_group, t.instrument,
-          has_mix_routing(project_)};
+          has_mix_routing(project_) || has_active_insert_fx(project_)};
 }
 
 void App::audition(int track, int pitch) {
@@ -790,8 +793,15 @@ void App::open_controls() {
       {"A + D-pad", "change"},
       {"B", "reset"},
       {"Y", "listen"},
-      {"X", "effects / routing"},
-      {"L1 + X", "group routing"},
+      {"X", "FX / selected insert"},
+      {"L1 + X", "routing / bus insert"},
+      {"INSERT EFFECT", ""},
+      {"Up / Down", "choose"},
+      {"Left / Right", "change"},
+      {"R1 + Left / Right", "coarse parameter step"},
+      {"A", "toggle Bypass"},
+      {"B", "back"},
+      {"X", "close"},
       {"PANELS", ""},
       {"R1 + Left / Right", "bigger steps"},
       {"B or X", "close"},
@@ -862,17 +872,16 @@ void App::add_render_fields(std::vector<InspectorField>& fields) {
                       message("Rendering...");
                       if (render_song_to_wav()) message("Saved renders/" + file_safe(project_.name) + ".wav");
                     }});
-  const bool grouped = has_mix_routing(project_);
-  fields.push_back({grouped ? "Export solo tracks" : "Render stems",
-                    [grouped] { return std::string(grouped ? "isolated WAVs" : "press A"); }, nullptr, [this] {
-                      const bool groups = has_mix_routing(project_);
-                      if (groups && !confirm_twice("isolated tracks", "Separate solos, not a summed mix. A again to export."))
+  fields.push_back({exports_solo_tracks(project_) ? "Export solo tracks" : "Render stems",
+                    [this] { return std::string(exports_solo_tracks(project_) ? "isolated WAVs" : "press A"); }, nullptr, [this] {
+                      const bool solos = exports_solo_tracks(project_);
+                      if (solos && !confirm_twice("isolated tracks", "Solo WAVs do not sum to the mix. A again to export."))
                         return;
                       bool complete = false;
                       const int n = render_stems(&complete);
                       if (!complete) return;  // the failed path is already displayed
                       if (n > 0) message("Saved " + std::to_string(n) + " WAVs to renders/" + file_safe(project_.name) +
-                                         (groups ? " solo tracks" : " stems"));
+                                         (solos ? " solo tracks" : " stems"));
                       else message("No tracks to render");
                     }});
 }
@@ -960,9 +969,9 @@ bool App::save_project_file() {
   const std::string path = std::string(kProjectsFolder) + "/" + file_safe(project_.name) + ".twill";
   const auto bytes = song_bytes();
   if (bytes.empty()) {
-    show_notice("Project not saved", valid_mix_routing(project_)
+    show_notice("Project not saved", valid_mix_routing(project_) && valid_insert_fx(project_)
         ? "Repair missing scenes in the Song chain before saving. The previous file was kept."
-        : "Invalid group routing. The previous file was kept.");
+        : "Invalid group routing or insert settings. The previous file was kept.");
     return false;
   }
   if (!p_.write_file(path.c_str(), bytes)) {
@@ -1064,7 +1073,7 @@ void App::new_project() {
 
 std::vector<float> App::render_offline(const Project& song, bool master) {
   // Offline, on a separate engine: the whole song once, plus a few seconds for tails.
-  if (!valid_mix_routing(song)) { message("Render rejected: invalid group routing"); return {}; }
+  if (!valid_mix_routing(song) || !valid_insert_fx(song)) { message("Render rejected: invalid mixer settings"); return {}; }
   const Tick end = std::max<Tick>(song.bar_ticks(), song.song_end());
   Project p = song;
   p.loop = false;
@@ -1118,14 +1127,17 @@ std::vector<float> App::render_offline(const Project& song, bool master) {
 
 int App::render_stems(bool* complete) {
   if (complete) *complete = false;
-  if (!valid_mix_routing(project_)) { message("Export rejected: invalid group routing"); return 0; }
-  const bool grouped = has_mix_routing(project_);
+  if (!valid_mix_routing(project_) || !valid_insert_fx(project_)) {
+    message("Export rejected: invalid mixer settings");
+    return 0;
+  }
+  const bool isolated = exports_solo_tracks(project_);
   const int n = std::min(int(project_.tracks.size()), p_.max_tracks());
   bool any_solo = false;
   for (int i = 0; i < n; ++i) any_solo |= project_.tracks[size_t(i)].solo;
   for (const auto& bus : project_.mix_groups) any_solo |= bus.solo;
   const std::string folder = std::string(kRendersFolder) + "/" + file_safe(project_.name) +
-                             (grouped ? " solo tracks" : " stems");
+                             (isolated ? " solo tracks" : " stems");
   int written = 0;
   for (int k = 0; k < n; ++k) {
     const Track& t = project_.tracks[size_t(k)];
@@ -1136,7 +1148,7 @@ int App::render_stems(bool* complete) {
         t.instrument == InstrumentType::MidiOut) continue;
     Project p = project_;
     // Audibility was resolved in the original graph above. Isolate one selected track, without
-    // letting another solo gate close it, but retain its own bus gain, balance and live sends.
+    // letting another solo gate close it, but retain its own bus gain, balance, inserts and sends.
     for (auto& b : p.mix_groups) b.solo = false;
     for (int i = 0; i < int(p.tracks.size()); ++i) {
       p.tracks[size_t(i)].solo = false;
@@ -1704,6 +1716,10 @@ void App::step_sound(int track, int step) {
     message("Set the track output to Direct before choosing MIDI or a plugin", 4);
     return;
   }
+  if (has_insert_fx_settings(t.insert_fx) && !track_supports_insert_fx(t)) {
+    message("Set the track insert to Empty before choosing MIDI or a plugin", 4);
+    return;
+  }
   history_.change_track(track, t);
   if (t.instrument == InstrumentType::MidiOut) return;
   // A kit's first drum (the kick), else middle C.
@@ -1718,6 +1734,8 @@ void App::open_inspector(std::string title, std::vector<InspectorField> fields, 
   inspector_title_ = std::move(title);
   inspector_note_ = std::move(note);
   inspector_fields_ = std::move(fields);
+  pad_adjust_ = {};
+  drag_adjust_token_ = 0;
   inspector_live_ = false;
   inspector_sel_ = 0;
   inspector_scroll_ = 0;
@@ -1736,26 +1754,46 @@ void App::close_inspector() {
   if (!inspector_fields_.empty() && inspector_title_ == "Checking portable project") cancel_portable_open();
   session_route_panel_ = false;
   menu_panel_ = false;
+  pad_adjust_ = {};
+  drag_adjust_token_ = 0;
   if (inspector_fields_.empty()) return;
   inspector_fields_.clear();
   input_.consume_held();
   invalidate_all();
 }
 
+bool App::adjust_inspector(int row, int step, bool coarse, AdjustSource source) {
+  if (row < 0 || row >= int(inspector_fields_.size())) return false;
+  auto adjust = inspector_fields_[size_t(row)].adjust;  // an adjustment may replace this panel
+  if (!adjust) return false;
+  if (view_ == View::Mixer && mixer_->insert_open()) {
+    if (source == AdjustSource::Pad) {
+      if (pad_adjust_.row != row || pad_adjust_.step != step || input_.pressed(step > 0 ? kRight : kLeft))
+        pad_adjust_ = {row, step, ++next_adjust_token_};
+      insert_adjustment_token_ = pad_adjust_.token;
+    } else if (source == AdjustSource::Drag) {
+      if (!drag_adjust_token_) drag_adjust_token_ = ++next_adjust_token_;
+      insert_adjustment_token_ = drag_adjust_token_;
+    }
+  }
+  adjust(step, coarse);
+  insert_adjustment_token_ = 0;
+  invalidate_all();
+  return true;
+}
+
 void App::handle_inspector() {
   const InputTracker& in = input_;
   if (in.pressed(kX) || in.pressed(kB)) {
-    close_inspector();
+    if (!in.pressed(kX) && view_ == View::Mixer && mixer_->insert_open()) mixer_->back_from_insert(session_locked());
+    else close_inspector();
     return;
   }
   const int dir = in.pressed_or_repeat(kUp) ? -1 : in.pressed_or_repeat(kDown) ? 1 : 0;
   if (dir) step_inspector(dir);
-  InspectorField& field = inspector_fields_[size_t(inspector_sel_)];
-  int step = in.pressed_or_repeat(kRight) ? 1 : in.pressed_or_repeat(kLeft) ? -1 : 0;
-  if (step && field.adjust) {
-    auto adjust = field.adjust;  // may replace the panel
-    adjust(step, in.held(kR));
-  }
+  const int step = in.pressed_or_repeat(kRight) ? 1 : in.pressed_or_repeat(kLeft) ? -1 : 0;
+  if (step && adjust_inspector(inspector_sel_, step, in.held(kR), AdjustSource::Pad)) return;
+  const auto& field = inspector_fields_[size_t(inspector_sel_)];
   if (in.pressed(kA) && field.press) {
     auto press = field.press;  // may close or replace the panel
     press();
@@ -1766,6 +1804,7 @@ void App::handle_inspector() {
 }
 
 void App::step_inspector(int dir) {
+  pad_adjust_ = {};
   // Headings are passed over (a panel of nothing but headings would stop after one lap).
   const int n = int(inspector_fields_.size());
   for (int i = 0; i < n; ++i) {
@@ -1830,13 +1869,13 @@ void App::handle_global() {
     if (in.pressed(kB)) {
       if (!history_.can_undo()) message("Nothing to undo");
       else if (mix_transport_busy() && history_.mix_destination_pending(false))
-        message("Stop and disarm recording before undoing group routing", 4);
+        message("Stop and disarm before undoing mixer setup", 4);
       else message(history_.undo() ? "Undone" : "Undo blocked by a clip reference", 3);
     }
     if (in.pressed(kA)) {
       if (!history_.can_redo()) message("Nothing to redo");
       else if (mix_transport_busy() && history_.mix_destination_pending(true))
-        message("Stop and disarm recording before redoing group routing", 4);
+        message("Stop and disarm before redoing mixer setup", 4);
       else message(history_.redo() ? "Redone" : "Redo blocked by a clip reference", 3);
     }
     if (in.pressed(kLeft) || in.pressed(kRight)) step_view(in.pressed(kRight) ? 1 : -1);
@@ -1915,7 +1954,7 @@ void App::play_from(Tick position) {
 }
 
 const char* App::mix_snapshot_status() const {
-  if (!valid_mix_routing(project_)) return "Invalid; not applied";
+  if (!valid_mix_routing(project_) || !valid_insert_fx(project_)) return "Invalid; not applied";
   if (!audio_ok_) return "Audio unavailable";
   if (history_.revision() != synced_revision_) return "Pending queue";
   if (engine_->playing_revision() < snapshot_counter_) return "Awaiting audio";
@@ -1926,7 +1965,7 @@ void App::sync_engine() {
   if (session_prototype_) session_grid_.refresh(project_, p_.max_tracks());
   if (history_.revision() == synced_revision_ && transport_changes_ == synced_transport_ &&
       loads_done_ == synced_loads_ && session_grid_.generation == synced_session_) return;
-  if (!valid_mix_routing(project_)) return;  // invalid proposal leaves the active snapshot in place
+  if (!valid_mix_routing(project_) || !valid_insert_fx(project_)) return;  // keep the complete active snapshot
   const uint64_t next = snapshot_counter_ + 1;
   auto snapshot = build_snapshot(project_, p_.max_tracks(), next,
                                  [this](const std::string& path) {
@@ -1966,7 +2005,8 @@ void App::autosave(bool force) {
     // In particular: a stale Scene cannot be serialized as the new occupant of its row.
     // Keep the most recent playable autosave intact and back off; the user's next edit retries.
     last_edit_us_ = p_.micros();
-    message(valid_mix_routing(project_) ? "Autosave paused: repair missing Song scenes" : "Autosave paused: invalid group routing", 3);
+    message(valid_mix_routing(project_) && valid_insert_fx(project_)
+        ? "Autosave paused: repair missing Song scenes" : "Autosave paused: invalid mixer settings", 3);
     return;
   }
   if (!p_.write_file(kAutosaveName, bytes)) {
@@ -2070,10 +2110,13 @@ bool App::frame(const InputState& state, Canvas& canvas) {
         else if (view_ == View::Instrument) instrument_->handle_input();
         else mixer_->handle_input();
       } else if (view_ == View::Mixer && !name_edit_) {
-        // Only this panel (bounded audio bus controls) stays usable during Session/Song.
-        // No arrangement/slot edits, new auditions, or transport ownership changes.
-        if (mixer_->routing_open()) handle_inspector();
-        else if (!inspector_open() && input_.held(kL) && input_.pressed(kX)) mixer_->open_routing();
+        // Only these mixer panels stay usable during Session/Song. No clip edits, auditions
+        // or transport ownership changes; routing, insert type and bypass remain stopped edits.
+        if (mixer_->routing_open() || mixer_->insert_open()) handle_inspector();
+        else if (!inspector_open() && input_.pressed(kX)) {
+          if (input_.held(kL)) mixer_->open_routing();
+          else mixer_->open_strip_insert();
+        }
       }
     }
   }
@@ -2098,6 +2141,11 @@ bool App::frame(const InputState& state, Canvas& canvas) {
     last_revision_seen_ = history_.revision();
     last_edit_us_ = now;
     if (session_prototype_) session_grid_.refresh(project_, p_.max_tracks());
+    if (inspector_open() && inspector_title_ == kMainMenuTitle) {
+      for (auto& row : inspector_fields_)
+        if (row.label == "Render stems" || row.label == "Export solo tracks")
+          row.label = exports_solo_tracks(project_) ? "Export solo tracks" : "Render stems";
+    }
     validate_open_clips();
     invalidate_all();
   }
@@ -2562,6 +2610,8 @@ void App::draw_hint_bar(Canvas& c) {
     if (view_ == View::PianoRoll) hints.push_back({"Up/Down", "notes/lane"});
   } else if (input_.held(kMenu)) {
     hints = {{"release", "settings: theme, tempo, save..."}, {"Start", "quit"}};
+  } else if (view_ == View::Mixer && mixer_->insert_open()) {
+    hints = mixer_->insert_hints();
   } else if (inspector_open()) {
     // Only what this panel's rows can do: a read-only page (Controls, About) just scrolls.
     bool adjusts = false, presses = false;
@@ -2582,7 +2632,10 @@ void App::draw_hint_bar(Canvas& c) {
     }
   } else if (session_locked()) {
     hints = {{"Start", "stop all"}, {"Sel+Left/Right", "view"}};
-    if (view_ == View::Mixer) hints.insert(hints.begin(), {"L1+X", "groups"});
+    if (view_ == View::Mixer) {
+      hints.insert(hints.begin(), {"X", "insert"});
+      hints.insert(hints.begin(), {"L1+X", "groups"});
+    }
   } else {
     hints = view_ == View::Arrangement ? arrangement_->hints()
             : view_ == View::PianoRoll ? roll_->hints()
@@ -2825,6 +2878,10 @@ uint32_t App::next_plugin_slot() const {
 void App::choose_plugin(int track, const PluginInfo& info) {
   if (track < 0 || track >= int(project_.tracks.size())) return;
   if (project_.tracks[size_t(track)].mix_group) { message("Set the track output to Direct before choosing a plugin", 4); return; }
+  if (has_insert_fx_settings(project_.tracks[size_t(track)].insert_fx)) {
+    message("Set the track insert to Empty before choosing a plugin", 4);
+    return;
+  }
   capture_plugin_states();  // the one it played keeps its sound, for an undo
   Track t = project_.tracks[size_t(track)];
   t.instrument = InstrumentType::Plugin;
