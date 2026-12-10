@@ -130,24 +130,118 @@ void Engine::collect_garbage() {
   while (outgoing_.pop(s)) delete s;
 }
 
-void Engine::play() { commands_.push(Command{Command::Play, 0, 0, 0, nullptr}); }
-void Engine::stop() { commands_.push(Command{Command::Stop, 0, 0, 0, nullptr}); }
-void Engine::set_tempo_override(double bpm) { commands_.push(Command{Command::Tempo, 0, 0, bpm, nullptr}); }
-void Engine::locate(Tick t) { commands_.push(Command{Command::Locate, 0, 0, double(t), nullptr}); }
+void Engine::queue_command(Command cmd) {
+  cmd.sequence = ++command_sequence_;
+  if (commands_.push(cmd)) return;
+  if (cmd.kind == Command::Stop) {
+    urgent_stop_.store(cmd.sequence, std::memory_order_release);
+  } else if (cmd.kind == Command::LiveOff) {
+    urgent_off_[live_key(cmd.track, cmd.pitch)].store(cmd.sequence, std::memory_order_release);
+    have_urgent_off_.store(true, std::memory_order_release);
+  }
+}
+
+void Engine::play() { queue_command(Command{Command::Play, 0, 0, 0, nullptr}); }
+void Engine::stop() { queue_command(Command{Command::Stop, 0, 0, 0, nullptr}); }
+void Engine::set_tempo_override(double bpm) { queue_command(Command{Command::Tempo, 0, 0, bpm, nullptr}); }
+void Engine::locate(Tick t) { queue_command(Command{Command::Locate, 0, 0, double(t), nullptr}); }
 void Engine::audition(int track, uint8_t pitch, float seconds) {
-  commands_.push(Command{Command::Audition, track, pitch, double(seconds), nullptr});
+  queue_command(Command{Command::Audition, track, pitch, double(seconds), nullptr});
 }
 void Engine::live_note(int track, uint8_t pitch, uint8_t velocity) {
-  commands_.push(Command{velocity ? Command::LiveOn : Command::LiveOff, track, pitch, double(velocity), nullptr});
+  if (track < 0 || track >= kMaxTracks || pitch >= kMidiPitches) return;
+  queue_command(Command{velocity ? Command::LiveOn : Command::LiveOff, track, pitch, double(velocity), nullptr});
+}
+
+void Engine::apply_ordered_command(const Command& cmd) {
+  switch (cmd.kind) {
+    case Command::Stop:
+      if (cmd.sequence <= applied_stop_) return;
+      applied_stop_ = cmd.sequence;
+      break;
+    case Command::Play:
+    case Command::Audition:
+      if (cmd.sequence <= applied_stop_) return;
+      break;
+    case Command::LiveOn:
+      if (cmd.sequence <= applied_stop_ || cmd.sequence <= applied_off_[live_key(cmd.track, cmd.pitch)])
+        return;
+      break;
+    case Command::LiveOff: {
+      uint64_t& applied = applied_off_[live_key(cmd.track, cmd.pitch)];
+      if (cmd.sequence <= applied) return;
+      applied = cmd.sequence;
+      break;
+    }
+    default:
+      break;
+  }
+  apply_command(cmd);
+}
+
+void Engine::drain_commands() {
+  const size_t available = commands_.readable();
+  size_t urgent_count = 0;
+  if (const uint64_t sequence = urgent_stop_.exchange(0, std::memory_order_acq_rel))
+    urgent_commands_[urgent_count++] = UrgentCommand{sequence, kLiveKeys};
+  if (have_urgent_off_.exchange(false, std::memory_order_acq_rel)) {
+    for (size_t key = 0; key < urgent_off_.size(); ++key)
+      if (const uint64_t sequence = urgent_off_[key].exchange(0, std::memory_order_acq_rel))
+        urgent_commands_[urgent_count++] = UrgentCommand{sequence, key};
+  }
+  std::sort(urgent_commands_.begin(), urgent_commands_.begin() + urgent_count,
+            [](const UrgentCommand& a, const UrgentCommand& b) { return a.sequence < b.sequence; });
+  const auto apply_urgent = [this](const UrgentCommand& urgent) {
+    if (urgent.key == kLiveKeys)
+      apply_ordered_command(Command{Command::Stop, 0, 0, 0, nullptr, urgent.sequence});
+    else
+      apply_ordered_command(Command{Command::LiveOff, int(urgent.key / kMidiPitches),
+                                    uint8_t(urgent.key % kMidiPitches), 0, nullptr, urgent.sequence});
+  };
+  size_t urgent = 0;
+  for (size_t i = 0; i < available; ++i) {
+    Command cmd;
+    if (!commands_.pop(cmd)) break;
+    while (urgent < urgent_count && urgent_commands_[urgent].sequence < cmd.sequence)
+      apply_urgent(urgent_commands_[urgent++]);
+    apply_ordered_command(cmd);
+  }
+  while (urgent < urgent_count) apply_urgent(urgent_commands_[urgent++]);
+}
+
+bool Engine::emit_midi(MidiEvent event) {
+  const MidiMessage& m = event.m;
+  const bool note = m.is_note_on() || m.is_note_off();
+  const size_t key = midi_debt_key(m);
+  if ((note && midi_owed_[key]) ||
+      (midi_owed_[kMidiStop] && (m.status == 0xF8 || m.status == 0xFA || m.status == 0xFC)))
+    return false;
+  if (midi_out_.push(event)) return true;
+  if (m.is_note_off() || m.status == 0xFC) {
+    midi_owed_[key] = true;
+    deferred_midi_[(midi_debt_start_ + midi_debt_count_++) % deferred_midi_.size()] = event;
+  }
+  return false;
+}
+
+void Engine::retry_midi_offs() {
+  // Bound the work even if the MIDI consumer keeps making room while we drain.
+  for (size_t i = 0; i < 1024 && midi_debt_count_ > 0; ++i) {
+    const MidiEvent& event = deferred_midi_[midi_debt_start_];
+    if (!midi_out_.push(event)) return;
+    midi_owed_[midi_debt_key(event.m)] = false;
+    midi_debt_start_ = (midi_debt_start_ + 1) % deferred_midi_.size();
+    --midi_debt_count_;
+  }
 }
 
 void Engine::midi_note(const SnapTrack& t, uint8_t pitch, uint8_t velocity, int64_t gate) {
   const uint8_t ch = uint8_t(t.midi_channel & 15);
   if (gate <= 0) {  // live: out at once; the note off comes from the keyboard
-    midi_out_.push(MidiEvent{MidiEvent::Now, clock_, 0, MidiMessage{uint8_t(0x90 | ch), pitch, velocity}});
+    emit_midi(MidiEvent{MidiEvent::Now, clock_, 0, MidiMessage{uint8_t(0x90 | ch), pitch, velocity}});
     return;
   }
-  midi_out(MidiMessage{uint8_t(0x90 | ch), pitch, velocity}, clock_);
+  if (!midi_out(MidiMessage{uint8_t(0x90 | ch), pitch, velocity}, clock_)) return;
   for (PendingOff& p : pending_offs_)
     if (p.samples <= 0) {
       p = PendingOff{uint8_t(0x80 | ch), pitch, gate};
@@ -193,7 +287,7 @@ void Engine::flush_midi_notes() {
 }
 
 void Engine::preview(const SampleData* sample) {
-  commands_.push(Command{Command::Preview, 0, 0, 0, sample});
+  queue_command(Command{Command::Preview, 0, 0, 0, sample});
 }
 
 void Engine::apply_command(const Command& c) {
@@ -305,8 +399,8 @@ void Engine::apply_command(const Command& c) {
 #endif
       if (snap_ && c.track >= 0 && c.track < int(snap_->tracks.size()) &&
           snap_->tracks[size_t(c.track)].instrument == InstrumentType::MidiOut) {
-        midi_out_.push(MidiEvent{MidiEvent::Now, clock_, 0,
-                                 MidiMessage{uint8_t(0x80 | (snap_->tracks[size_t(c.track)].midi_channel & 15)), c.pitch, 0}});
+        emit_midi(MidiEvent{MidiEvent::Now, clock_, 0,
+                            MidiMessage{uint8_t(0x80 | (snap_->tracks[size_t(c.track)].midi_channel & 15)), c.pitch, 0}});
         break;
       }
       for (auto& v : voices_)
@@ -1249,7 +1343,6 @@ void Engine::render(float* out, int frames) {
 }
 
 void Engine::render_block(float* out, int frames) {
-  Command cmd;
   // Leave the incoming snapshot queued until there is room to retire the old one.
   // The callback is the only producer of outgoing_, so this reserves its next slot.
   for (size_t adopted = 0; adopted < kSnapshotQueueSize; ++adopted) {
@@ -1283,7 +1376,8 @@ void Engine::render_block(float* out, int frames) {
     revision_.store(snap_->revision);
   }
   // Commands after the snapshot, so an audition plays the newest settings.
-  while (commands_.pop(cmd)) apply_command(cmd);
+  retry_midi_offs();
+  drain_commands();
   callbacks_.fetch_add(1);
 
   std::fill(out, out + 2 * frames, 0.0f);

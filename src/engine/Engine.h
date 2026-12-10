@@ -5,6 +5,7 @@
 // Threads: the UI thread calls submit(), the transport methods and collect_garbage(); the audio
 // thread calls render(). They share only lock-free queues and atomics.
 #pragma once
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <condition_variable>
@@ -134,6 +135,7 @@ class Engine {
     uint8_t pitch;
     double value;
     const SampleData* sample;
+    uint64_t sequence = 0;
   };
   struct Voice {
     int track = -1;            // -1: free
@@ -255,8 +257,25 @@ class Engine {
   int seq_last_[kMaxTracks][kSeqGroups] = {};
   void release(Voice& v);
   void release_all();
+  void drain_commands();
+  void queue_command(Command cmd);
+  void apply_ordered_command(const Command& cmd);
+  static constexpr size_t kMidiPitches = 128;
+  static constexpr size_t kLiveKeys = kMaxTracks * kMidiPitches;
+  static constexpr size_t live_key(int track, uint8_t pitch) {
+    return size_t(track) * kMidiPitches + pitch;
+  }
+  static constexpr size_t kWireKeys = 16 * kMidiPitches;
+  static constexpr size_t kMidiStop = kWireKeys;
+  static size_t midi_debt_key(const MidiMessage& m) {
+    return m.status == 0xFC ? kMidiStop : size_t(m.channel()) * kMidiPitches + (m.data1 & 127);
+  }
+  bool emit_midi(MidiEvent event);
+  void retry_midi_offs();
   void midi_note(const SnapTrack& t, uint8_t pitch, uint8_t velocity, int64_t gate);
-  void midi_out(const MidiMessage& m, uint64_t sample) { midi_out_.push(MidiEvent{MidiEvent::Message, sample, 0, m}); }
+  bool midi_out(const MidiMessage& m, uint64_t sample) {
+    return emit_midi(MidiEvent{MidiEvent::Message, sample, 0, m});
+  }
   void flush_midi_notes();
   // MIDI Out controllers: lanes send a value when it changes; a note's lock holds the value it
   // sets for as long as the note lasts.
@@ -268,7 +287,12 @@ class Engine {
   static constexpr size_t kSnapshotQueueSize = 16;
   SpscQueue<Snapshot*, kSnapshotQueueSize> incoming_;
   SpscQueue<Snapshot*, kSnapshotQueueSize> outgoing_;
-  SpscQueue<Command, 64> commands_;
+  static constexpr size_t kCommandQueueSize = 64;
+  SpscQueue<Command, kCommandQueueSize> commands_;
+  std::atomic<uint64_t> urgent_stop_{0};
+  std::array<std::atomic<uint64_t>, kLiveKeys> urgent_off_{};
+  std::atomic<bool> have_urgent_off_{false};
+  uint64_t command_sequence_ = 0;  // UI producer only
   SpscQueue<MidiEvent, 1024> midi_out_;
   std::atomic<bool> playing_{false};
   std::atomic<Tick> position_{0};
@@ -286,6 +310,22 @@ class Engine {
   std::atomic<uint32_t> late_{0};
   void render_block(float* out, int frames);
   Observer* observer_ = nullptr;
+
+  // Only the audio callback manipulates the retry state. One debt per wire key
+  // is enough because its next Note On is suppressed until the Off is queued.
+  std::array<MidiEvent, kWireKeys + 1> deferred_midi_{};
+  std::array<bool, kWireKeys + 1> midi_owed_{};
+  size_t midi_debt_start_ = 0;
+  size_t midi_debt_count_ = 0;
+
+  uint64_t applied_stop_ = 0;
+  std::array<uint64_t, kLiveKeys> applied_off_{};
+  // Reused as scratch when there are overflow releases.
+  struct UrgentCommand {
+    uint64_t sequence;
+    size_t key;  // kLiveKeys denotes Stop
+  };
+  std::array<UrgentCommand, kLiveKeys + 1> urgent_commands_{};
 
   // Audio thread.
   Snapshot* snap_ = nullptr;

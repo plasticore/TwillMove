@@ -26,6 +26,12 @@ class SpscQueue {
     return true;
   }
 
+  // Snapshot of the available items for the consumer to bound one drain.
+  size_t readable() const {
+    const size_t r = read_.load(std::memory_order_relaxed);
+    return write_.load(std::memory_order_acquire) - r;
+  }
+
   bool pop(T& item) {
     size_t r = read_.load(std::memory_order_relaxed);
     if (r == write_.load(std::memory_order_acquire)) return false;  // empty
