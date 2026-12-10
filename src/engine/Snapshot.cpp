@@ -8,13 +8,25 @@
 namespace twill {
 
 void SnapSampler::set(ParamId id, float v) {
-  SamplerSettings s;
-  s.mode = mode, s.root = root, s.fine = fine, s.start = start, s.end = end, s.loop = loop;
-  s.loop_start = loop_start, s.loop_end = loop_end, s.reverse = reverse, s.slices = slices;
-  s.slice_transients = slice_transients;
-  s.set(id, v);
-  mode = s.mode, root = s.root, fine = s.fine, start = s.start, end = s.end, loop = s.loop;
-  loop_start = s.loop_start, loop_end = s.loop_end, reverse = s.reverse, slices = s.slices;
+  // A real-time overlay, not an edit to the instrument. Never construct a string-owning kit here.
+  // Keep start/end overrides independent of insertion order; start_sampler bounds the final frames.
+  const ParamInfo* info = param_info(id);
+  if (!info) return;
+  v = std::min(info->max, std::max(info->min, v));
+  switch (id) {
+    case kParamFineTune: fine = v; break;
+    case kParamSampleStart: start = v; break;
+    case kParamSampleEnd: end = v; break;
+    case kParamLoopStart: loop_start = v; break;
+    case kParamLoopEnd: loop_end = v; break;
+    case kParamReverse: reverse = v > 0.5f; break;
+    case kParamRootNote: root = int(v + 0.5f); break;
+    case kParamLoopMode: loop = LoopMode(int(v + 0.5f)); break;
+    case kParamSlices: slices = int(v + 0.5f); break;
+    case kParamSliceMode: slice_transients = v > 0.5f; break;
+    case kParamSamplerMode: mode = SamplerMode(int(v + 0.5f)); break;
+    default: break;
+  }
 }
 
 std::unique_ptr<Snapshot> build_snapshot(const Project& p, int max_tracks, uint64_t revision,
@@ -41,11 +53,18 @@ std::unique_ptr<Snapshot> build_snapshot(const Project& p, int max_tracks, uint6
     SnapClip sc;
     sc.length = std::max<Tick>(1, c.loopLengthTicks());
     for (const Note& n : c.notes)
-      if (n.start >= 0 && n.start < c.length && n.length > 0) sc.notes.push_back(n);
+      // A disabled step is still an editable Note, but schedules neither sound nor locks.
+      if (n.enabled && n.start >= 0 && n.start < c.length && n.length > 0) sc.notes.push_back(n);
     std::stable_sort(sc.notes.begin(), sc.notes.end(),
                      [](const Note& a, const Note& b) { return a.start < b.start; });
     for (const Lane& l : c.lanes)
       if (!l.points.empty()) sc.lanes.push_back(l);
+    auto mark_cc = [&](ParamId id) {
+      if (id == kParamMidiCcA || id == kParamMidiCcB) sc.cc |= uint8_t(1u << (id - kParamMidiCcA));
+    };
+    for (const Lane& l : sc.lanes) mark_cc(l.param);
+    for (const Note& n : sc.notes)
+      for (int j = 0; j < n.num_locks; ++j) mark_cc(n.locks[j].id);
     s->clips.push_back(std::move(sc));
   }
   auto snap_clip = [&](uint32_t id) -> const SnapClip* {
@@ -60,6 +79,7 @@ std::unique_ptr<Snapshot> build_snapshot(const Project& p, int max_tracks, uint6
   for (int i = 0; i < n; ++i) {
     const Track& t = p.tracks[i];
     SnapTrack st;
+    st.track_id = t.session_id;
     st.instrument = t.instrument;
     st.voices = std::max(1, std::min(t.voices, kMaxVoicesPerTrack));
     st.legato = t.voices == 0;
@@ -142,6 +162,7 @@ std::unique_ptr<Snapshot> build_snapshot(const Project& p, int max_tracks, uint6
     for (const Placement& pl : t.arrangement) {
       const SnapClip* c = snap_clip(pl.clip_id);
       if (!c || pl.length <= 0) continue;
+      st.arrangement_cc |= c->cc;
       st.placements.push_back(SnapPlacement{pl.start, pl.length, pl.offset, c});
     }
     std::sort(st.placements.begin(), st.placements.end(),
@@ -154,6 +175,7 @@ std::unique_ptr<Snapshot> build_snapshot(const Project& p, int max_tracks, uint6
 void project_session(Snapshot& snapshot, const Project& project, const SessionGrid& grid) {
   auto& session = snapshot.session;
   session = {};
+  for (auto& track : snapshot.tracks) track.session_column = -1;
   session.epoch = grid.epoch;
   session.generation = grid.generation;
   session.scenes = grid.scenes;
@@ -167,6 +189,7 @@ void project_session(Snapshot& snapshot, const Project& project, const SessionGr
 #endif
         projected.render_index = index;
     }
+    if (projected.render_index >= 0) snapshot.tracks[projected.render_index].session_column = column;
     for (int scene = 0; scene < SessionGrid::kScenes; ++scene) {
       auto& slot = projected.slots[scene];
       slot.id = grid.columns[column].clips[scene];
@@ -183,12 +206,7 @@ void project_session(Snapshot& snapshot, const Project& project, const SessionGr
       }
       if (found == project.clips.size() || project.clips[found].length <= 0) continue;
       slot.clip = &snapshot.clips[found];
-      const auto cc = [&](ParamId id) {
-        if (id == kParamMidiCcA || id == kParamMidiCcB) slot.cc |= 1u << (id - kParamMidiCcA);
-      };
-      for (const Lane& lane : slot.clip->lanes) cc(lane.param);
-      for (const Note& note : slot.clip->notes)
-        for (int i = 0; i < note.num_locks; ++i) cc(note.locks[i].id);
+      slot.cc = slot.clip->cc;
     }
   }
 }

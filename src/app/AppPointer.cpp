@@ -31,7 +31,9 @@ void App::handle_pointer() {
       }
       continue;
     }
-    if (inspector_open() && (view_ == View::Session || session_roll()) && session_locked())
+    if (inspector_open() &&
+        ((view_ == View::Session && !session_route_panel_ && (engine_->playing() || session_locked())) ||
+         (session_roll() && session_locked())))
       close_inspector();
     if (inspector_open()) {
       pointer_inspector(g);

@@ -347,7 +347,9 @@ class App {
   // A panel's sheet, shadow and title; returns the y below the title's rule.
   int draw_panel_frame(Canvas& c, const char* title);
   void validate_open_clips();
-  void replace_project(Project p);
+  void replace_project(Project p, const SessionFileLayout& saved = {});
+  void install_song_grid(const SessionFileLayout& saved);
+  std::vector<uint8_t> song_bytes();
   // Asks for a second press within a few seconds before discarding unsaved work.
   bool confirm_discard(const char* what);
   void handle_name_edit();
@@ -396,6 +398,7 @@ class App {
   Theme theme_;
   Project project_;
   SessionGrid session_grid_;
+  bool file_had_session_ = false;  // preserve a loaded layout even when its Session tab is disabled
   EditHistory history_{project_, &session_grid_};
   std::unique_ptr<Engine> engine_;
   std::unique_ptr<MidiSender> midi_sender_;  // after engine_: it reads the engine
@@ -457,6 +460,9 @@ class App {
   int session_row_ = 0, session_column_ = 0;
   uint64_t synced_session_ = 0;
   uint64_t session_request_ = 0, session_seen_reply_ = 0;
+  bool session_route_panel_ = false;  // the only Session inspector accepting input while playing
+  std::array<uint16_t, SessionGrid::kColumns> session_seen_routes_{};
+  bool session_seen_playing_ = false;
   bool session_locked() const;
   void handle_session();
   void open_session_editor(SessionSlotKey key);

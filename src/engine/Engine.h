@@ -42,7 +42,7 @@ class Engine {
   static constexpr int kPluginBlock = 8 * kSubBlock;
 #endif
 
-  enum class SessionAction : uint8_t { Enter, Exit, LaunchSlot, LaunchScene, StopTrack };
+  enum class SessionAction : uint8_t { Enter, Exit, LaunchSlot, LaunchScene, StopTrack, ReturnTrack };
   enum class SessionResult : uint8_t { Idle, Queued, Applied, Empty, Stale, Busy, Invalid, Conflict, Unavailable };
   struct SessionRequest {
     SessionAction action = SessionAction::Enter;
@@ -56,7 +56,8 @@ class Engine {
   };
   struct SessionState {
     int active = -1;
-    int queued = -1;  // kScenes means pending Stop
+    int queued = -1;  // kScenes = STOP; kScenes + 1 = hand back to Arrangement
+    bool muted = false;  // when not muted and no active Session clip, Arrangement owns the track
   };
   struct SessionEvent {
     enum Kind { Switch, On, Off, Lane, Parameter, Control } kind;
@@ -216,6 +217,7 @@ class Engine {
     float send_add[3] = {};    // kit slot sends (chorus, delay, reverb), added to the track's
     int choke = 0;
     uint64_t session_run = 0, session_occurrence = 0;
+    bool sequenced = false;   // live and audition voices never belong to a playback handoff
     int live_owner = -1;       // held by a live note, rather than a timer
     bool one_shot = false;     // a kit drum: plays to the end of its sample, whatever the note length
     float fade = 1;            // a kit slot's decay: the level now, and its fall per grid block
@@ -227,14 +229,17 @@ class Engine {
   void apply_command(const Command& c);
   // Starts the notes whose start falls in [t0, t1) ticks, at the current sub-block. A track with a
   // timing (SnapTrack::timing_ms) looks that much later or earlier in the song, wrapping at the loop.
-  void schedule(double t0, double t1);
+  void schedule(double t0, double t1, double phase);
+  void schedule_arrangement_track(int track, double t0, double t1, double tps);
   void schedule_track(int track, double t0, double t1, double tps);
-  void start_note(int track, const Note& n, double tps, uint64_t run = 0);
-  void start_voice(Voice& v, int track, const Note& n, int64_t gate, bool legato, int zone = -1);
-  bool start_sampler(Voice& v, const SnapTrack& t, const Note& n, int zone);
+  void start_note(int track, const Note& n, double tps, const SnapClip& source, uint64_t run = 0);
+  void start_voice(Voice& v, int track, const Note& n, int64_t gate, bool legato, int zone = -1,
+                   const SnapClip* source = nullptr);
+  bool start_sampler(Voice& v, const SnapTrack& t, const SnapSampler& sampler, const Note& n, int zone);
   // A multisample's note: a voice for each zone it plays (layers, a round robin's turn), the track's
   // polyphony counted in notes. True if it's a multisample track (whether or not anything played).
-  bool start_multi(int track, const SnapTrack& t, const Note& n, int64_t gate, int live_owner, uint64_t run = 0);
+  bool start_multi(int track, const SnapTrack& t, const Note& n, int64_t gate, int live_owner, uint64_t run = 0,
+                   const SnapClip* source = nullptr);
   void render_sampler(Voice& v, float* l, float* r, int n);
   void render_sampler_run(Voice& v, float* l, float* r, int n);  // no edges in reach
   void update_modulators(Voice& v, const SnapTrack& t);
@@ -318,7 +323,7 @@ class Engine {
   }
   bool emit_midi(MidiEvent event);
   void retry_midi_offs();
-  void midi_note(const SnapTrack& t, uint8_t pitch, uint8_t velocity, int64_t gate, uint64_t run = 0);
+  void midi_note(const SnapTrack& t, uint8_t pitch, uint8_t velocity, int64_t gate, int track = -1, uint64_t run = 0);
   bool midi_out(const MidiMessage& m, uint64_t sample) {
     return emit_midi(MidiEvent{MidiEvent::Message, sample, 0, m});
   }
@@ -372,21 +377,29 @@ class Engine {
     uint64_t sequence = 0;
     double tick = 0;
     bool immediate = false;
+    bool release_only = false;  // independent STOP / return can never be blocked by an unrelated CC conflict
   };
   std::array<SessionRun, SessionGrid::kColumns> session_runs_{};
   std::array<SessionPending, SessionGrid::kColumns> session_pending_{};
   uint64_t session_run_counter_ = 0, session_note_counter_ = 0;
-  double arrangement_resume_tick_ = 0;
-  double arrangement_tempo_override_ = 0;
-  bool session_grid_started_ = false;
+  // A second coordinate of the SAME transport: the unwrapped beat, for Session loop phase
+  // and pending bar boundaries while Arrangement position may wrap.
+  double phase_anchor_ = 0, grid_phase_ = 0;
+  uint64_t phase_clock_ = 0;
+  double transport_phase(uint64_t sample, double tps) const {
+    return phase_anchor_ + double(sample >= phase_clock_ ? sample - phase_clock_ : 0) * tps;
+  }
   void apply_session(const SessionRequest& request, uint64_t sequence);
   void reply_session(uint64_t sequence, SessionResult result);
   void publish_session();
   bool session_cc_conflict(const std::array<int, SessionGrid::kColumns>& rows) const;
-  void session_grid(double tps);
+  void session_grid(double tps, double now);
+  void schedule_session_notes(int col, double end, double tps);
+  int session_column_for_track(int track) const;
   void release_session(int column);
-  void clear_session();
+  void clear_session(bool keep_ownership = false);
   void leave_session();
+  void reconcile_session_snapshot(const Snapshot& next);
   uint64_t session_run_for_track(int track) const;
   void session_trace(SessionEvent::Kind kind, uint64_t run, int id, float value, uint64_t sample,
                      uint64_t occurrence = 0);
@@ -451,6 +464,8 @@ class Engine {
     uint8_t status = 0, pitch = 0;
     int64_t samples = 0;
     uint64_t run = 0, occurrence = 0;
+    int track = -1;           // -1 is audition; live input uses the separate LiveMidi table
+    uint64_t track_id = 0, epoch = 0;
   };
   PendingOff pending_offs_[64] = {};
 #if TWILL_PLUGINS

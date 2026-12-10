@@ -141,6 +141,7 @@ struct Note {
   bool glide = false;         // mono tracks: slide from the previous note without retriggering
   uint8_t num_locks = 0;
   ParamLock locks[kMaxLocksPerNote];
+  bool enabled = true;  // muted steps retain the exact same note, timing, probability and locks
 
   bool operator==(const Note& o) const;
   const ParamLock* lock(ParamId id) const;
@@ -168,6 +169,8 @@ constexpr int kMaxLanesPerClip = 8;
 // lanes can also automate the effects and master (mix_automatable_params()); a lane for one of
 // those on any playing clip sets it for the whole mix.
 std::vector<ParamId> automatable_params(InstrumentType t);
+// Instrument parameters which a trigger can actually change (not track/master controls).
+std::vector<ParamId> lockable_params(const Track& track);
 const std::vector<ParamId>& mix_automatable_params();
 
 using ClipId = uint32_t;  // stable within one project; zero denotes no clip

@@ -9,14 +9,17 @@ namespace twill {
 namespace {
 constexpr int kColumns = SessionGrid::kColumns;
 constexpr int kScenes = SessionGrid::kScenes;
+constexpr int kMute = kScenes;
+constexpr int kReturn = kScenes + 1;
 constexpr double kTickTolerance = 1e-8;
 constexpr int kBitsPerColumn = 8;
-static_assert(kColumns * kBitsPerColumn <= 64 && kScenes + 1 < 16,
+static_assert(kColumns * kBitsPerColumn <= 64 && kReturn + 1 < 16,
               "The atomic grid status stores one byte per track and four bits per state");
 
 Engine::SessionState unpack_session_state(uint64_t grid, int column) {
   const auto packed = grid >> (kBitsPerColumn * column);
-  return {int(packed & 15u) - 1, int((packed >> 4) & 15u) - 1};
+  const int source = int(packed & 15u) - 1;
+  return {source == kMute ? -1 : source, int((packed >> 4) & 15u) - 1, source == kMute};
 }
 }
 
@@ -70,29 +73,18 @@ void Engine::apply_session(const SessionRequest& request, uint64_t sequence) {
       reply_session(sequence, SessionResult::Busy);
       return;
     }
-    if (request.action == SessionAction::Enter && !session_mode_.load()) {
-      arrangement_resume_tick_ = tick_;
-      arrangement_tempo_override_ = tempo_override_;
-      tempo_override_ = 0;
-      tick_ = 0;
-      session_mode_.store(true);
-    } else if (request.action == SessionAction::Exit && session_mode_.load()) {
-      leave_session();
-    }
+    if (request.action == SessionAction::Enter) session_mode_.store(true);
+    else if (session_mode_.load()) leave_session();
     reply_session(sequence, SessionResult::Applied);
     return;
   }
-  const bool already_session = session_mode_.load();
   const bool running = playing_.load();
-  if (!already_session && running) {
-    reply_session(sequence, SessionResult::Busy);
-    return;
-  }
   const bool scene = request.action == SessionAction::LaunchScene;
   const bool stop = request.action == SessionAction::StopTrack;
+  const bool give_back = request.action == SessionAction::ReturnTrack;
   const auto selected = std::find(grid.scenes.begin(), grid.scenes.end(), request.scene);
   const int row = int(selected - grid.scenes.begin());
-  if (!stop && (!request.scene || selected == grid.scenes.end())) {
+  if (!stop && !give_back && (!request.scene || selected == grid.scenes.end())) {
     reply_session(sequence, SessionResult::Invalid);
     return;
   }
@@ -111,14 +103,39 @@ void Engine::apply_session(const SessionRequest& request, uint64_t sequence) {
     reply_session(sequence, SessionResult::Applied);
     return;
   }
+  // STOP and return while stopped change only the selected owner; neither starts transport.
+  if (!running && !scene && (stop || give_back)) {
+    session_pending_[target] = {};
+    session_runs_[target] = {};
+    if (stop) session_runs_[target].scene = kMute;
+    if (stop) session_mode_.store(true);
+    else if (std::none_of(session_runs_.begin(), session_runs_.end(),
+                         [](const auto& r) { return r.scene >= 0; }))
+      session_mode_.store(false);
+    publish_session();
+    reply_session(sequence, SessionResult::Applied);
+    return;
+  }
+  if (give_back && session_runs_[target].scene < 0) {
+    // It was only queued, not yet owned. Let Arrangement continue with no hole at the bar.
+    session_pending_[target] = {};
+    if (std::none_of(session_runs_.begin(), session_runs_.end(), [](const auto& r) { return r.scene >= 0; }) &&
+        std::none_of(session_pending_.begin(), session_pending_.end(), [](const auto& q) { return q.scene >= 0; }))
+      session_mode_.store(false);
+    publish_session();
+    reply_session(sequence, SessionResult::Applied);
+    return;
+  }
   const double bar = snap_->bar_ticks;
-  const double boundary = running && session_grid_started_ ?
-      (request.immediate ? tick_ + 2 * kTickTolerance : (std::floor((tick_ + kTickTolerance) / bar) + 1) * bar) : 0;
+  const double tps = tempo() * kTicksPerQuarter / (60.0 * kSampleRate);
+  const double now = running ? transport_phase(clock_, tps) : tick_;
+  const double boundary = running && !first_block_ && !request.immediate ?
+      (std::floor((now + kTickTolerance) / bar) + 1) * bar : now;
   auto candidate = session_pending_;
   bool content = false, changed = false;
   for (int col = 0; col < kColumns; ++col) {
     if (!scene && col != target) continue;
-    if (!stop) {
+    if (!stop && !give_back) {
       const auto& slot = grid.columns[col].slots[row];
       if (slot.id && !slot.clip) {
         reply_session(sequence, SessionResult::Invalid);
@@ -128,12 +145,25 @@ void Engine::apply_session(const SessionRequest& request, uint64_t sequence) {
       if (!slot.clip && !slot.stop) continue;
       candidate[col] = {slot.clip ? row : kScenes, sequence, boundary, request.immediate};
     } else {
-      candidate[col] = {kScenes, sequence, boundary, request.immediate};
+      candidate[col] = {give_back ? kReturn : kMute, sequence, boundary, request.immediate};
     }
     changed = true;
   }
-  if (!changed || (!running && !content)) {
+  if (!changed) {
     reply_session(sequence, SessionResult::Empty);
+    return;
+  }
+  if (!running && !content) {
+    // Triggering a STOP cell (including a STOP-only scene) arms silence without pressing Play.
+    for (int col = 0; col < kColumns; ++col) {
+      if (candidate[col].sequence != sequence) continue;
+      session_runs_[col] = {};
+      session_runs_[col].scene = kMute;
+      session_pending_[col] = {};
+    }
+    session_mode_.store(true);
+    publish_session();
+    reply_session(sequence, SessionResult::Applied);
     return;
   }
   std::array<int, kColumns> rows{};
@@ -141,89 +171,188 @@ void Engine::apply_session(const SessionRequest& request, uint64_t sequence) {
     const auto& item = candidate[col];
     rows[col] = item.scene >= 0 && item.tick == boundary ? item.scene : session_runs_[col].scene;
   }
-  if (session_cc_conflict(rows)) {
+  if (!content) {
+    for (auto& item : candidate)
+      if (item.sequence == sequence) item.release_only = true;
+  }
+  if (content && session_cc_conflict(rows)) {
     reply_session(sequence, SessionResult::Conflict);
     return;
   }
-  if (!already_session) {
-    arrangement_resume_tick_ = tick_;
-    arrangement_tempo_override_ = tempo_override_;
-    tempo_override_ = 0;
-    session_mode_.store(true);
-  }
+  session_mode_.store(true);
   session_pending_ = candidate;
   if (!running) {
-    session_grid_started_ = false;
-    tick_ = 0;
     apply_command(Command{Command::Play, 0, 0, 0, nullptr});
-    anchor_clock_ = clock_ + (kSubBlock - clock_ % kSubBlock) % kSubBlock;
-    anchor_tick_ = 0;
+    // Both projections begin at the current Arrangement playhead, on the same audio grid.
+    phase_clock_ = anchor_clock_ = clock_ + (kSubBlock - clock_ % kSubBlock) % kSubBlock;
   }
   publish_session();
   reply_session(sequence, SessionResult::Queued);
 }
 
 bool Engine::session_cc_conflict(const std::array<int, kColumns>& rows) const {
+  // Same channel + controller is one physical wire. Incoming Session locks/lanes
+  // cannot take that wire from another Session or from another track's Arrangement
+  // (which may be returned at any time). Arrangement-only collisions keep their legacy behavior.
   const auto& grid = snap_->session;
-  std::bitset<16 * 128> previous_tracks;
+  std::bitset<16 * 128> sessions;
   for (int col = 0; col < kColumns; ++col) {
     const int row = rows[col];
     const auto& column = grid.columns[col];
     if (row < 0 || row >= kScenes || column.render_index < 0) continue;
     const auto& track = snap_->tracks[column.render_index];
     const uint8_t cc = column.slots[row].cc;
-    if (!cc || track.instrument != InstrumentType::MidiOut) continue;
+    if (!cc || track.instrument != InstrumentType::MidiOut || !track.audible) continue;
     const int channel = (track.midi_channel & 15) * 128;
-    for (int i = 0; i < 2; ++i)
-      if ((cc & (1 << i)) && previous_tracks.test(channel + (track.midi_cc[i] & 127))) return true;
+    for (int i = 0; i < 2; ++i) {
+      if (!(cc & (1 << i))) continue;
+      const int controller = track.midi_cc[i] & 127;
+      if (sessions.test(channel + controller)) return true;
+      for (const auto& other : snap_->tracks) {
+        if (&other == &track || !other.audible || other.instrument != InstrumentType::MidiOut ||
+            (other.midi_channel & 15) != (track.midi_channel & 15)) continue;
+        for (int j = 0; j < 2; ++j)
+          if ((other.arrangement_cc & (1 << j)) && (other.midi_cc[j] & 127) == controller) return true;
+      }
+    }
     // CC A and B may intentionally target the same controller within one track.
     for (int i = 0; i < 2; ++i)
-      if (cc & (1 << i)) previous_tracks.set(channel + (track.midi_cc[i] & 127));
+      if (cc & (1 << i)) sessions.set(channel + (track.midi_cc[i] & 127));
   }
   return false;
 }
 
 void Engine::release_session(int column) {
-  const auto& active = session_runs_[column];
-  if (!active.run) return;
-  for (auto& voice : voices_)
-    if (voice->session_run == active.run && voice->track >= 0 && voice->gate > 0)
-      release(*voice);
-  for (auto& pending : pending_offs_)
-    if (pending.samples > 0 && pending.run == active.run) {
-      session_trace(SessionEvent::Off, pending.run, pending.pitch, 0, clock_, pending.occurrence);
-      release_midi(MidiEvent{MidiEvent::Message, clock_, 0, MidiMessage{pending.status, pending.pitch, 0}});
-      pending.samples = 0;
+  const auto& source = session_runs_[column];
+  const auto& binding = snap_->session.columns[column];
+  const int track = binding.render_index;
+  if (track < 0 || source.scene == kMute) return;
+  // run == 0 is Arrangement only for sequenced owners. Never touch live/preview/other tracks.
+  for (auto& v : voices_)
+    if (v->track == track && v->sequenced && v->session_run == source.run && v->gate > 0)
+      release(*v);
+  for (auto& p : pending_offs_)
+    if (p.samples > 0 && p.track >= 0 && p.epoch == snap_->session.epoch &&
+        p.track_id == binding.track && p.run == source.run) {
+      session_trace(SessionEvent::Off, p.run, p.pitch, 0, clock_, p.occurrence);
+      release_midi(MidiEvent{MidiEvent::Message, clock_, 0, MidiMessage{p.status, p.pitch, 0}});
+      p.samples = 0;
     }
-  const int track = snap_->session.columns[column].render_index;
   lane_counts_[track] = 0;
   cc_sent_[track][0] = cc_sent_[track][1] = -1;
   cc_held_until_[track][0] = cc_held_until_[track][1] = 0;
 }
 
-void Engine::clear_session() {
-  for (int col = 0; col < kColumns; ++col) release_session(col);
-  session_grid_started_ = false;
-  session_runs_ = {};
+void Engine::clear_session(bool keep_ownership) {
+  for (int col = 0; col < kColumns; ++col) {
+    auto& active = session_runs_[col];
+    if (active.scene < 0) continue;
+    release_session(col);
+    active = {};
+    if (keep_ownership) active.scene = kMute;
+  }
   session_pending_ = {};
   publish_session();
 }
 
 void Engine::leave_session() {
   clear_session();
-  // Once back in the Arrangement, no Session voice may borrow a track by index.
-  for (auto& voice : voices_)
-    if (voice->session_run) voice->track = -1;
   session_mode_.store(false);
-  tempo_override_ = arrangement_tempo_override_;
-  tick_ = anchor_tick_ = arrangement_resume_tick_;
-  anchor_clock_ = clock_;
+  // The Arrangement clock never stopped. Do not seek, restart or re-send MIDI Start.
+}
+
+void Engine::reconcile_session_snapshot(const Snapshot& next) {
+  const Snapshot& old = *snap_;
+  const bool same_epoch = old.session.epoch == next.session.epoch;
+  if (!same_epoch && session_mode_.load()) {
+    apply_command(Command{Command::Stop, 0, 0, 0, nullptr});
+    leave_session();
+  }
+  // Map old identities before handing the old snapshot to its retirement queue.
+  // A sample or MIDI gate must never silently migrate to the new occupant of its index.
+  std::array<int, kMaxTracks> to{};
+  to.fill(-1);
+  for (int i = 0; same_epoch && i < int(old.tracks.size()) && i < kMaxTracks; ++i) {
+    const auto& was = old.tracks[i];
+    if (!was.track_id) continue;
+    for (int j = 0; j < int(next.tracks.size()); ++j)
+      if (next.tracks[j].track_id == was.track_id && next.tracks[j].instrument == was.instrument) {
+        to[i] = j;
+        break;
+      }
+  }
+
+  if (session_mode_.load()) {
+    std::array<SessionRun, kColumns> retained{};
+    uint64_t cancelled = 0;
+    for (int col = 0; col < kColumns; ++col) {
+      cancelled = std::max(cancelled, session_pending_[col].sequence);
+      const auto& active = session_runs_[col];
+      if (active.scene < 0) continue;
+      const auto& was = old.session.columns[col];
+      if (was.render_index < 0 || was.render_index >= kMaxTracks ||
+          was.render_index >= int(old.tracks.size())) continue;
+      const int j = to[was.render_index];
+      const int dst = j >= 0 ? next.tracks[j].session_column : -1;
+      const auto& old_track = old.tracks[was.render_index];
+      if (dst >= 0 && (active.scene == kMute ||
+          (next.session.scenes[active.scene] == old.session.scenes[active.scene] &&
+           next.session.columns[dst].slots[active.scene].clip &&
+           next.session.columns[dst].slots[active.scene].id == was.slots[active.scene].id &&
+           (old_track.instrument != InstrumentType::MidiOut ||
+            (old_track.midi_channel == next.tracks[j].midi_channel &&
+             old_track.midi_cc[0] == next.tracks[j].midi_cc[0] &&
+             old_track.midi_cc[1] == next.tracks[j].midi_cc[1]))))) {
+        retained[dst] = active;
+      } else {
+        release_session(col);
+        if (dst >= 0) retained[dst].scene = kMute;  // changed/deleted binding: do not play another clip
+      }
+    }
+    session_runs_ = retained;
+    session_pending_ = {};
+    if (cancelled) reply_session(cancelled, SessionResult::Stale);
+    publish_session();
+  }
+  // Keep the original wire channel/pitch for the Off, even if new routing is different.
+  for (auto& p : pending_offs_) {
+    if (p.samples <= 0 || p.track < 0 || p.epoch != old.session.epoch || !p.track_id) continue;
+    const int j = p.track < kMaxTracks ? to[p.track] : -1;
+    if (j >= 0 && next.tracks[j].track_id == p.track_id &&
+        (next.tracks[j].midi_channel & 15) == (p.status & 15)) p.track = j;
+    else {
+      release_midi(MidiEvent{MidiEvent::Message, clock_, 0, MidiMessage{p.status, p.pitch, 0}});
+      p.samples = 0;
+    }
+  }
+  for (auto& v : voices_)
+    if (v->sequenced && v->track >= 0 && v->track < int(old.tracks.size()) && old.tracks[v->track].track_id)
+      v->track = v->track < kMaxTracks ? to[v->track] : -1;
+  // Controller cache and hold duration follow the physical track across reordering.
+  int16_t sent[kMaxTracks][2];
+  uint64_t held[kMaxTracks][2];
+  for (int i = 0; i < kMaxTracks; ++i)
+    for (int k = 0; k < 2; ++k) { sent[i][k] = cc_sent_[i][k]; held[i][k] = cc_held_until_[i][k]; }
+  reset_midi_cc();
+  for (int i = 0; i < kMaxTracks; ++i)
+    if (to[i] >= 0 && to[i] < kMaxTracks) {
+      const auto& before = old.tracks[i];
+      const auto& after = next.tracks[to[i]];
+      for (int k = 0; k < 2; ++k)
+        if (before.midi_channel == after.midi_channel && before.midi_cc[k] == after.midi_cc[k]) {
+          cc_sent_[to[i]][k] = sent[i][k];
+          cc_held_until_[to[i]][k] = held[i][k];
+        }
+    }
+}
+
+int Engine::session_column_for_track(int track) const {
+  return track >= 0 && track < int(snap_->tracks.size()) ? snap_->tracks[track].session_column : -1;
 }
 
 uint64_t Engine::session_run_for_track(int track) const {
-  for (int col = 0; col < kColumns; ++col)
-    if (snap_->session.columns[col].render_index == track) return session_runs_[col].run;
-  return 0;
+  const int col = session_column_for_track(track);
+  return col >= 0 ? session_runs_[col].run : 0;
 }
 
 void Engine::session_trace(SessionEvent::Kind kind, uint64_t run, int id, float value, uint64_t sample,
@@ -235,8 +364,8 @@ void Engine::session_trace(SessionEvent::Kind kind, uint64_t run, int id, float 
     const auto& column = snap_->session.columns[col];
     const auto& slot = column.slots[active.scene];
     observer_->session_event(SessionEvent{kind, snap_->session.epoch, snap_->revision, active.sequence,
-        column.track, run, sample, occurrence, slot.id, tick_,
-        std::fmod(std::max(0.0, tick_ - active.origin), slot.clip->length), id,
+        column.track, run, sample, occurrence, slot.id, grid_phase_,
+        std::fmod(std::max(0.0, grid_phase_ - active.origin), slot.clip->length), id,
         snap_->tracks[column.render_index].instrument == InstrumentType::MidiOut
             ? snap_->tracks[column.render_index].midi_channel & 15 : -1,
         value});
@@ -244,51 +373,90 @@ void Engine::session_trace(SessionEvent::Kind kind, uint64_t run, int id, float 
   }
 }
 
-void Engine::session_grid(double tps) {
-  if (clock_ < anchor_clock_) return;
-  session_grid_started_ = true;
-  tick_ = anchor_tick_ + double(clock_ - anchor_clock_) * tps;
-  elapsed_ = double(clock_ - anchor_clock_) * tps;
+void Engine::session_grid(double tps, double now) {
   std::array<int, kColumns> rows{};
-  bool any_due = false;
+  bool check_launch = false;
   for (int col = 0; col < kColumns; ++col) {
     const auto& pending = session_pending_[col];
-    const bool due = pending.scene >= 0 && pending.tick <= tick_ + kTickTolerance;
-    any_due |= due;
+    const bool due = pending.scene >= 0 && pending.tick <= now + kTickTolerance;
+    check_launch |= due && !pending.release_only;
     rows[col] = due ? pending.scene : session_runs_[col].scene;
   }
   // A later launch or cancellation can change the plan after it was accepted.
-  const bool conflict = any_due && session_cc_conflict(rows);
+  const bool conflict = check_launch && session_cc_conflict(rows);
   uint64_t applied = 0;
+  SessionResult result = SessionResult::Applied;
+  bool returned = false;
   for (int col = 0; col < kColumns; ++col) {
     auto& pending = session_pending_[col];
-    if (pending.scene < 0 || pending.tick > tick_ + kTickTolerance) continue;
-    if (!conflict) {
-      release_session(col);
-      const double origin = pending.immediate ? tick_ : pending.tick;
+    if (pending.scene < 0 || pending.tick > now + kTickTolerance) continue;
+    const bool accepted = !conflict || pending.release_only;
+    if (accepted) {
       auto& active = session_runs_[col];
-      active = pending.scene == kScenes ? SessionRun{} :
-          SessionRun{pending.scene, ++session_run_counter_, pending.sequence, origin, -1};
-      session_trace(SessionEvent::Switch, active.run, pending.scene, float(origin), clock_);
+      const bool was_claimed = active.scene >= 0;
+      if (active.run && !pending.immediate) {
+        // An outgoing clip may still have an onset in the fraction of a sub-block
+        // preceding the bar. Include that fraction, but exclude the incoming downbeat.
+        schedule_session_notes(col, std::nextafter(pending.tick - active.origin, -INFINITY), tps);
+      }
+      if (was_claimed || pending.scene != kReturn) release_session(col);
+      const double origin = pending.immediate ? now : pending.tick;
+      if (pending.scene == kReturn) {
+        active = {};
+        returned = true;
+        // Session evaluates a quantized edge on the first sub-block on or after it.
+        // Chase only onsets in that sub-block fragment, never an older sustained note.
+        // Arrangement's normal forward scheduler handles everything from tick_ onwards.
+        if (was_claimed && !pending.immediate && now > origin + kTickTolerance) {
+          const int ti = snap_->session.columns[col].render_index;
+          double from = tick_ - (now - origin);
+          if (std::abs(from - std::round(from)) < kTickTolerance) from = std::round(from);
+          const double ls = snap_->loop_start, le = snap_->loop_end;
+          if (snap_->loop && looped_ && from < ls && tick_ >= ls && tick_ < le) {
+            schedule_arrangement_track(ti, le - (ls - from), le, tps);
+            from = ls;
+          }
+          if (from < tick_) schedule_arrangement_track(ti, std::max(0.0, from), tick_, tps);
+        }
+      } else if (pending.scene == kMute) {
+        active = {};
+        active.scene = kMute;
+      } else {
+        active = SessionRun{pending.scene, ++session_run_counter_, pending.sequence, origin, -1};
+        session_trace(SessionEvent::Switch, active.run, pending.scene, float(origin), clock_);
+      }
     }
-    applied = std::max(applied, pending.sequence);
+    if (pending.sequence >= applied) {
+      applied = pending.sequence;
+      result = accepted ? SessionResult::Applied : SessionResult::Conflict;
+    }
     pending = {};
   }
   if (applied) {
+    if (returned && std::none_of(session_runs_.begin(), session_runs_.end(),
+                                 [](const auto& r) { return r.scene >= 0; }) &&
+        std::none_of(session_pending_.begin(), session_pending_.end(),
+                     [](const auto& p) { return p.scene >= 0; }))
+      session_mode_.store(false);
     publish_session();
-    reply_session(applied, conflict ? SessionResult::Conflict : SessionResult::Applied);
+    reply_session(applied, result);
   }
 
   // The view of the active source is shared by the lane and note consumers.
-  std::fill(std::begin(lane_counts_), std::end(lane_counts_), 0);
   for (int col = 0; col < kColumns; ++col) {
     auto& active = session_runs_[col];
     if (active.scene < 0) continue;
     const auto& column = snap_->session.columns[col];
-    const auto& clip = *column.slots[active.scene].clip;
     const int track = column.render_index;
-    if (!snap_->tracks[track].audible) continue;
-    const double at = std::max(0.0, tick_ - active.origin);
+    if (track < 0) continue;
+    lane_counts_[track] = 0;
+    if (active.scene == kMute) continue;
+    const double at = std::max(0.0, now - active.origin);
+    if (!snap_->tracks[track].audible) {
+      active.last = at + kTickTolerance;  // advance silently, never replay an entire muted interval
+      continue;
+    }
+    const auto& clip = *column.slots[active.scene].clip;
     const double length = clip.length;
     const Tick local = Tick(std::fmod(at + kTickTolerance, length));
     int& count = lane_counts_[track];
@@ -298,17 +466,24 @@ void Engine::session_grid(double tps) {
       lane_values_[track][count++] = {lane.param, value};
       session_trace(SessionEvent::Lane, active.run, lane.param, value, clock_);
     }
-    const double end = at + kTickTolerance;
-    for (double turn = std::floor(std::max(active.last, 0.0) / length) * length; turn <= end; turn += length) {
-      const double first = active.last - turn + kTickTolerance;
-      const auto begin = std::upper_bound(clip.notes.begin(), clip.notes.end(), first,
-                                         [](double tick, const Note& note) { return tick < note.start; });
-      for (auto it = begin; it != clip.notes.end() && turn + it->start <= end; ++it)
-        start_note(track, *it, tps, active.run);
-    }
-    active.last = at;
+    schedule_session_notes(col, at + kTickTolerance, tps);
   }
-  update_midi_cc();
+}
+
+void Engine::schedule_session_notes(int col, double end, double tps) {
+  auto& active = session_runs_[col];
+  if (end <= active.last) return;
+  const auto& column = snap_->session.columns[col];
+  if (column.render_index < 0 || !snap_->tracks[column.render_index].audible) return;
+  const auto& clip = *column.slots[active.scene].clip;
+  const double length = clip.length;
+  for (double turn = std::floor(std::max(active.last, 0.0) / length) * length; turn <= end; turn += length) {
+    const auto begin = std::upper_bound(clip.notes.begin(), clip.notes.end(), active.last - turn,
+                                       [](double tick, const Note& note) { return tick < note.start; });
+    for (auto it = begin; it != clip.notes.end() && turn + it->start <= end; ++it)
+      start_note(column.render_index, *it, tps, clip, active.run);
+  }
+  active.last = end;
 }
 
 }  // namespace twill

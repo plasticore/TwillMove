@@ -5,6 +5,18 @@
 
 namespace twill {
 
+namespace {
+const char* route_name(const Engine::SessionState& state) {
+  return state.muted ? "MUTE" : state.active >= 0 ? "CLIP" : "ARR";
+}
+
+const char* queued_route_name(const Engine::SessionState& state) {
+  if (state.queued == SessionGrid::kScenes + 1) return "ARR";
+  if (state.queued == SessionGrid::kScenes) return "MUTE";
+  return state.queued >= 0 ? "CLIP" : "";
+}
+}
+
 bool App::session_locked() const {
   return session_prototype_ && ((engine_->session_mode() && engine_->playing()) ||
       Engine::reply_sequence(engine_->session_reply()) < session_request_);
@@ -39,7 +51,7 @@ void App::handle_session() {
     return;
   }
   if (input.pressed(kL)) {
-    if (shift) send_session(Action::StopTrack, true);
+    if (shift) send_session(Action::StopTrack);  // track mute at the next bar, not a transport stop
     else send_session(Action::LaunchSlot, false, true);
     return;
   }
@@ -174,11 +186,25 @@ void App::duplicate_session_clip(SessionSlotKey key, bool in_place) {
 }
 
 void App::open_session_cell_menu() {
-  if (!edit_session_cell_allowed()) return;
   const auto key = session_grid_.slot_key(session_row_, session_column_);
   const auto slot = session_grid_.slot(key);
   if (!slot) return;
+  const auto back_to_arrangement = [this, key] {
+    if (focus_session_slot(key) && send_session(Engine::SessionAction::ReturnTrack))
+      close_inspector();  // keep this view and the current transport position
+  };
   std::vector<InspectorField> items;
+  const bool playing = engine_->playing();
+  if (playing || session_locked()) {
+    items.push_back({"Return track to Arrangement", [] { return std::string(); }, nullptr, back_to_arrangement});
+    items.push_back({"Mute track (STOP)", [] { return std::string(); }, nullptr, [this, key] {
+      if (focus_session_slot(key) && send_session(Engine::SessionAction::StopTrack)) close_inspector();
+    }});
+    open_inspector("Track " + std::to_string(session_column_ + 1) + " routing", std::move(items),
+                   "Next bar while playing. Other tracks keep their source.");
+    session_route_panel_ = true;
+    return;
+  }
   if (slot->clip) {
     items.push_back({"Edit clip", [] { return std::string("Piano Roll"); }, nullptr,
                      [this, key] { if (edit_session_cell_allowed()) open_session_editor(key); }});
@@ -205,7 +231,8 @@ void App::open_session_cell_menu() {
     }});
   }
   if (engine_->session_mode()) {
-    items.push_back({"Return to Arrangement", [] { return std::string("Keep transport stopped"); }, nullptr,
+    items.push_back({"Return track to Arrangement", [] { return std::string(); }, nullptr, back_to_arrangement});
+    items.push_back({"Return all to Arrangement", [] { return std::string(); }, nullptr,
                      [this] {
                        if (edit_session_cell_allowed() && send_session(Engine::SessionAction::Exit))
                          show(View::Arrangement);
@@ -215,6 +242,22 @@ void App::open_session_cell_menu() {
 }
 
 void App::update_session_notice() {
+  // A prior column can reach its boundary after a newer global reply, so the reply
+  // sequence alone is not a reliable signal that the visible route badges changed.
+  if (view_ == View::Session) {
+    const auto states = engine_->session_states();
+    std::array<uint16_t, SessionGrid::kColumns> routes{};
+    for (size_t i = 0; i < states.size(); ++i) {
+      const auto& s = states[i];
+      routes[i] = uint16_t((s.active + 1) | ((s.queued + 1) << 4) | (int(s.muted) << 8));
+    }
+    const bool playing = engine_->playing();
+    if (routes != session_seen_routes_ || playing != session_seen_playing_) {
+      session_seen_routes_ = routes;
+      session_seen_playing_ = playing;
+      invalidate(content_);
+    }
+  }
   const auto reply = engine_->session_reply();
   if (reply == session_seen_reply_) return;
   session_seen_reply_ = reply;
@@ -227,14 +270,14 @@ void App::update_session_notice() {
     case Result::Busy: message("Stop the current playback with R1+Start", 4); break;
     case Result::Invalid: message("Invalid binding or track", 3); break;
     case Result::Conflict: message("MIDI controllers conflict", 3); break;
-    case Result::Unavailable: message("Session requires the serial offline prototype", 4); break;
+    case Result::Unavailable: message("Session needs serial audio rendering", 4); break;
     case Result::Idle: break;
   }
   if (view_ == View::Session) invalidate(content_);
 }
 
 Rect App::session_cell(int row, int column) const {
-  const int margin = int(u(8)), labels = int(u(35)), top = int(u(54));
+  const int margin = int(u(8)), labels = int(u(35)), top = int(u(65));
   const int grid_x = content_.x + margin + labels, grid_y = content_.y + top;
   const int width = content_.w - margin * 2 - labels;
   const int height = content_.h - top - margin;
@@ -246,14 +289,16 @@ Rect App::session_cell(int row, int column) const {
 }
 
 void App::pointer_session(const Gesture& g) {
-  if (g.kind != Gesture::Press || g.button != 1) return;
+  if (g.kind != Gesture::Press || (g.button != 1 && g.button != 2)) return;
   for (int row = 0; row < SessionGrid::kScenes; ++row)
     for (int col = 0; col < SessionGrid::kColumns; ++col)
       if (session_cell(row, col).contains(g.x, g.y)) {
         session_row_ = row;
         session_column_ = col;
         invalidate(content_);
-        if (g.taps >= 2 && edit_session_cell_allowed()) {
+        if (g.button == 2 || (g.taps >= 2 && (engine_->playing() || session_locked()))) {
+          open_session_cell_menu();
+        } else if (g.taps >= 2 && edit_session_cell_allowed()) {
           const auto key = session_grid_.slot_key(row, col);
           const auto slot = session_grid_.slot(key);
           if (slot && (slot->clip || history_.create_session_clip(key, project_.bar_ticks())))
@@ -272,9 +317,9 @@ void App::draw_session(Canvas& c) {
   const auto& status_font = Font::get(FontFace::CondensedSemiBold, u(9));
   const int x = content_.x + int(u(8));
   const int y = content_.y;
-  c.text(title, x, y + int(u(17)), "TEMPORARY SESSION", th.text);
-  c.text(body, x, y + int(u(30)), "Not saved with the project", th.text_secondary);
-  const char* mode = engine_->session_mode() ? "PLAYBACK: SESSION" : "PLAYBACK: ARRANGEMENT";
+  c.text(title, x, y + int(u(17)), "SESSION", th.text);
+  c.text(body, x, y + int(u(30)), "X: TRACK / CLIP MENU", th.text_secondary);
+  const char* mode = engine_->playing() ? "TRANSPORT: PLAYING" : "TRANSPORT: STOPPED";
   c.text(body, content_.right() - u(8) - body.measure(mode), y + int(u(17)), mode, th.text);
   const char* keys = "R1+X: CLIP   R1+START: STOP ALL";
   c.text(body, content_.right() - u(8) - body.measure(keys), y + int(u(30)), keys, th.text_secondary);
@@ -300,6 +345,13 @@ void App::draw_session(Canvas& c) {
     }
     name = fitted(name, body, heading.right() - tx - inset);
     c.text(body, tx, y + int(u(48)), name.c_str(), th.text);
+    if (track >= 0) {
+      std::string route = route_name(state);
+      if (state.queued >= 0) route += std::string(">") + queued_route_name(state);
+      route = fitted(route, status_font, heading.w - 2 * inset);
+      c.text(status_font, heading.x + inset, y + int(u(60)), route.c_str(),
+             state.queued >= 0 ? th.warning : state.muted ? th.text_secondary : th.text);
+    }
 
     for (int row = 0; row < SessionGrid::kScenes; ++row) {
       const Rect cell = session_cell(row, col);
@@ -322,7 +374,9 @@ void App::draw_session(Canvas& c) {
                                      : id ? "Missing" : column.stops[row] ? "STOP" : "--",
                                 cell_font, cell.w - 2 * inset);
       const bool stop_queued = active && state.queued == SessionGrid::kScenes;
-      const char* sub = queued ? "QUEUED" : stop_queued ? "STOP NEXT" : active ? "PLAYING" : "";
+      const bool return_queued = active && state.queued == SessionGrid::kScenes + 1;
+      const char* sub = queued ? "QUEUED" : stop_queued ? "STOP NEXT" : return_queued ? "ARR NEXT" :
+                        active ? "PLAYING" : "";
       const bool show_status = *sub && cell.h >= int(u(22));
       const int label_height = show_status ? cell.h / 2 : cell.h;
       c.text(cell_font, cell.x + inset, cell_font.baseline_in(cell.y, label_height), label.c_str(), ink);

@@ -22,6 +22,20 @@ const Snap kSnaps[] = {{0, "1 bar"}, {1920, "1/2"},  {960, "1/4"},   {640, "1/4 
                        {120, "1/32"},   {60, "1/64"}};
 constexpr int kNumSnaps = int(sizeof kSnaps / sizeof kSnaps[0]);
 constexpr Tick kSixteenth = kTicksPerQuarter / 4;
+constexpr Snap kStepGrids[] = {{960, "1/4"}, {640, "1/4 T"}, {480, "1/8"}, {320, "1/8 T"},
+                               {240, "1/16"}, {160, "1/16 T"}, {120, "1/32"}, {80, "1/32 T"}};
+constexpr int kNumStepGrids = int(sizeof kStepGrids / sizeof kStepGrids[0]);
+
+// Nearest editable step; ties belong to the later step. Clamp to the last real step for
+// off-grid notes near the end of a partial bar. This is only used for display/selection.
+Tick step_at(Tick tick, Tick grid, Tick len) {
+  const int64_t last = std::max<Tick>(0, len - 1) / grid;
+  return Tick(std::clamp<int64_t>((int64_t(tick) + grid / 2) / grid, 0, last) * grid);
+}
+
+std::string signed_ticks(Tick offset) {
+  return (offset > 0 ? "+" : "") + std::to_string(offset) + " t";
+}
 
 // " +30 ticks" for whatever is left below a sixteenth, else nothing.
 std::string tick_rest(Tick t) {
@@ -61,6 +75,7 @@ bool contains(const std::vector<uint32_t>& v, uint32_t id) {
 }  // namespace
 
 Tick PianoRollView::snap() const {
+  if (step_mode_) return kStepGrids[step_grid_].ticks;
   return kSnaps[snap_index_].ticks ? kSnaps[snap_index_].ticks : app_.project().bar_ticks();
 }
 
@@ -69,8 +84,8 @@ PianoRollView::Layout PianoRollView::layout() const {
   Layout l;
   const Track& tr = app_.project().tracks[size_t(app_.track())];
   const bool kit = tr.instrument == InstrumentType::Sampler && tr.sampler.mode == SamplerMode::Kit;
-  const int ruler_h = int(app_.u(22)), keys_w = int(app_.u(kit ? 92 : 52));
-  const int lane_h = lane_ >= 0 ? int(app_.u(70)) : 0;
+  const int ruler_h = int(app_.u(step_mode_ ? 25 : 22)), keys_w = int(app_.u(kit ? 92 : step_mode_ ? 64 : 52));
+  const int lane_h = step_mode_ ? int(app_.u(50)) : lane_ >= 0 ? int(app_.u(70)) : 0;
   l.ruler = Rect{c.x + keys_w, c.y, c.w - keys_w, ruler_h};
   l.keys = Rect{c.x, c.y + ruler_h, keys_w, c.h - ruler_h - lane_h};
   l.grid = Rect{c.x + keys_w, c.y + ruler_h, c.w - keys_w, c.h - ruler_h - lane_h};
@@ -78,8 +93,8 @@ PianoRollView::Layout PianoRollView::layout() const {
     l.lane = Rect{l.grid.x, l.grid.bottom(), l.grid.w, lane_h};
     l.lane_label = Rect{c.x, l.grid.bottom(), keys_w, lane_h};
   }
-  l.row_h = int(app_.u(kit ? 16 : 13));  // a kit's rows are taller, for its names
-  l.cell_w = int(app_.u(22));
+  l.row_h = int(app_.u(step_mode_ ? 22 : kit ? 16 : 13));  // a kit's rows are taller, for its names
+  l.cell_w = step_mode_ ? std::max(int(app_.u(24)), l.grid.w / 16) : int(app_.u(22));
   return l;
 }
 
@@ -141,6 +156,7 @@ int PianoRollView::shifted_pitch(int pitch, int rows, bool octave) const {
 const Note* PianoRollView::note_under_cursor() const {
   const Clip* clip = app_.open_clip();
   if (!clip) return nullptr;
+  if (step_mode_) return step_note(*clip);
   // Any note overlapping the cursor's grid cell (notes nudged off the grid still count), preferring
   // the one that starts latest within or before the cell.
   const Tick cell_end = cursor_ + snap();
@@ -154,6 +170,10 @@ const Note* PianoRollView::note_under_cursor() const {
 std::vector<uint32_t> PianoRollView::targets() {
   const Clip* clip = app_.open_clip();
   if (!clip) return {};
+  if (step_mode_) {
+    if (const Note* n = step_note(*clip)) return {n->id};
+    return {};
+  }
   std::vector<uint32_t> sel;
   for (uint32_t id : selection_)
     if (clip->find(id)) sel.push_back(id);
@@ -182,6 +202,7 @@ void PianoRollView::keep_cursor_visible(const Layout& l) {
 }
 
 void PianoRollView::set_lane_focus(bool on) {
+  if (step_mode_) return;  // the Step inspector edits the trigger, not an automation lane
   if (on && lane_ < 0) lane_ = 0;  // show the velocity lane if none is shown
   lane_focus_ = on;
   app_.invalidate(app_.content_rect());
@@ -370,6 +391,8 @@ void PianoRollView::open_settings() {
                       [change_all](int step, bool coarse) {
                         change_all([&](Note& n) { n.probability = uint8_t(std::max(0, std::min(100, n.probability + step * (coarse ? 10 : 1)))); });
                       }});
+    fields.push_back({"Enabled", [first] { const Note* n = first(); return std::string(n && n->enabled ? "On" : "Off"); },
+                      [change_all](int step, bool) { change_all([&](Note& n) { n.enabled = step > 0; }); }});
     fields.push_back({"Glide", [first] { const Note* n = first(); return std::string(n && n->glide ? "On" : "Off"); },
                       [change_all](int, bool) { change_all([](Note& n) { n.glide = !n.glide; }); }});
     // Start and length: an eighth of the grid per step (off the grid), with R a whole grid step.
@@ -409,8 +432,11 @@ void PianoRollView::open_settings() {
                       }});
     // Parameter locks: this note's own value for a setting ("-" when it follows the track).
     const int track = app.track();
-    for (ParamId pid : automatable_params(app.project().tracks[size_t(track)].instrument)) {
-      if (pid >= 100) continue;  // mixer and effect settings aren't per note
+    const Track& tr = app.project().tracks[size_t(track)];
+    // MIDI CC A/B keep the original Piano Roll's explicit external-controller behavior.
+    const auto lock_params = tr.instrument == InstrumentType::MidiOut
+        ? std::vector<ParamId>{kParamMidiCcA, kParamMidiCcB} : lockable_params(tr);
+    for (ParamId pid : lock_params) {
       fields.push_back({"Lock: " + param_name(app.project().tracks[size_t(track)], pid),
                         [first, pid, &app, track] {
                           const Note* n = first();
@@ -471,6 +497,8 @@ void PianoRollView::open_clip_settings() {
                           (int64_t(c->loopLengthTicks()) + int64_t(step) * unit) / unit, 1, INT32_MAX / unit);
                       app.history().set_clip_loop_length(cid, Tick(steps * unit));
                     }});
+  fields.push_back({"Editor mode", [this] { return std::string(step_mode_ ? "Step Sequencer" : "Piano Roll"); },
+                    nullptr, [this] { app_.close_inspector(); set_step_mode(!step_mode_); }});
   // The loop made as long as the arrangement plays this clip where it was opened from: after
   // shrinking a clip there, or to stop one repeating.
   if (app.open_placement())
@@ -493,7 +521,10 @@ void PianoRollView::open_clip_settings() {
                         if (!pl || !c || c->length == pl->offset + pl->length) return;
                         app.history().set_clip_loop_length(cid, pl->offset + pl->length);
                       }});
-  fields.push_back({"Grid", [this] { return std::string(kSnaps[snap_index_].name); },
+  if (step_mode_)
+    fields.push_back({"Step division", [this] { return std::string(kStepGrids[step_grid_].name); },
+                      [this](int dir, bool) { step_division(dir); }});
+  else fields.push_back({"Grid", [this] { return std::string(kSnaps[snap_index_].name); },
                     [this](int step, bool) {
                       snap_index_ = std::max(0, std::min(kNumSnaps - 1, snap_index_ + step));
                       cursor_ = cursor_ / snap() * snap();
@@ -512,7 +543,7 @@ void PianoRollView::open_clip_settings() {
                       rebuild_rows();
                       keep_cursor_visible(layout());
                     }});
-  fields.push_back({"Lane", [this] { return lane_ < 0 ? std::string("Off") : lane_name(); },
+  if (!step_mode_) fields.push_back({"Lane", [this] { return lane_ < 0 ? std::string("Off") : lane_name(); },
                     [this, &app](int step, bool) {
                       // Off, Velocity, then each automatable setting.
                       std::vector<int> options = {-1, 0};
@@ -532,11 +563,11 @@ void PianoRollView::open_clip_settings() {
                         app.close_inspector();
                         paste();
                       }});
-  fields.push_back({"Select all", [] { return std::string("press A (or Y + A)"); }, nullptr, [this, &app] {
+  if (!step_mode_) fields.push_back({"Select all", [] { return std::string("press A (or Y + A)"); }, nullptr, [this, &app] {
                       app.close_inspector();
                       select_all();
                     }});
-  fields.push_back({"Snap all notes to grid", [] { return std::string("press A"); }, nullptr,
+  if (!step_mode_) fields.push_back({"Snap all notes to grid", [] { return std::string("press A"); }, nullptr,
                     [this, &app, cid] {
                       const Clip* c = app.project().find_clip(cid);
                       if (!c) return;
@@ -546,7 +577,7 @@ void PianoRollView::open_clip_settings() {
                       app.history().change_clip(copy);
                       app.message("Snapped to the grid");
                     }});
-  fields.push_back({"Remove automation lane", [this] {
+  if (!step_mode_) fields.push_back({"Remove automation lane", [this] {
                       return lane_ > 0 ? lane_name() : std::string("Select automation");
                     }, nullptr, [this, &app, cid] {
                       const Clip* source = app.project().find_clip(cid);
@@ -559,7 +590,7 @@ void PianoRollView::open_clip_settings() {
                       app.message("Automation lane removed");
                     }});
   if (app.session_roll())
-    fields.push_back({"Back to Session", {}, nullptr, [&app] { app.show(App::View::Session); }});
+    fields.push_back({"Back to Session", [] { return std::string("press A"); }, nullptr, [&app] { app.show(App::View::Session); }});
   else
     fields.push_back({"Main menu", [] { return std::string("press A"); }, nullptr, [&app] { app.open_main_menu(); }});
   app.open_inspector(app.session_roll() ? "Session clip" : "Clip", std::move(fields));
@@ -576,6 +607,7 @@ void PianoRollView::handle_input() {
   // A new clip (or a different one) resets the cursor and selection.
   if (clip && clip->id != shown_clip_) {
     shown_clip_ = clip->id;
+    step_focus_ = 0;
     selection_.clear();
     cursor_ = scroll_ = 0;
     if (!clip->notes.empty()) cursor_pitch_ = clip->notes.front().pitch;
@@ -586,6 +618,16 @@ void PianoRollView::handle_input() {
   if (clip && cursor_ >= clip->loopLengthTicks()) {
     cursor_ = std::max<Tick>(0, (clip->loopLengthTicks() - 1) / snap() * snap());
     keep_cursor_visible(l);
+  }
+
+  // L+X stays inside the existing tab. R+X is reserved for the shared Clip Clipboard.
+  if (clip && in.held(kL) && !in.held(kR) && in.pressed(kX)) {
+    set_step_mode(!step_mode_);
+    return;
+  }
+  if (step_mode_ && clip) {
+    step_input(l, *clip);
+    return;
   }
 
   // L/R held with the d-pad: the grid and paging.
@@ -788,6 +830,224 @@ void PianoRollView::handle_input() {
   }
 }
 
+const Note* PianoRollView::step_note(const Clip& clip) const {
+  const Tick grid = snap();
+  const Note* best = nullptr;
+  const Tick first = std::max<Tick>(0, cursor_ - grid / 2);
+  auto it = std::lower_bound(clip.notes.begin(), clip.notes.end(), first,
+                             [](const Note& n, Tick t) { return n.start < t; });
+  for (; it != clip.notes.end() && it->start < clip.length; ++it) {
+    const Note& n = *it;
+    const Tick at = step_at(n.start, grid, clip.length);
+    if (at > cursor_) break;  // canonical notes are ordered by onset
+    if (at != cursor_ || n.pitch != cursor_pitch_) continue;
+    if (n.id == step_focus_) return &n;
+    const Tick distance = std::abs(n.start - cursor_);
+    if (!best || distance < std::abs(best->start - cursor_) ||
+        (distance == std::abs(best->start - cursor_) && n.id < best->id)) best = &n;
+  }
+  return best;
+}
+
+std::vector<uint32_t> PianoRollView::step_hits(const Clip& clip) const {
+  std::vector<uint32_t> ids;
+  const Tick grid = snap(), first = std::max<Tick>(0, cursor_ - grid / 2);
+  auto it = std::lower_bound(clip.notes.begin(), clip.notes.end(), first,
+                             [](const Note& n, Tick t) { return n.start < t; });
+  for (; it != clip.notes.end() && it->start < clip.length; ++it) {
+    const Note& n = *it;
+    const Tick at = step_at(n.start, grid, clip.length);
+    if (at > cursor_) break;
+    if (at == cursor_ && n.pitch == cursor_pitch_) ids.push_back(n.id);
+  }
+  return ids;
+}
+
+void PianoRollView::cycle_step_hit(int delta) {
+  const Clip* clip = app_.open_clip();
+  if (!clip) return;
+  const Note* n = step_note(*clip);
+  if (!n) return;
+  const auto hits = step_hits(*clip);
+  const int count = int(hits.size());
+  if (count < 2) return;
+  const int i = int(std::find(hits.begin(), hits.end(), n->id) - hits.begin());
+  step_focus_ = hits[size_t((i + delta + count) % count)];
+  app_.invalidate(app_.content_rect());
+}
+
+void PianoRollView::set_step_mode(bool on) {
+  const Clip* clip = app_.open_clip();
+  if (!clip || on == step_mode_) return;
+  const Note* n = note_under_cursor();  // in the old view's coordinate system
+  if (n && (n->start < 0 || n->start >= clip->length)) n = nullptr;
+  const Tick at = n ? n->start : cursor_;
+  const uint32_t id = n ? n->id : 0;
+  finish_edit();
+  step_mode_ = on;
+  lane_focus_ = false;
+  step_focus_ = id;
+  cursor_ = on ? step_at(at, snap(), clip->length) : at / snap() * snap();
+  scroll_ = scroll_ / snap() * snap();
+  last_playhead_x_ = -1;
+  rebuild_rows();
+  keep_cursor_visible(layout());
+  app_.message(on ? "Step Sequencer" : "Piano Roll");
+  app_.invalidate_all();  // the hint bar changes as well as the editor
+}
+
+void PianoRollView::step_division(int delta) {
+  const Clip* clip = app_.open_clip();
+  const int next = std::clamp(step_grid_ + delta, 0, kNumStepGrids - 1);
+  if (!clip || next == step_grid_) return;
+  const Note* n = step_note(*clip);
+  const Tick at = n ? n->start : cursor_;
+  step_focus_ = n ? n->id : 0;
+  step_grid_ = next;
+  cursor_ = step_at(at, snap(), clip->length);
+  scroll_ = scroll_ / snap() * snap();
+  keep_cursor_visible(layout());
+  app_.invalidate(app_.content_rect());
+}
+
+void PianoRollView::toggle_step() {
+  const Clip* clip = app_.open_clip();
+  if (!clip || cursor_ < 0 || cursor_ >= clip->length) return;
+  if (const Note* n = step_note(*clip)) {
+    Note edit = *n;
+    edit.enabled = !edit.enabled;  // keep locks, probability, exact onset, length and identity
+    if (app_.history().change_note(clip->id, edit)) step_focus_ = edit.id;
+  } else {
+    Note fresh;
+    fresh.start = cursor_;
+    fresh.pitch = uint8_t(cursor_pitch_);
+    fresh.length = std::min(snap(), clip->length - cursor_);
+    step_focus_ = app_.history().add_note(clip->id, fresh);
+  }
+  app_.invalidate(app_.content_rect());
+}
+
+void PianoRollView::step_input(const Layout& l, const Clip& clip) {
+  const InputTracker& in = app_.input();
+  const int dx = in.pressed_or_repeat(kRight) ? 1 : in.pressed_or_repeat(kLeft) ? -1 : 0;
+  const int dy = in.pressed_or_repeat(kUp) ? 1 : in.pressed_or_repeat(kDown) ? -1 : 0;
+  const bool shoulder = in.held(kL) || in.held(kR);
+  if (dx && shoulder) step_division(dx);
+  else if (dx) {
+    const int64_t last = std::max<Tick>(0, clip.length - 1) / snap() * snap();
+    cursor_ = Tick(std::clamp<int64_t>(int64_t(cursor_) + dx * snap(), 0, last));
+    step_focus_ = 0;
+  }
+  if (dy) {
+    cursor_pitch_ = shifted_pitch(cursor_pitch_, dy * (shoulder ? std::max(1, l.grid.h / l.row_h - 2) : 1), false);
+    step_focus_ = 0;
+  }
+  if (dx || dy) keep_cursor_visible(l);
+  if (!shoulder && in.pressed(kA)) toggle_step();
+  if (!shoulder && in.pressed(kB)) {
+    if (const Note* n = step_note(clip)) app_.history().remove_note(clip.id, n->id);
+    step_focus_ = 0;
+  }
+  if (!shoulder && in.pressed(kY)) cycle_step_hit(1);  // flam/ratchet, same pitch and displayed cell
+  if (!shoulder && in.pressed(kX)) open_step_settings();
+  if (dx || dy || in.pressed(~0u)) app_.invalidate(app_.content_rect());
+}
+
+void PianoRollView::open_step_settings() {
+  const Clip* clip = app_.open_clip();
+  if (!clip) return;
+  const ClipId cid = clip->id;
+  auto get = [this, cid]() -> const Note* {
+    const Clip* c = app_.open_clip();
+    return c && c->id == cid ? step_note(*c) : nullptr;
+  };
+  auto edit = [this, cid, get](const std::function<void(Note&, const Clip&)>& f) {
+    const Note* hit = get();
+    if (!hit) return;
+    Note n = *hit;
+    f(n, *app_.open_clip());
+    if (app_.history().change_note(cid, n)) step_focus_ = n.id;
+  };
+  std::vector<InspectorField> fields;
+  fields.push_back({"Step division", [this] { return std::string(kStepGrids[step_grid_].name); },
+                    [this](int dir, bool) { step_division(dir); }});
+  fields.push_back({"Trigger", [get] {
+                      const Note* n = get();
+                      return std::string(!n ? "Empty" : n->enabled ? "On" : "Off");
+                    }, [this, get](int dir, bool) {
+                      const Note* n = get();
+                      if ((dir > 0) != (n && n->enabled)) toggle_step();
+                    }, [this] { toggle_step(); }});
+  const Track& tr = app_.project().tracks[size_t(app_.track())];
+  const auto options = lockable_params(tr);
+  if (!options.empty()) {
+    if (std::find(options.begin(), options.end(), step_param_) == options.end()) step_param_ = options.front();
+    // One compact picker, not a separate panel for every parameter. A toggles just this lock;
+    // left/right adds or adjusts it. New locks start from the underlying lane at the real onset.
+    fields.push_back({"P-Lock target", [this, get] {
+      const Note* n = get();
+      return param_name(app_.project().tracks[size_t(app_.track())], step_param_) + (n && n->lock(step_param_) ? " *" : "");
+    }, [this, options](int dir, bool) {
+      const int i = int(std::find(options.begin(), options.end(), step_param_) - options.begin());
+      const int count = int(options.size());
+      step_param_ = options[size_t((i + dir + count) % count)];
+    }});
+    auto lock = [this, edit](int dir, bool coarse, bool toggle) {
+      edit([&](Note& n, const Clip& c) {
+        const ParamId id = step_param_;
+        const ParamLock* l = n.lock(id);
+        if (toggle && l) { n.clear_lock(id); return; }
+        const Lane* lane = c.lane(id);
+        const int track = app_.track();
+        const float underlying = lane && !lane->points.empty() ? lane->value_at(n.start) : app_.project().track_param(track, id);
+        float value = l ? l->value : underlying;
+        if (!toggle) value = step_track_param(app_.project().tracks[size_t(track)], id, value, dir, coarse, 0.01f);
+        if (!n.set_lock(id, value)) app_.message("Lock slots full: remove a lock first");
+      });
+    };
+    fields.push_back({"P-Lock value", [this, get] {
+      const Note* n = get();
+      if (!n) return std::string("No trigger");
+      const ParamLock* l = n->lock(step_param_);
+      return l ? format_track_param(app_.project().tracks[size_t(app_.track())], step_param_, l->value) : std::string("Unlocked");
+    }, [lock](int dir, bool coarse) { lock(dir, coarse, false); }, [lock] { lock(0, false, true); }});
+  }
+  fields.push_back({"Velocity", [get] { const Note* n = get(); return n ? std::to_string(n->velocity) : "-"; },
+                    [edit](int dir, bool coarse) { edit([&](Note& n, const Clip&) {
+                      n.velocity = uint8_t(std::clamp(int(n.velocity) + dir * (coarse ? 10 : 1), 1, 127));
+                    }); }});
+  fields.push_back({"Micro-timing", [this, get] { const Note* n = get(); return n ? signed_ticks(n->start - cursor_) : "-"; },
+                    [this, edit](int dir, bool coarse) { edit([&](Note& n, const Clip& c) {
+                      const Tick g = snap(), last = (c.length - 1) / g * g;
+                      const Tick lo = std::max<Tick>(0, cursor_ - g / 2);
+                      // Timing moves the onset, not the gate. A late last step may ring past the
+                      // loop, like any other existing long note; never move the loop or shorten it.
+                      const Tick hi = std::min<Tick>(INT32_MAX - n.length,
+                          cursor_ == last ? c.length - 1 : cursor_ + (g - 1) / 2);
+                      if (lo <= hi)
+                        n.start = Tick(std::clamp<int64_t>(int64_t(n.start) + dir * (coarse ? std::max(1, g / 8) : 1), lo, hi));
+                    }); }});
+  fields.push_back({"Gate / length", [get] { const Note* n = get(); return n ? std::to_string(n->length) + " t" : "-"; },
+                    [this, edit](int dir, bool coarse) { edit([&](Note& n, const Clip& c) {
+                      n.length = Tick(std::clamp<int64_t>(int64_t(n.length) + dir * (coarse ? snap() : std::max(1, snap() / 16)),
+                                                          1, c.length - n.start));
+                    }); }});
+  fields.push_back({"Probability", [get] { const Note* n = get(); return n ? std::to_string(n->probability) + "%" : "-"; },
+                    [edit](int dir, bool coarse) { edit([&](Note& n, const Clip&) {
+                      n.probability = uint8_t(std::clamp(int(n.probability) + dir * (coarse ? 10 : 1), 0, 100));
+                    }); }});
+  fields.push_back({"Hit in cell", [this, get] {
+    const Note* n = get();
+    if (!n) return std::string("-");
+    const auto hits = step_hits(*app_.open_clip());
+    const int i = int(std::find(hits.begin(), hits.end(), n->id) - hits.begin());
+    return std::to_string(i + 1) + " / " + std::to_string(hits.size());
+  }, [this](int dir, bool) { cycle_step_hit(dir); }});
+  app_.open_inspector("Step / " + note_name(cursor_pitch_), std::move(fields),
+                      options.empty() ? "Instrument P-Locks are available on built-in synth and sampler tracks."
+                                      : "A on P-Lock value adds or clears that lock.");
+}
+
 void PianoRollView::tick() {
   const Layout l = layout();
   int x = -1;
@@ -811,6 +1071,10 @@ void PianoRollView::tick() {
 
 std::vector<Hint> PianoRollView::hints() const {
   const InputTracker& in = app_.input();
+  if (step_mode_ && app_.open_clip()) {
+    if (in.held(kL) || in.held(kR)) return {{"Left/Right", "division"}, {"Up/Down", "page"}, {"L+X", "piano roll"}};
+    return {{"A", "on/off"}, {"X", "step / locks"}, {"Y", "next hit"}, {"L+X", "piano roll"}};
+  }
   if (lane_focus_ && lane_ >= 0)
     return {{"Left/Right", "move"}, {"Up/Down", lane_ == 0 ? "velocity" : "value"}, {"B", lane_ == 0 ? "reset" : "remove point"},
             {"Select+Up", "notes"}};
@@ -819,9 +1083,9 @@ std::vector<Hint> PianoRollView::hints() const {
   if (in.held(kY)) return {{"D-pad", "select area"}, {"A", "select all"}, {"release", "toggle note"}};
   if (in.held(kL) || in.held(kR)) return {{"Left/Right", "grid"}, {"Up/Down", "page"}, {"Start", "from cursor"}};
   if (!app_.open_clip()) return {{"A", "new clip"}, {"L2", app_.session_roll() ? "Session" : "arrange"}};
-  if (app_.session_roll()) return {{"A", "add"}, {"B", "delete"}, {"X", "note / clip"},
+  if (app_.session_roll()) return {{"A", "add"}, {"B", "delete"}, {"X", "note / clip"}, {"L+X", "steps"},
                                   {"Start", "play clip"}, {"L2", "Session"}};
-  return {{"A", "add"}, {"B", "delete"}, {"Y", "select"}, {"X", "note/clip"}, {"Start", "play"}};
+  return {{"A", "add"}, {"B", "delete"}, {"Y", "select"}, {"X", "note/clip"}, {"L+X", "steps"}};
 }
 
 void PianoRollView::draw(Canvas& c) {
@@ -854,7 +1118,7 @@ void PianoRollView::draw(Canvas& c) {
   c.fill(Rect{content.x, content.y, l.keys.w, l.ruler.h}, th.panel);
   c.fill(l.ruler, th.header);
   const int rbase = small.baseline_in(l.ruler.y, l.ruler.h);
-  c.text(small, content.x + app_.u(8), rbase, kSnaps[snap_index_].name, th.text_secondary);
+  c.text(small, content.x + app_.u(8), rbase, step_mode_ ? "STEPS" : kSnaps[snap_index_].name, th.text_secondary);
   const Tick right_tick = scroll_ + Tick(int64_t(l.grid.w) * s / l.cell_w) + s;
   const Tick bar = p.bar_ticks(), beat = p.beat_ticks();
   for (Tick t = scroll_ / beat * beat; t < right_tick; t += beat) {
@@ -914,7 +1178,7 @@ void PianoRollView::draw(Canvas& c) {
 
   // Ghost notes: other tracks playing at the same time, faintly. (Not on kits: their rows are
   // sounds, not pitches.)
-  if (open_pl && !kit_track(p.tracks[size_t(app_.track())])) {
+  if (!step_mode_ && open_pl && !kit_track(p.tracks[size_t(app_.track())])) {
     const Tick song0 = open_pl->start - open_pl->offset;  // song time of clip time 0
     for (int t = 0; t < int(p.tracks.size()); ++t) {
       if (t == app_.track()) continue;
@@ -936,7 +1200,7 @@ void PianoRollView::draw(Canvas& c) {
   }
 
   // Selection rectangle while Y is held.
-  if ((app_.input().held(kY) && y_used_) || area_) {
+  if (!step_mode_ && ((app_.input().held(kY) && y_used_) || area_)) {
     const Tick t0 = std::min(y_anchor_tick_, cursor_), t1 = std::max(y_anchor_tick_, cursor_) + s;
     const int r0 = std::min(row_of(y_anchor_pitch_), row_of(cursor_pitch_)) - top_row_;
     const int r1 = std::max(row_of(y_anchor_pitch_), row_of(cursor_pitch_)) - top_row_;
@@ -946,12 +1210,15 @@ void PianoRollView::draw(Canvas& c) {
 
   // Notes: the track's colour, paler for quieter notes, outlined in its deep shade on paper.
   // Selected notes are solid in the deep shade (pale in the dark).
-  for (const Note& n : clip->notes) {
+  if (step_mode_) draw_step_pads(c, l, *clip);
+  else for (const Note& n : clip->notes) {
     Rect r = note_rect(n.start, n.length, n.pitch);
     if (r.empty() || r.right() < l.grid.x || r.x > l.grid.right()) continue;
     const bool sel = contains(selection_, n.id);
     const Color fill = col.mix(th.tint_base, (127 - n.velocity) * 150 / 127);  // quieter: paler
-    if (sel) {
+    if (!n.enabled) {
+      c.stroke_rect(r, sel ? 2 * line : line, sel ? deep : th.text_secondary);
+    } else if (sel) {
       c.fill(r, deep);
     } else {
       c.fill(r, fill);
@@ -977,7 +1244,7 @@ void PianoRollView::draw(Canvas& c) {
       c.text(kf, l.keys.x + app_.u(8), kf.baseline_in(y, l.row_h - line), name.c_str(), th.text, sp);
       c.fill(Rect{l.keys.x, y + l.row_h - line, l.keys.w, line}, th.grid_beat);
     }
-  } else if (!fold_) {
+  } else if (!fold_ && !step_mode_) {
     draw_piano_keys(c, PianoKeysLayout{l.keys, rows_[size_t(top_row_)], visible_rows, l.row_h, app_.scale_value()}, th);
   } else {
     c.fill(l.keys, th.name_column);
@@ -1009,14 +1276,125 @@ void PianoRollView::draw(Canvas& c) {
     }
   }
 
-  if (!l.lane.empty()) draw_lane(c, l, *clip);
+  if (step_mode_) draw_step_status(c, l, *clip);
+  else if (!l.lane.empty()) draw_lane(c, l, *clip);
 
   // Playhead: an ink line with a marker in the ruler.
   if (last_playhead_x_ >= 0) {
-    c.fill(Rect{last_playhead_x_, l.ruler.y + int(app_.u(2)), line, l.ruler.h + l.grid.h + l.lane.h - int(app_.u(2))},
+    c.fill(Rect{last_playhead_x_, l.ruler.y + int(app_.u(2)), line, l.ruler.h + l.grid.h + (step_mode_ ? 0 : l.lane.h) - int(app_.u(2))},
            th.playhead_line);
     draw_marker(c, last_playhead_x_, l.ruler.y + int(app_.u(15)), int(app_.u(5)), th.playhead_line);
   }
+}
+
+void PianoRollView::draw_step_pads(Canvas& c, const Layout& l, const Clip& clip) {
+  const Theme& th = app_.theme();
+  const Tick g = snap();
+  const int cols = (l.grid.w + l.cell_w - 1) / l.cell_w;
+  const int rows = (l.grid.h + l.row_h - 1) / l.row_h;
+  if (rows < 1 || cols < 1) return;
+  // A small, temporary viewport projection, not a song model. Do not draw a held note as
+  // enabled on every subsequent step. Multiple onsets in the same cell remain independently editable.
+  struct Pad { const Note* note = nullptr; unsigned count = 0; };
+  std::vector<Pad> pads(size_t(rows) * size_t(cols));
+  int visible[128];
+  std::fill(visible, visible + 128, -1);
+  for (int i = 0; i < rows && top_row_ + i < int(rows_.size()); ++i) visible[rows_[size_t(top_row_ + i)]] = i;
+  const Tick first = std::max<Tick>(0, scroll_ - g / 2);
+  auto it = std::lower_bound(clip.notes.begin(), clip.notes.end(), first, [](const Note& n, Tick t) { return n.start < t; });
+  for (; it != clip.notes.end(); ++it) {
+    const Note& n = *it;
+    if (n.start >= clip.length) break;  // shortening a loop hides later notes without deleting them
+    const Tick at = step_at(n.start, g, clip.length);
+    if (at < scroll_) continue;
+    const int col = (at - scroll_) / g;
+    if (col >= cols) break;
+    if (n.pitch >= 128 || visible[n.pitch] < 0) continue;
+    Pad& pad = pads[size_t(visible[n.pitch]) * cols + size_t(col)];
+    ++pad.count;
+    const Note* p = pad.note;
+    if (!p || n.id == step_focus_ || (p->id != step_focus_ &&
+        (std::abs(n.start - at) < std::abs(p->start - at) ||
+         (std::abs(n.start - at) == std::abs(p->start - at) && n.id < p->id)))) pad.note = &n;
+  }
+  const Rect saved = c.clip();
+  c.set_clip(saved.intersect(l.grid));
+  const int colour = int(app_.project().tracks[size_t(app_.track())].colour);
+  const Color ink = th.track_ink(colour), fill = th.track_fill(colour);
+  const int line = std::max(1, int(app_.u(1))), gap = std::max(2, int(app_.u(2)));
+  const Font& f = Font::get(FontFace::CondensedBold, app_.u(11));
+  for (int row = 0; row < rows; ++row) for (int col = 0; col < cols; ++col) {
+    const Pad& pad = pads[size_t(row) * cols + size_t(col)];
+    if (!pad.note) continue;
+    const Note& n = *pad.note;
+    Rect r{l.grid.x + col * l.cell_w + gap, l.grid.y + row * l.row_h + gap,
+           l.cell_w - 2 * gap, l.row_h - 2 * gap};
+    const Color edge = n.enabled ? ink : th.text_secondary;
+    if (n.enabled) {
+      c.fill(r, fill);
+      // The velocity bar remains legible in dark and light themes.
+      const int w = std::max(line, (r.w - 2 * line) * n.velocity / 127);
+      c.fill(Rect{r.x + line, r.bottom() - 3 * line, w, 2 * line}, ink);
+    } else c.hline(r.x + r.w / 3, r.right() - r.w / 3, r.y + r.h / 2, edge);
+    c.stroke_rect(r, line, edge);
+    const int y = f.baseline_in(r.y, r.h);
+    if (n.num_locks) c.text(f, r.x + app_.u(3), y, "L", edge);
+    if (pad.count > 1) {
+      const std::string count = std::to_string(pad.count);
+      c.text(f, r.right() - f.measure(count.c_str()) - app_.u(2), y, count.c_str(), edge);
+    }
+  }
+  c.set_clip(saved);
+}
+
+void PianoRollView::draw_step_status(Canvas& c, const Layout& l, const Clip& clip) {
+  const Theme& th = app_.theme();
+  const int x = l.keys.x, y = l.lane.y, w = l.keys.w + l.lane.w, h = l.lane.h, line = std::max(1, int(app_.u(1)));
+  const Font& title = Font::get(FontFace::CondensedBold, app_.u(15));
+  const Font& detail = Font::get(FontFace::CondensedSemiBold, app_.u(13));
+  const Note* n = step_note(clip);
+  const std::string heading = std::string("STEP  ") + std::to_string(cursor_ / snap() + 1) + "     " +
+      kStepGrids[step_grid_].name + "     " + note_name(cursor_pitch_) + "     " +
+      (!n ? "Empty" : n->enabled ? "On" : "Off");
+  const std::string detail_text = !n ? "A: add a trigger     X: step settings" :
+      "Vel " + std::to_string(n->velocity) + "    Micro " + signed_ticks(n->start - cursor_) +
+      "    Gate " + std::to_string(n->length) + " t    Chance " + std::to_string(n->probability) + "%" +
+      "    Locks " + std::to_string(n->num_locks) + "/" + std::to_string(kMaxLocksPerNote);
+  c.fill(Rect{x, y, w, h}, th.panel);
+  c.fill(Rect{x, y, w, line}, th.grid_bar);
+  c.text(title, x + app_.u(8), title.baseline_in(y + line, h / 2), heading.c_str(), th.text);
+  c.text(detail, x + app_.u(8), detail.baseline_in(y + h / 2, h / 2), detail_text.c_str(), th.text_secondary);
+}
+
+void PianoRollView::step_pointer(const Layout& l, const Gesture& g, const Clip& clip) {
+  const Rect area = app_.content_rect();
+  if (!area.contains(g.x, g.y)) return;
+  if (g.kind == Gesture::Wheel || g.kind == Gesture::Pan) {
+    if (g.kind == Gesture::Pan) scroll_by(l, -float(g.dy) / l.row_h, -float(g.dx) / l.cell_w);
+    else if (g.shift) scroll_by(l, 0, -g.wheel_y * 2);
+    else scroll_by(l, -g.wheel_y * 3, g.wheel_x * 2);
+    return;
+  }
+  // No action on button-down: a two-finger pan or a long press never adds a phantom trigger.
+  if (g.kind != Gesture::Tap && g.kind != Gesture::LongPress) return;
+  if (l.lane.contains(g.x, g.y) || l.lane_label.contains(g.x, g.y)) { open_step_settings(); return; }
+  if (!l.ruler.contains(g.x, g.y) && g.y < l.grid.y) { set_step_mode(false); return; }
+  if (l.grid.contains(g.x, g.y) || l.ruler.contains(g.x, g.y)) {
+    const Tick at = tick_at(l, g.x) / snap() * snap();
+    if (at < 0 || at >= clip.length) return;
+    cursor_ = at;
+  }
+  const bool on_grid = l.grid.contains(g.x, g.y);
+  if (on_grid || l.keys.contains(g.x, g.y)) {
+    const int row = row_at(l, g.y);
+    if (row < 0) return;
+    cursor_pitch_ = rows_[size_t(row)];
+  }
+  if (on_grid) {
+    if (g.kind == Gesture::LongPress || g.button == 2) open_step_settings();
+    else if (!g.shift) toggle_step();
+  }
+  app_.invalidate(area);
 }
 
 void PianoRollView::draw_lane(Canvas& c, const Layout& l, const Clip& clip) {
@@ -1266,6 +1644,10 @@ void PianoRollView::pointer(const Gesture& g) {
   };
   Clip* clip = app_.open_clip();
 
+  if (step_mode_ && clip) {
+    step_pointer(l, g, *clip);
+    return;
+  }
   switch (g.kind) {
     case Gesture::Press: {
       pressed_empty_ = pressed_lane_ = false;

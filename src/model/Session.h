@@ -1,4 +1,4 @@
-// Workspace-only identities and bindings. ProjectFile never owns Session state.
+// Epochs and live identities stay in memory; files store Clip IDs in the order of their tracks.
 #pragma once
 
 #include <array>
@@ -21,9 +21,16 @@ struct SessionSlot {
   bool operator==(const SessionSlot& other) const { return clip == other.clip && stop == other.stop; }
 };
 
+// File-only coordinates are resolved once on load, never reused to address a live track.
+struct SessionFileLayout {
+  static constexpr int kRows = 8;
+  bool present = false;
+  std::array<std::array<SessionSlot, kRows>, kMaxTracks> tracks{};
+};
+
 struct SessionGrid {
   static constexpr int kColumns = 8;
-  static constexpr int kScenes = 8;
+  static constexpr int kScenes = SessionFileLayout::kRows;
   struct Column {
     uint64_t track = 0;
     uint64_t reset = 0;
@@ -40,6 +47,8 @@ struct SessionGrid {
   void refresh(Project& project, int playable_tracks);
   void replace_scene(int row);
   void seed(const Project& project);
+  SessionFileLayout file_layout(const Project& project) const;
+  void restore_layout(const Project& project, const SessionFileLayout& saved);
   bool set_stop(const Project& project, int scene, int column);
   bool bind(const Project& project, int scene, int column, uint32_t clip);
   bool uses_clip(ClipId clip) const;

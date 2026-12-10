@@ -152,18 +152,74 @@ bool SessionGrid::set_stop(const Project& project, int scene, int column) {
   return track_index(project, column) >= 0 && set_slot(slot_key(scene, column), {0, true});
 }
 
+namespace {
+// Legacy songs have no slot chunk: their first distinct playable placements seed each column.
+std::array<SessionSlot, SessionGrid::kScenes> seeded(const Project& project, const Track& track) {
+  std::array<SessionSlot, SessionGrid::kScenes> values{};
+  int row = 0;
+  for (const auto& pl : track.arrangement) {
+    if (pl.length <= 0 || !pl.clip_id ||
+        std::find_if(values.begin(), values.begin() + row, [&](const SessionSlot& slot) {
+          return slot.clip == pl.clip_id;
+        }) != values.begin() + row) continue;
+    const Clip* cl = project.find_clip(pl.clip_id);
+    if (!cl || cl->loopLengthTicks() <= 0 || std::count_if(project.clips.begin(), project.clips.end(),
+        [&](const Clip& c) { return c.id == pl.clip_id; }) != 1) continue;
+    values[row++].clip = pl.clip_id;
+    if (row == SessionGrid::kScenes) break;
+  }
+  return values;
+}
+}  // namespace
+
 void SessionGrid::seed(const Project& project) {
   for (int col = 0; col < kColumns; ++col) {
     const int track = track_index(project, col);
     if (track < 0) continue;
-    int row = 0;
-    for (const auto& placement : project.tracks[track].arrangement) {
-      if (placement.length <= 0 || !placement.clip_id || std::find(columns[col].clips.begin(), columns[col].clips.end(),
-                                         placement.clip_id) != columns[col].clips.end())
-        continue;
-      if (bind(project, row, col, placement.clip_id) && ++row == kScenes) break;
+    const auto values = seeded(project, project.tracks[track]);
+    for (int row = 0; row < kScenes; ++row) set_slot(slot_key(row, col), values[row]);
+  }
+}
+
+SessionFileLayout SessionGrid::file_layout(const Project& project) const {
+  SessionFileLayout saved;
+  for (size_t i = 0; i < project.tracks.size() && i < saved.tracks.size(); ++i) {
+    const Track& track = project.tracks[i];
+    const Column* c = find_column(track.session_id);
+    if (c && c->reset == track.session_reset) {
+      for (int row = 0; row < kScenes; ++row)
+        saved.tracks[i][row] = {c->clips[row], c->stops[row]};
+    }
+    const auto implicit = column_for_track(track.session_id) >= 0
+        ? seeded(project, track) : std::array<SessionSlot, kScenes>{};
+    if (saved.tracks[i] != implicit) saved.present = true;
+  }
+  // Keep unplaced library clips, even those not bound to a slot at the moment.
+  if (std::any_of(project.clips.begin(), project.clips.end(),
+                  [](const Clip& clip) { return clip.session_only; })) saved.present = true;
+  return saved;
+}
+
+void SessionGrid::restore_layout(const Project& project, const SessionFileLayout& saved) {
+  if (!saved.present) { seed(project); return; }
+  // install/refresh have already given this song fresh live identities. Track order is only
+  // consulted here; moves and undo after load still follow the runtime track IDs.
+  for (size_t i = 0; i < project.tracks.size() && i < saved.tracks.size(); ++i) {
+    const Track& track = project.tracks[i];
+    const int col = column_for_track(track.session_id);
+    if (!track.session_id) continue;
+    if (col < 0) {
+      if (std::none_of(saved.tracks[i].begin(), saved.tracks[i].end(),
+                       [](const SessionSlot& s) { return s.clip || s.stop; })) continue;
+      removed_tracks_.push_back(Column{track.session_id, track.session_reset});
+    }
+    Column& column = col >= 0 ? columns[col] : removed_tracks_.back();
+    for (int row = 0; row < kScenes; ++row) {
+      column.clips[row] = saved.tracks[i][row].clip;
+      column.stops[row] = saved.tracks[i][row].stop;
     }
   }
+  ++generation;
 }
 
 }  // namespace twill

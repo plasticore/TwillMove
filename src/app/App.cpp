@@ -58,18 +58,15 @@ bool App::start() {
   load_settings();
   if (int n = make_factory_sounds(p_)) p_.log("made %d factory sounds", n);
   std::vector<uint8_t> bytes;
+  SessionFileLayout saved;
   std::string error;
   bool loaded = p_.read_file(kAutosaveName, bytes) &&
-                load_project(bytes.data(), bytes.size(), project_, error) && !project_.tracks.empty();
+                load_project(bytes.data(), bytes.size(), project_, error, &saved) && !project_.tracks.empty();
   if (!loaded) {
     if (!error.empty()) p_.log("autosave not loaded: %s", error.c_str());
     project_ = make_demo_song();
   }
-  if (session_prototype_) {
-    session_grid_.install(project_);
-    session_grid_.refresh(project_, p_.max_tracks());
-    session_grid_.seed(project_);
-  }
+  install_song_grid(loaded ? saved : SessionFileLayout{});
   open_.assign(project_.tracks.size(), Placement{});
   validate_open_clips();
 
@@ -825,7 +822,7 @@ bool App::has_unsaved_changes() {
 #if TWILL_PLUGINS
   capture_plugin_states();
 #endif
-  return on_disk != save_project(project_);
+  return on_disk != song_bytes();
 }
 
 bool App::confirm_discard(const char* what) {
@@ -856,14 +853,31 @@ bool App::save_project_file() {
   capture_plugin_states();
 #endif
   const std::string path = std::string(kProjectsFolder) + "/" + file_safe(project_.name) + ".twill";
-  if (!p_.write_file(path.c_str(), save_project(project_))) {
+  if (!p_.write_file(path.c_str(), song_bytes())) {
     message("Couldn't save " + path);
     return false;
   }
   return true;
 }
 
-void App::replace_project(Project p) {
+std::vector<uint8_t> App::song_bytes() {
+  if (!session_prototype_ && !file_had_session_) return save_project(project_);
+  session_grid_.refresh(project_, p_.max_tracks());
+  auto layout = session_grid_.file_layout(project_);
+  layout.present |= file_had_session_;
+  return save_project(project_, &layout);
+}
+
+void App::install_song_grid(const SessionFileLayout& saved) {
+  file_had_session_ = saved.present;
+  if (session_prototype_ || file_had_session_ || session_grid_.epoch) session_grid_.install(project_);
+  if (session_prototype_ || file_had_session_) {
+    session_grid_.refresh(project_, p_.max_tracks());
+    session_grid_.restore_layout(project_, saved);
+  }
+}
+
+void App::replace_project(Project p, const SessionFileLayout& saved) {
   if (session_roll()) show(View::Session);
   release_midi_inputs(true);
   roll_->let_go();
@@ -873,11 +887,7 @@ void App::replace_project(Project p) {
 #endif
   project_ = std::move(p);
   clip_clipboard_.reset();
-  if (session_prototype_) {
-    session_grid_.install(project_);
-    session_grid_.refresh(project_, p_.max_tracks());
-    session_grid_.seed(project_);
-  }
+  install_song_grid(saved);
   history_.clear();
   open_.assign(project_.tracks.size(), Placement{});
   track_ = 0;
@@ -890,12 +900,13 @@ bool App::load_project_file(const std::string& name) {
   std::vector<uint8_t> bytes;
   const std::string path = std::string(kProjectsFolder) + "/" + name + ".twill";
   Project p;
+  SessionFileLayout saved;
   std::string error;
-  if (!p_.read_file(path.c_str(), bytes) || !load_project(bytes.data(), bytes.size(), p, error) || p.tracks.empty()) {
+  if (!p_.read_file(path.c_str(), bytes) || !load_project(bytes.data(), bytes.size(), p, error, &saved) || p.tracks.empty()) {
     message(error.empty() ? "Couldn't read " + path : "Couldn't load: " + error);
     return false;
   }
-  replace_project(std::move(p));
+  replace_project(std::move(p), saved);
   return true;
 }
 
@@ -1498,6 +1509,7 @@ void App::step_sound(int track, int step) {
 // --- Inspector ------------------------------------------------------------------------------
 
 void App::open_inspector(std::string title, std::vector<InspectorField> fields, std::string note) {
+  session_route_panel_ = false;
   inspector_title_ = std::move(title);
   inspector_note_ = std::move(note);
   inspector_fields_ = std::move(fields);
@@ -1516,6 +1528,7 @@ void App::select_inspector_row(int row) {
 }
 
 void App::close_inspector() {
+  session_route_panel_ = false;
   menu_panel_ = false;
   if (inspector_fields_.empty()) return;
   inspector_fields_.clear();
@@ -1677,7 +1690,7 @@ void App::play_from(Tick position) {
   if (position < project_.loop_start || position >= project_.loop_end) position = project_.loop_start;
   ++transport_changes_;
   sync_engine();
-  if (engine_->session_mode() && !send_session(Engine::SessionAction::Exit)) return;
+  // Explicit playback/seek from a stopped transport preserves track ownership (including STOP mutes).
   engine_->locate(position);
   engine_->play();
   invalidate(top_bar_);
@@ -1712,7 +1725,7 @@ void App::autosave(bool force) {
   if (history_.revision() == saved_revision_ && !plugin_dirty_) return;
   if (!force && p_.micros() - last_edit_us_ < kAutosaveDelayUs) return;
   capture_plugin_states();
-  if (p_.write_file(kAutosaveName, save_project(project_))) {
+  if (p_.write_file(kAutosaveName, song_bytes())) {
     saved_revision_ = history_.revision();
     plugin_dirty_ = false;
   } else {
@@ -1721,7 +1734,7 @@ void App::autosave(bool force) {
 #else
   if (history_.revision() == saved_revision_) return;  // (~0 forces a save after a rename)
   if (!force && p_.micros() - last_edit_us_ < kAutosaveDelayUs) return;
-  if (p_.write_file(kAutosaveName, save_project(project_))) saved_revision_ = history_.revision();
+  if (p_.write_file(kAutosaveName, song_bytes())) saved_revision_ = history_.revision();
   else p_.log("autosave failed");
 #endif
 }
@@ -1775,8 +1788,14 @@ bool App::frame(const InputState& state, Canvas& canvas) {
       }
     } else if (!input_.held(kSelect) && !input_.held(kMenu)) {
       if (view_ == View::Session) {
-        if (inspector_open() && !session_locked()) handle_inspector();
-        else handle_session();
+        if (inspector_open() && input_.held(kR) && input_.pressed(kStart)) {
+          close_inspector();
+          engine_->stop();
+        } else if (inspector_open()) {
+          // Do not dispatch edit rows after playback starts. The routing panel has only commands.
+          if (!session_route_panel_ && (engine_->playing() || session_locked())) close_inspector();
+          else handle_inspector();
+        } else handle_session();
       } else if (!session_locked()) {
         if (name_edit_) handle_name_edit();
         else if (inspector_open()) handle_inspector();
@@ -2242,10 +2261,10 @@ void App::draw_hint_bar(Canvas& c) {
     hints.push_back({"X/B", "close"});
   } else if (view_ == View::Session) {
     if (input_.held(kR)) {
-      hints = {{"L1", "stop track"}, {"Start", "stop all"}, {"R2", "launch now"}};
+      hints = {{"L1", "mute next bar"}, {"Start", "stop transport"}, {"R2", "launch now"}};
     } else {
-      hints = {{"L1", "launch / cancel"}, {"Start", "launch row"}, {"A", "create / edit"},
-               {"X", "clip menu"}, {"L2/R2", "pages"}};
+      hints = {{"L1", "launch / cancel"}, {"X", "track / clip menu"}, {"Start", "launch row"},
+               {"A", "create / edit"}, {"L2/R2", "pages"}};
     }
   } else if (session_locked()) {
     hints = {{"Start", "stop all"}, {"Sel+Left/Right", "view"}};

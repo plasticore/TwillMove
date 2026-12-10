@@ -1,4 +1,5 @@
 #include "model/ProjectFile.h"
+#include "model/Session.h"
 
 #include <algorithm>
 #include <cstring>
@@ -8,7 +9,7 @@ namespace twill {
 namespace {
 
 constexpr uint32_t kFormatVersion = 1;
-constexpr uint16_t kProjVersion = 10, kTrakVersion = 14, kClipVersion = 2;
+constexpr uint16_t kProjVersion = 10, kTrakVersion = 14, kClipVersion = 2, kClipVersionWithMutedNotes = 3;
 
 class Writer {
  public:
@@ -97,6 +98,10 @@ class Reader {
 }  // namespace
 
 std::vector<uint8_t> save_project(const Project& p) {
+  return save_project(p, nullptr);
+}
+
+std::vector<uint8_t> save_project(const Project& p, const SessionFileLayout* session) {
   Writer w;
   w.tag("TWIL");
   w.u32(kFormatVersion);
@@ -215,14 +220,16 @@ std::vector<uint8_t> save_project(const Project& p) {
 #endif
 
   for (const Clip& cl : p.clips) {
-    // The legacy file still carries all its original clips and any clips used
-    // by Arrangement. The new Session library and bindings are workspace-only.
-    if (cl.session_only && std::none_of(p.tracks.begin(), p.tracks.end(), [&](const Track& track) {
+    // One payload per Clip ID. An old reader skips SCLP but sees shared Arrangement clips as usual.
+    const bool standalone = cl.session_only && std::none_of(p.tracks.begin(), p.tracks.end(), [&](const Track& track) {
           return std::any_of(track.arrangement.begin(), track.arrangement.end(),
                              [&](const Placement& placement) { return placement.clip_id == cl.id; });
-        })) continue;
-    c = w.begin_chunk("CLIP");
-    w.u16(kClipVersion);
+        });
+    if (standalone && !(session && session->present)) continue;
+    c = w.begin_chunk(standalone ? "SCLP" : "CLIP");
+    const bool has_muted_notes = std::any_of(cl.notes.begin(), cl.notes.end(),
+                                             [](const Note& note) { return !note.enabled; });
+    w.u16(has_muted_notes ? kClipVersionWithMutedNotes : kClipVersion);
     w.u32(cl.id);
     w.u8(uint8_t(cl.track));
     w.str(cl.name);
@@ -235,7 +242,7 @@ std::vector<uint8_t> save_project(const Project& p) {
       w.i32(n.length);
       w.u8(n.pitch);
       w.u8(n.velocity);
-      w.u8(n.probability);
+      w.u8(n.enabled ? n.probability : 0);  // older readers also keep disabled triggers silent
       w.u8(n.glide);
       w.u8(n.num_locks);
       for (int i = 0; i < n.num_locks; ++i) {
@@ -252,6 +259,32 @@ std::vector<uint8_t> save_project(const Project& p) {
       for (const LanePoint& pt : lane.points) {
         w.i32(pt.tick);
         w.f32(pt.value);
+      }
+    }
+    // V3 appends a disabled-trigger bitmap, in serialized note order. The note and lane records
+    // themselves stay readable by older versions. Unchanged clips keep their original byte layout.
+    if (has_muted_notes) {
+      for (size_t i = 0; i < cl.notes.size(); i += 8) {
+        uint8_t mask = 0;
+        for (size_t bit = 0; bit < 8 && i + bit < cl.notes.size(); ++bit)
+          if (!cl.notes[i + bit].enabled) mask |= uint8_t(1u << bit);
+        w.u8(mask);
+      }
+      // The legacy record above is silent. Keep the original chance for a later re-enable.
+      for (const Note& n : cl.notes) if (!n.enabled) w.u8(n.probability);
+    }
+    w.end_chunk(c);
+  }
+  if (session && session->present) {
+    c = w.begin_chunk("SESS");
+    w.u16(1);
+    const size_t count = std::min(p.tracks.size(), session->tracks.size());
+    w.u8(uint8_t(count));
+    w.u8(SessionFileLayout::kRows);
+    for (size_t i = 0; i < count; ++i) {
+      for (const SessionSlot& slot : session->tracks[i]) {
+        w.u32(slot.clip);
+        w.u8(slot.stop);
       }
     }
     w.end_chunk(c);
@@ -284,6 +317,10 @@ bool load_sound(const uint8_t* data, size_t size, Track& out, std::string& error
 }
 
 bool load_project(const uint8_t* data, size_t size, Project& out, std::string& error) {
+  return load_project(data, size, out, error, nullptr);
+}
+
+bool load_project(const uint8_t* data, size_t size, Project& out, std::string& error, SessionFileLayout* session) {
   Reader r(data, size);
   char tag[4];
   // "FLUO": files from before the app was renamed (Fluorescent), the same format.
@@ -300,6 +337,9 @@ bool load_project(const uint8_t* data, size_t size, Project& out, std::string& e
   Project p;
   p.tracks.clear();
   bool have_proj = false;
+  SessionFileLayout loaded;
+  int layout_tracks = 0;
+  bool have_standalone = false;
   uint16_t proj_version = 0;
 #if TWILL_PLUGINS
   std::vector<std::pair<size_t, PluginSettings>> plugs;  // PLUG chunks, put on their tracks at the end
@@ -437,8 +477,10 @@ bool load_project(const uint8_t* data, size_t size, Project& out, std::string& e
         t.swing = s == 255 ? kSwingSong : std::max(kSwingStraight, std::min(kSwingMax, s));
       }
       if (r.ok() && p.tracks.size() < size_t(kMaxTracks)) p.tracks.push_back(std::move(t));
-    } else if (std::memcmp(tag, "CLIP", 4) == 0) {
+    } else if (std::memcmp(tag, "CLIP", 4) == 0 || (session && std::memcmp(tag, "SCLP", 4) == 0)) {
       Clip cl;
+      cl.session_only = std::memcmp(tag, "SCLP", 4) == 0;
+      have_standalone |= cl.session_only;
       const uint16_t version = r.u16();
       cl.id = r.u32();
       cl.track = r.u8();
@@ -479,7 +521,33 @@ bool load_project(const uint8_t* data, size_t size, Project& out, std::string& e
           if (li < kMaxLanesPerClip) cl.lanes.push_back(std::move(lane));
         }
       }
+      if (version >= kClipVersionWithMutedNotes) {
+        for (size_t i = 0; i < cl.notes.size() && r.ok(); i += 8) {
+          const uint8_t mask = r.u8();
+          for (size_t bit = 0; bit < 8 && i + bit < cl.notes.size(); ++bit)
+            cl.notes[i + bit].enabled = (mask & (1u << bit)) == 0;
+        }
+        for (Note& note : cl.notes) if (!note.enabled && r.ok()) note.probability = r.u8();
+      }
       if (r.ok()) p.clips.push_back(std::move(cl));
+    } else if (session && std::memcmp(tag, "SESS", 4) == 0) {
+      const uint16_t version = r.u16();
+      layout_tracks = r.u8();
+      const int rows = r.u8();
+      if (loaded.present || version != 1 || layout_tracks > kMaxTracks || rows != SessionFileLayout::kRows) {
+        error = "invalid or unsupported Session layout";
+        return false;
+      }
+      loaded.present = true;
+      for (int i = 0; i < layout_tracks; ++i) for (auto& slot : loaded.tracks[size_t(i)]) {
+        slot.clip = r.u32();
+        const int stop_bit = r.u8();
+        if (stop_bit > 1 || (slot.clip && stop_bit)) {
+          error = "invalid Session slot";
+          return false;
+        }
+        slot.stop = stop_bit != 0;
+      }
     }
 #if TWILL_PLUGINS
     else if (std::memcmp(tag, "PLUG", 4) == 0) {
@@ -518,6 +586,22 @@ bool load_project(const uint8_t* data, size_t size, Project& out, std::string& e
   for (auto& [track, pl] : plugs)
     if (track < p.tracks.size()) p.tracks[track].plugin = std::move(pl);
 #endif
+  if (session) {
+    if ((have_standalone && !loaded.present) || (loaded.present && size_t(layout_tracks) != p.tracks.size())) {
+      error = "Session layout does not match the project's tracks";
+      return false;
+    }
+    for (int i = 0; i < layout_tracks; ++i) for (const auto& slot : loaded.tracks[size_t(i)]) {
+      if (!slot.clip) continue;
+      const Clip* clip = p.find_clip(slot.clip);
+      if (!clip || clip->loopLengthTicks() <= 0 || std::count_if(p.clips.begin(), p.clips.end(),
+          [&](const Clip& c) { return c.id == slot.clip; }) != 1) {
+        error = "invalid Session clip reference";
+        return false;
+      }
+    }
+    *session = std::move(loaded);
+  }
   out = std::move(p);
   return true;
 }

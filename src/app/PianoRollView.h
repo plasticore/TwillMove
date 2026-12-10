@@ -93,6 +93,19 @@ class PianoRollView {
   void pointer_lane(const Layout& l, int x, int y, bool remove);
   void scroll_by(const Layout& l, float rows, float cells);  // the view only; the cursor stays
   void select_area(Tick t0, Tick t1, int pitch0, int pitch1, bool add);
+  // Both editors read the same Clip. The step grid is a view of note onsets, never a sequence
+  // to copy back into the clip. The only persistent edit target is a real note ID.
+  void set_step_mode(bool on);
+  void step_division(int delta);
+  const Note* step_note(const Clip& clip) const;
+  std::vector<uint32_t> step_hits(const Clip& clip) const;
+  void cycle_step_hit(int delta);
+  void toggle_step();
+  void step_input(const Layout& l, const Clip& clip);
+  void open_step_settings();
+  void draw_step_pads(Canvas& c, const Layout& l, const Clip& clip);
+  void draw_step_status(Canvas& c, const Layout& l, const Clip& clip);
+  void step_pointer(const Layout& l, const Gesture& g, const Clip& clip);
   void draw_lane(Canvas& c, const Layout& l, const Clip& clip);
   std::string lane_name() const;
   // The lane's range, and its value at a tick when it has no points (the track's setting).
@@ -102,6 +115,10 @@ class PianoRollView {
   Tick cursor_ = 0, scroll_ = 0;
   int cursor_pitch_ = 60, top_row_ = 0;
   int snap_index_ = 6;  // 1/16; see kSnaps in the .cpp
+  bool step_mode_ = false;
+  int step_grid_ = 4;  // 1/16; independent from Piano Roll's zoom
+  uint32_t step_focus_ = 0;  // disambiguates close notes at the same pitch
+  ParamId step_param_ = kParamNone;  // last lock target in the step inspector
   bool fold_ = false;
   Tick last_length_ = kTicksPerQuarter / 4;
   std::vector<uint32_t> selection_;

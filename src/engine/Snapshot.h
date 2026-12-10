@@ -73,6 +73,7 @@ struct LaneValue {
 };
 
 struct SnapClip {
+  uint8_t cc = 0;             // CC A/B used by a playable note lock or nonempty lane
   Tick length = 0;
   std::vector<Note> notes;  // sorted by start
   std::vector<Lane> lanes;
@@ -84,6 +85,9 @@ struct SnapPlacement {
 };
 
 struct SnapTrack {
+  uint64_t track_id = 0;      // runtime identity, never inferred from an array index
+  int session_column = -1;    // reverse lookup in the immutable projection
+  uint8_t arrangement_cc = 0; // controllers touched by any Arrangement placement
   InstrumentType instrument = InstrumentType::Macro;
   int voices = 1;
   bool legato = false;  // one voice; touching or overlapping notes slur instead of retriggering

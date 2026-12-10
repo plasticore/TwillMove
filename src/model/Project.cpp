@@ -372,12 +372,11 @@ const ParamInfo* param_info(ParamId id) {
 
 bool Note::operator==(const Note& o) const {
   if (id != o.id || start != o.start || length != o.length || pitch != o.pitch ||
-      velocity != o.velocity || probability != o.probability || glide != o.glide ||
+      velocity != o.velocity || probability != o.probability || glide != o.glide || enabled != o.enabled ||
       num_locks != o.num_locks)
     return false;
-  for (int i = 0; i < num_locks; ++i)
-    if (!(locks[i] == o.locks[i])) return false;
-  return true;
+  // Sound depends on the parameter mapping, not the order in which the user added its locks.
+  return std::is_permutation(locks, locks + num_locks, o.locks);
 }
 
 const ParamLock* Note::lock(ParamId pid) const {
@@ -545,6 +544,37 @@ std::vector<ParamId> automatable_params(InstrumentType t) {
     v.push_back(id);
   for (ParamId id : mix_automatable_params()) v.push_back(id);
   return v;
+}
+
+std::vector<ParamId> lockable_params(const Track& track) {
+  // External MIDI CCs keep their distinct, wire-level behavior in the original note inspector.
+  if (track.instrument != InstrumentType::Macro && track.instrument != InstrumentType::Sampler) return {};
+  // Start with familiar sound controls; exclude mixer/master and mod-only destinations.
+  std::vector<ParamId> result;
+  if (track.instrument == InstrumentType::Macro) {
+    result = {kParamTimbre, kParamMorph, kParamHarmonics, kParamEngine, kParamDecay, kParamLpgColour,
+              kParamFmAmount, kParamTimbreAmount, kParamMorphAmount, kParamAmpMode};
+  } else {
+    result = {kParamFineTune};
+    if (track.sampler.mode == SamplerMode::Single || track.sampler.mode == SamplerMode::Slice) {
+      result.push_back(kParamRootNote);
+      if (track.sampler.mode == SamplerMode::Single || !track.sampler.slice_transients) {
+        result.push_back(kParamSampleStart);
+        result.push_back(kParamSampleEnd);
+      }
+      result.push_back(kParamReverse);
+      result.push_back(kParamLoopMode);
+      if (track.sampler.mode == SamplerMode::Single) {
+        result.push_back(kParamLoopStart);
+        result.push_back(kParamLoopEnd);
+      } else if (!track.sampler.slice_transients) {
+        result.push_back(kParamSlices);
+      }
+    }
+  }
+  for (ParamId id : {kParamFilterType, kParamCutoff, kParamResonance, kParamHpCutoff, kParamDrive,
+                     kParamAttack, kParamDecayTime, kParamSustain, kParamRelease}) result.push_back(id);
+  return result;
 }
 
 Note* Clip::find(uint32_t note_id) {

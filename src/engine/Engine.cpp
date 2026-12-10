@@ -168,7 +168,7 @@ void Engine::live_input(size_t slot, int track, uint8_t pitch, uint8_t velocity)
 }
 
 void Engine::apply_ordered_command(const Command& cmd) {
-  if (session_mode_.load() && (cmd.kind == Command::Play || cmd.kind == Command::Locate || cmd.kind == Command::Tempo))
+  if (session_mode_.load() && playing_.load() && (cmd.kind == Command::Play || cmd.kind == Command::Locate))
     return;
   switch (cmd.kind) {
     case Command::Stop:
@@ -270,7 +270,7 @@ void Engine::release_midi(MidiEvent event) {
   emit_midi(event);
 }
 
-void Engine::midi_note(const SnapTrack& t, uint8_t pitch, uint8_t velocity, int64_t gate, uint64_t run) {
+void Engine::midi_note(const SnapTrack& t, uint8_t pitch, uint8_t velocity, int64_t gate, int track, uint64_t run) {
   const uint8_t ch = uint8_t(t.midi_channel & 15);
   if (!hold_midi(MidiEvent{MidiEvent::Message, clock_, 0, MidiMessage{uint8_t(0x90 | ch), pitch, velocity}}))
     return;
@@ -278,7 +278,7 @@ void Engine::midi_note(const SnapTrack& t, uint8_t pitch, uint8_t velocity, int6
   session_trace(SessionEvent::On, run, pitch, velocity, clock_, occurrence);
   for (PendingOff& p : pending_offs_)
     if (p.samples <= 0) {
-      p = PendingOff{uint8_t(0x80 | ch), pitch, gate, run, occurrence};
+      p = PendingOff{uint8_t(0x80 | ch), pitch, gate, run, occurrence, track, t.track_id, snap_->session.epoch};
       return;
     }
   session_trace(SessionEvent::Off, run, pitch, 0, clock_, occurrence);
@@ -363,6 +363,8 @@ void Engine::apply_command(const Command& c) {
       }
       if (!playing_.load()) {
         elapsed_ = 0;
+        phase_anchor_ = tick_;
+        phase_clock_ = clock_;
         // Free-running LFOs start from the top with playback, so a song plays the same each time.
         for (auto& t : track_lfo_phase_) std::fill(std::begin(t), std::end(t), 0.0f);
         for (auto& t : track_lfo_random_)
@@ -383,11 +385,16 @@ void Engine::apply_command(const Command& c) {
     case Command::Stop:
       if (playing_.load() && snap_ && snap_->midi_clock_out) midi_out(MidiMessage{0xFC, 0, 0}, clock_);
       playing_.store(false);
-      if (session_mode_.load()) clear_session();
-      else {
+      if (session_mode_.load()) {
+        clear_session(true);
+        // Stop all sequenced Arrangement voices as well. A live MIDI keyboard owns its
+        // own releases; never synthesize its Note Off during a Session handoff.
+        for (auto& v : voices_)
+          if (v->sequenced && v->track >= 0 && v->gate > 0) release(*v);
+      } else {
         release_all();
-        flush_midi_notes();
       }
+      flush_midi_notes();
 #if TWILL_PLUGINS
       plugins_all_off();
       live_plugin_.fill({});
@@ -395,7 +402,8 @@ void Engine::apply_command(const Command& c) {
       break;
     case Command::Locate:
       reset_midi_cc();
-      tick_ = anchor_tick_ = c.value;
+      tick_ = anchor_tick_ = phase_anchor_ = c.value;
+      phase_clock_ = clock_;
       anchor_clock_ = clock_;
       started_at_ = tick_;
       first_block_ = true;
@@ -426,6 +434,10 @@ void Engine::apply_command(const Command& c) {
       }
       break;
     case Command::Tempo:
+      if (snap_ && playing_.load()) {
+        phase_anchor_ = transport_phase(clock_, tempo() * kTicksPerQuarter / (60.0 * kSampleRate));
+        phase_clock_ = clock_;
+      }
       tempo_override_ = c.value;
       anchor_tick_ = tick_;  // the new tempo takes effect from here
       anchor_clock_ = clock_;
@@ -543,10 +555,8 @@ Engine::Voice* Engine::any_voice(bool synth) {
   return last ? last : best ? best : voices_[0].get();
 }
 
-bool Engine::start_sampler(Voice& v, const SnapTrack& t, const Note& n, int zone) {
+bool Engine::start_sampler(Voice& v, const SnapTrack& t, const SnapSampler& sm, const Note& n, int zone) {
   v.xfade = 0;  // set for a multisample zone below
-  const Settings s = locked(t, n);
-  const SnapSampler& sm = s.sampler;
   v.pan = 0;
   v.send_add[0] = v.send_add[1] = v.send_add[2] = 0;
   v.choke = 0;
@@ -649,7 +659,8 @@ bool Engine::start_sampler(Voice& v, const SnapTrack& t, const Note& n, int zone
   return true;
 }
 
-void Engine::start_voice(Voice& v, int track, const Note& n, int64_t gate, bool legato, int zone) {
+void Engine::start_voice(Voice& v, int track, const Note& n, int64_t gate, bool legato, int zone,
+                         const SnapClip* source) {
   const SnapTrack& t = snap_->tracks[size_t(track)];
   if (v.track >= 0 && v.gate > 0 && v.session_run)
     session_trace(SessionEvent::Off, v.session_run, v.note.pitch, 0, clock_, v.session_occurrence);
@@ -665,6 +676,7 @@ void Engine::start_voice(Voice& v, int track, const Note& n, int64_t gate, bool 
   v.started = clock_;  // clock_ is the start of the current sub-block
   v.live_owner = -1;
   v.session_run = v.session_occurrence = 0;
+  v.sequenced = source != nullptr;
   v.one_shot = false;
   v.zone = zone;
   if (!legato) {  // a legato note carries its modulators on, as it does the amp envelope
@@ -677,11 +689,20 @@ void Engine::start_voice(Voice& v, int track, const Note& n, int64_t gate, bool 
     }
   }
   if (!legato) update_modulators(v, t);  // a legato note's are already running
-  const Settings s = locked(t, n);
+  // Resolve the trigger from its actual clip, including its first step after a switch/wrap.
+  // A sampler captures its start/loop/tuning here; reading the previous block's lanes is too late.
+  LaneValue onset[kMaxLanesPerClip];
+  int count = 0;
+  if (source)
+    for (const Lane& lane : source->lanes) {
+      if (count == kMaxLanesPerClip) break;
+      if (lane.param < kParamMidiCcA) onset[count++] = {lane.param, lane.value_at(n.start)};
+    }
+  const Settings s = locked(t, n, onset, count);
   if (t.instrument == InstrumentType::Sampler) {
     v.tone.reset();
     v.env.reset();
-    if (!start_sampler(v, t, n, zone)) {
+    if (!start_sampler(v, t, s.sampler, n, zone)) {
       v.track = -1;  // nothing to play (no sample, or the note has no slice or kit slot)
       return;
     }
@@ -697,20 +718,21 @@ void Engine::start_voice(Voice& v, int track, const Note& n, int64_t gate, bool 
   }
   // Macro oscillator.
   const float note = float(n.pitch);
+  v.params = macro_params_for(s.macro, s.tone, note);
   if (legato) {
     v.pitch_target = note;  // a gliding note slews from the current pitch; others go straight there
     if (!n.glide) v.glide_note = note;
     v.synth.legato_on();    // reopens the gate without a new edge if the last note just ended
     v.env.resume();
   } else {
-    v.params = macro_params_for(s.macro, s.tone, note);
     v.glide_note = v.pitch_target = note;
     v.synth.note_on();
     v.env.retrigger();
   }
 }
 
-bool Engine::start_multi(int track, const SnapTrack& t, const Note& n, int64_t gate, int live_owner, uint64_t run) {
+bool Engine::start_multi(int track, const SnapTrack& t, const Note& n, int64_t gate, int live_owner, uint64_t run,
+                         const SnapClip* source) {
   if (t.instrument != InstrumentType::Sampler || t.sampler.mode != SamplerMode::Multi) return false;
   // The zones this note plays: those holding its key and velocity, of each round robin only its
   // turn, and of each random group one.
@@ -793,7 +815,7 @@ bool Engine::start_multi(int track, const SnapTrack& t, const Note& n, int64_t g
       if (v->track == track && v->gate > 0 && (t.voices == 1 || v->note.pitch == oldest_pitch)) cut(*v);
   for (int k = 0; k < count; ++k) {
     Voice* v = any_voice(false);
-    start_voice(*v, track, n, gate, false, play[k]);
+    start_voice(*v, track, n, gate, false, play[k], source);
     v->live_owner = v->track == track ? live_owner : -1;
     if (v->track == track && run) {
       v->session_run = run;
@@ -804,7 +826,7 @@ bool Engine::start_multi(int track, const SnapTrack& t, const Note& n, int64_t g
   return true;
 }
 
-void Engine::start_note(int track, const Note& n, double tps, uint64_t run) {
+void Engine::start_note(int track, const Note& n, double tps, const SnapClip& source, uint64_t run) {
   if (n.probability < 100) {
     rng_ ^= rng_ << 13;
     rng_ ^= rng_ >> 17;
@@ -829,11 +851,11 @@ void Engine::start_note(int track, const Note& n, double tps, uint64_t run) {
       send_cc(track, which, int(std::lround(n.locks[i].value)));
       if (track < kMaxTracks) cc_held_until_[track][which] = clock_ + uint64_t(gate);
     }
-    midi_note(t, n.pitch, n.velocity, gate, run);
+    midi_note(t, n.pitch, n.velocity, gate, track, run);
     if (observer_) observer_->note_on(track, n.pitch, clock_, MacroParams());
     return;
   }
-  if (start_multi(track, t, n, std::max<int64_t>(kSubBlock, int64_t(n.length / tps)), -1, run)) {
+  if (start_multi(track, t, n, std::max<int64_t>(kSubBlock, int64_t(n.length / tps)), -1, run, &source)) {
     if (observer_) observer_->note_on(track, n.pitch, clock_, MacroParams());
     return;
   }
@@ -842,10 +864,10 @@ void Engine::start_note(int track, const Note& n, double tps, uint64_t run) {
   // where it ended (its gate closed within the last couple of grid blocks): for gliding notes, and
   // for every note on a legato track.
   const bool touching =
-      v->track == track && v->live_owner < 0 && (v->gate > 0 || clock_ - v->released <= uint64_t(2 * kSubBlock));
+      v->track == track && v->sequenced && v->session_run == run && v->live_owner < 0 && (v->gate > 0 || clock_ - v->released <= uint64_t(2 * kSubBlock));
   const bool legato =
       t.instrument == InstrumentType::Macro && t.voices == 1 && touching && (n.glide || t.legato);
-  start_voice(*v, track, n, std::max<int64_t>(kSubBlock, int64_t(n.length / tps)), legato);
+  start_voice(*v, track, n, std::max<int64_t>(kSubBlock, int64_t(n.length / tps)), legato, -1, &source);
   if (v->track == track) {
     v->session_run = run;
     v->session_occurrence = run ? ++session_note_counter_ : 0;
@@ -854,33 +876,49 @@ void Engine::start_note(int track, const Note& n, double tps, uint64_t run) {
   if (observer_ && v->track == track) observer_->note_on(track, n.pitch, clock_, v->params);
 }
 
-void Engine::schedule(double t0, double t1) {
+void Engine::schedule(double t0, double t1, double phase) {
   const double tps = tempo() * kTicksPerQuarter / (60.0 * kSampleRate);
+  for (int ti = 0; ti < int(snap_->tracks.size()); ++ti) {
+    const int col = session_column_for_track(ti);
+    if (col >= 0 && session_runs_[col].scene >= 0) continue;
+    double end = t1;
+    if (col >= 0 && session_pending_[col].scene >= 0) {
+      // Arrangement searches the block ahead. Do not emit a downbeat from the old
+      // source one grid early while the quantized handoff is still pending.
+      const auto& pending = session_pending_[col];
+      if (!pending.immediate && pending.tick < phase + (t1 - t0)) {
+        end = t0 + std::max(0.0, pending.tick - phase);
+        if (std::abs(end - std::round(end)) < 1e-8) end = std::round(end);
+      }
+    }
+    if (end > t0) schedule_arrangement_track(ti, t0, end, tps);
+  }
+}
+
+void Engine::schedule_arrangement_track(int ti, double t0, double t1, double tps) {
+  const SnapTrack& t = snap_->tracks[size_t(ti)];
+  if (!t.audible) return;
   const bool loop = snap_->loop && snap_->loop_end > snap_->loop_start;
   const double ls = snap_->loop_start, le = snap_->loop_end;
-  for (int ti = 0; ti < int(snap_->tracks.size()); ++ti) {
-    const SnapTrack& t = snap_->tracks[size_t(ti)];
-    if (!t.audible) continue;
-    // How far ahead of the transport this track's notes are found: early is ahead, late behind.
-    double lead = -t.timing_ms * 0.001 * kSampleRate * tps;
-    if (loop) lead = std::max(-(le - ls) / 2, std::min((le - ls) / 2, lead));
-    if (lead == 0) {
-      schedule_track(ti, t0, t1, tps);
-      continue;
-    }
-    double a = first_block_ && lead > 0 ? t0 : t0 + lead, b = t1 + lead;
-    if (loop && lead > 0 && t0 < le && b > le) {
-      // Early, near the loop's end: the notes just after the loop's start, ahead of the wrap.
-      if (a < le) schedule_track(ti, a, le, tps);
-      schedule_track(ti, ls + std::max(0.0, a - le), ls + (b - le), tps);
-    } else if (loop && lead < 0 && looped_ && t0 >= ls && a < ls) {
-      // Late, just after the wrap: the notes from the loop's end.
-      schedule_track(ti, le - (ls - a), std::min(le, le - (ls - b)), tps);
-      if (b > ls) schedule_track(ti, ls, b, tps);
-    } else {
-      if (lead < 0 && !looped_) a = std::max(a, started_at_);  // nothing from before the start
-      if (a < b) schedule_track(ti, a, b, tps);
-    }
+  // How far ahead of the transport this track's notes are found: early is ahead, late behind.
+  double lead = -t.timing_ms * 0.001 * kSampleRate * tps;
+  if (loop) lead = std::max(-(le - ls) / 2, std::min((le - ls) / 2, lead));
+  if (lead == 0) {
+    schedule_track(ti, t0, t1, tps);
+    return;
+  }
+  double a = first_block_ && lead > 0 ? t0 : t0 + lead, b = t1 + lead;
+  if (loop && lead > 0 && t0 < le && b > le) {
+    // Early, near the loop's end: the notes just after the loop's start, ahead of the wrap.
+    if (a < le) schedule_track(ti, a, le, tps);
+    schedule_track(ti, ls + std::max(0.0, a - le), ls + (b - le), tps);
+  } else if (loop && lead < 0 && looped_ && t0 >= ls && a < ls) {
+    // Late, just after the wrap: the notes from the loop's end.
+    schedule_track(ti, le - (ls - a), std::min(le, le - (ls - b)), tps);
+    if (b > ls) schedule_track(ti, ls, b, tps);
+  } else {
+    if (lead < 0 && !looped_) a = std::max(a, started_at_);  // nothing from before the start
+    if (a < b) schedule_track(ti, a, b, tps);
   }
 }
 
@@ -916,14 +954,14 @@ void Engine::schedule_track(int ti, double t0, double t1, double tps) {
       const double origin = k == 0 ? a - la : a + (len - la);
       for (; it != notes.end() && it->start < seg[1]; ++it) {
         if (swing <= kSwingStraight) {
-          start_note(ti, *it, tps);
+          start_note(ti, *it, tps, *pl.clip);
           continue;
         }
         const double at = origin + it->start;
         Note n = *it;
         const Tick bar = snap_->bar_ticks;
         n.length = Tick(std::lround(swing_tick(at + it->length, swing, unit, bar) - swing_tick(at, swing, unit, bar)));
-        start_note(ti, n, tps);
+        start_note(ti, n, tps, *pl.clip);
       }
     }
   }
@@ -1040,6 +1078,8 @@ void Engine::render_sampler(Voice& v, float* l, float* r, int n) {
 void Engine::update_lanes(double tick) {
   for (int ti = 0; ti < int(snap_->tracks.size()) && ti < kMaxTracks; ++ti) {
     int& count = lane_counts_[ti];
+    const int col = session_column_for_track(ti);
+    if (col >= 0 && session_runs_[col].scene >= 0) continue;  // active Session/STOP filled it
     count = 0;
     for (const SnapPlacement& pl : snap_->tracks[size_t(ti)].placements) {
       if (pl.start > tick) break;
@@ -1139,7 +1179,9 @@ void Engine::render_voice(Voice& v, int n, bool grid_start, bool grid_end, float
   float main[kSubBlock], aux[kSubBlock], vl[kSubBlock], vr[kSubBlock];
   const SnapTrack& t = snap_->tracks[size_t(v.track)];
   const int tl = v.track < kMaxTracks ? v.track : 0;
-  const bool current = !v.session_run || session_run_for_track(tl) == v.session_run;
+  const int column = session_column_for_track(tl);
+  const bool current = !v.sequenced || column < 0 ||
+      (v.session_run ? session_runs_[column].run == v.session_run : session_runs_[column].scene < 0);
   const int lanes = current && v.track < kMaxTracks ? lane_counts_[tl] : 0;
   Settings set = locked(t, v.note, lane_values_[tl], lanes);
   // Mixer automation: level and pan.
@@ -1430,14 +1472,13 @@ void Engine::render_block(float* out, int frames) {
     Snapshot* s;
     if ((snap_ && !outgoing_.has_space()) || !incoming_.pop(s)) break;
     Snapshot* old = snap_;
-    if (session_mode_.load() && old) {
-      apply_command(Command{Command::Stop, 0, 0, 0, nullptr});
-      for (auto& voice : voices_)
-        if (voice->session_run) voice->track = -1;
-      if (old->session.epoch != s->session.epoch) leave_session();
-    }
+    if (old && old->session.epoch) reconcile_session_snapshot(*s);
     // A tempo change takes effect from here: re-anchor the tick position.
     if (!snap_ || (tempo_override_ <= 0 && snap_->tempo != s->tempo)) {
+      if (snap_ && playing_.load()) {
+        phase_anchor_ = transport_phase(clock_, tempo() * kTicksPerQuarter / (60.0 * kSampleRate));
+        phase_clock_ = clock_;
+      }
       anchor_tick_ = tick_;
       anchor_clock_ = clock_;
     }
@@ -1501,23 +1542,23 @@ void Engine::render_block(float* out, int frames) {
     // A plugin block ends here: each plugin plays it, and it sounds over the one starting.
     if (clock_ % kPluginBlock == 0) run_plugins();
 #endif
-    if (playing && grid_start && session) {
-      session_grid(tps);
-    } else if (playing && grid_start) {
+    if (playing && grid_start) {
+      grid_phase_ = transport_phase(clock_, tps);
+      if (session) session_grid(tps, grid_phase_);
       // Notes for the whole grid block start at its first sample. Ticks come from the anchor
       // rather than being summed per block, so long playback doesn't drift.
       const uint64_t block_end = clock_ + kSubBlock;
       double t0 = tick_, t1 = anchor_tick_ + double(block_end - anchor_clock_) * tps;
       if (snap_->loop && t0 < snap_->loop_end && t1 >= snap_->loop_end) {
-        schedule(t0, snap_->loop_end);
+        schedule(t0, snap_->loop_end, grid_phase_);
         first_block_ = false;
         looped_ = true;
         t1 = snap_->loop_start + (t1 - snap_->loop_end);
         anchor_tick_ = t1;
         anchor_clock_ = block_end;
-        schedule(snap_->loop_start, t1);
+        schedule(snap_->loop_start, t1, grid_phase_ + snap_->loop_end - t0);
       } else {
-        schedule(t0, t1);
+        schedule(t0, t1, grid_phase_);
       }
       first_block_ = false;
       tick_ = t1;
@@ -1552,7 +1593,7 @@ void Engine::render_block(float* out, int frames) {
       }
     }
     if (grid_start) {
-      if (playing && !session) {
+      if (playing) {
         update_lanes(tick_);
         update_midi_cc();
       } else if (!playing) {

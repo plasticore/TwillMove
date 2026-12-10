@@ -7,6 +7,13 @@
 #include <memory>
 #include <string>
 
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#if TARGET_OS_OSX && !defined(TWILL_SNDSTATION) && !defined(__EMSCRIPTEN__)
+#define TWILL_MAC_SESSION_OPTION 1
+#endif
+#endif
+
 #ifdef __EMSCRIPTEN__
 #include <emscripten.h>
 #endif
@@ -20,6 +27,17 @@
 #endif
 
 namespace {
+#ifdef TWILL_MAC_SESSION_OPTION
+// Session uses serial rendering. The opt-in keeps SDL audio and CoreMIDI; the legacy
+// desktop mode and the isolated handheld Pak use their original platform policies.
+class MacSessionPlatform final : public twill::Sdl2Platform {
+ public:
+  explicit MacSessionPlatform(bool enabled) : enabled_(enabled) {}
+  bool allows_serial_session() const override { return enabled_ || Sdl2Platform::allows_serial_session(); }
+ private:
+  bool enabled_;
+};
+#endif
 #ifdef TWILL_SESSION_TEST_PAK
 class SessionPakPlatform final : public twill::Sdl2Platform {
  public:
@@ -151,6 +169,17 @@ int main(int argc, char** argv) {
   twill::SndstationPlatform platform;
 #elif defined(TWILL_SESSION_TEST_PAK)
   SessionPakPlatform platform;
+#elif defined(TWILL_MAC_SESSION_OPTION)
+  bool session_enabled = false;
+  for (int i = 1; i < argc; ++i) session_enabled |= std::strcmp(argv[i], "--session") == 0;
+  if (session_enabled) {
+    const char* dir = std::getenv("TWILL_DATA_DIR");
+    if (!dir || dir[0] != '/') {
+      std::fputs("--session requires TWILL_DATA_DIR set to an absolute, dedicated data directory.\n", stderr);
+      return 2;  // never fall back to the normal Twill autosave when opting into Session
+    }
+  }
+  MacSessionPlatform platform(session_enabled);
 #else
   twill::Sdl2Platform platform;
 #endif
@@ -205,6 +234,9 @@ int main(int argc, char** argv) {
     app.stop();
     return tab && launched && stopped && returned && serial ? 0 : 1;
   }
+#elif defined(TWILL_MAC_SESSION_OPTION)
+  twill::App app(platform, session_enabled);
+  app.start();
 #else
   twill::App app(platform);
   app.start();

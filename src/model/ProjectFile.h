@@ -4,7 +4,8 @@
 //   "TWIL" u32 format-version ("FLUO" before the rename, still read), then chunks: 4-byte tag,
 //   u32 payload size, payload.
 //   PROJ  project settings          TRAK  one per track, in order (with its arrangement)
-//   CLIP  one per clip (with its notes)
+//   CLIP  arrangement/library clip; SCLP  standalone Session clip (same payload)
+//   SESS  optional slot layout (file track order + Clip IDs; no live runtime identifiers)
 //
 // Every chunk payload starts with its own u16 version. Readers skip chunks they don't know, and
 // ignore bytes past the fields they know at the end of a chunk, so newer files still open in older
@@ -18,9 +19,12 @@
 
 namespace twill {
 
+struct SessionFileLayout;
 std::vector<uint8_t> save_project(const Project& p);
+std::vector<uint8_t> save_project(const Project& p, const SessionFileLayout* session);
 // On failure returns false, leaves `out` untouched and puts a reason in `error`.
 bool load_project(const uint8_t* data, size_t size, Project& out, std::string& error);
+bool load_project(const uint8_t* data, size_t size, Project& out, std::string& error, SessionFileLayout* session);
 
 // Sound presets and kits (.twillsound, .twillkit): a project file holding one track, its sound
 // (copy_sound()) and its name, with no clips. So they're read and written by the same code as
