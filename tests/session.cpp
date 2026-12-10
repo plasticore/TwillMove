@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <new>
+#include <tuple>
 #include <vector>
 
 namespace {
@@ -445,6 +446,63 @@ void midi_layers() {
   CHECK(conflict.result() == Result::Conflict && !conflict.engine.playing());
 }
 
+void aligned_mode_comparison() {
+  for (bool midi : {false, true}) {
+    Rig r(midi);
+    if (midi) r.p.clips[0].lanes[0].points = {{0, 30}};
+    else r.p.clips[0].lanes[1].points = {{0, 0.5f}};
+    r.publish();
+    r.enter();
+    const uint64_t lead = r.samples;
+    Engine old(16);
+    CHECK(old.submit(build_snapshot(r.p, 8, 1)));
+    std::array<float, 2 * Engine::kSubBlock> muted{};
+    for (uint64_t sample = 0; sample < lead; sample += Engine::kSubBlock)
+      old.render(muted.data(), Engine::kSubBlock);
+    old.play();
+    r.send(Action::LaunchScene);
+    constexpr int frames = 48000;
+    std::vector<float> arrangement(2 * frames), session(2 * frames);
+    using Wire = std::tuple<uint64_t, int, int, int>;
+    std::vector<Wire> old_wire, session_wire;
+    const auto drain = [](Engine& from, std::vector<Wire>& into, uint64_t origin) {
+      Engine::MidiEvent event;
+      while (from.pop_midi_out(event))
+        if (event.kind != Engine::MidiEvent::Anchor)
+          into.emplace_back(event.sample - origin, event.m.status, event.m.data1, event.m.data2);
+    };
+    for (int offset = 0; offset < frames; offset += 256) {
+      const int count = std::min(256, frames - offset);
+      old.render(arrangement.data() + 2 * offset, count);
+      r.engine.render(session.data() + 2 * offset, count);
+      drain(old, old_wire, lead);
+      drain(r.engine, session_wire, lead);
+    }
+    if (midi) {
+      CHECK(!old_wire.empty() && old_wire == session_wire);
+      std::printf("S8 aligned Arrangement/Session virtual events=%zu equal=%d\n",
+                  old_wire.size(), old_wire == session_wire);
+    } else {
+      const auto diff = std::mismatch(arrangement.begin(), arrangement.end(), session.begin());
+      CHECK(std::any_of(arrangement.begin(), arrangement.end(), [](float x) { return x != 0; }));
+      if (diff.first != arrangement.end()) {
+        double max_error = 0, energy = 0, error = 0;
+        for (size_t i = 0; i < arrangement.size(); ++i) {
+          const double d = double(session[i]) - arrangement[i];
+          max_error = std::max(max_error, std::abs(d));
+          energy += arrangement[i] * arrangement[i];
+          error += d * d;
+        }
+        std::printf("S8 PCM difference first=%td max=%g relative_db=%g\n",
+                    diff.first - arrangement.begin(), max_error, 10 * std::log10(error / energy));
+      }
+      CHECK(diff.first == arrangement.end());
+      std::printf("S8 aligned Arrangement/Session PCM samples=%zu equal=%d\n",
+                  arrangement.size(), diff.first == arrangement.end());
+    }
+  }
+}
+
 void independent_live_owner() {
   Rig r(true);
   r.enter();
@@ -547,6 +605,7 @@ int main() {
   identity();
   layer_equivalence();
   midi_layers();
+  aligned_mode_comparison();
   independent_live_owner();
   ui_and_pressure();
   std::printf("Session gates: %d failed checks\n", failures);
