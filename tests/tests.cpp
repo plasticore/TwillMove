@@ -2525,28 +2525,25 @@ void test_ui_note_panel_start_length_snap() {
   ui.tap(twill::kRight);               // an empty 1/16 cell
   ui.tap(twill::kA);                   // a 1/16 note at Q/4
   const Tick fine = Q / 4 / 8;
-  auto note = [&]() -> const twill::Note* {
-    for (const twill::Note& x : ui.clip().notes)
-      if (x.start >= Q / 4 && x.start < Q / 2 && x.pitch == ui.clip().notes.back().pitch) return &x;
-    return nullptr;
-  };
-  const uint8_t pitch = note() ? note()->pitch : 0;
-  ui.tap(twill::kX);  // the note's settings: Velocity, Probability, Glide, Start, Length, Snap to grid
+  const auto& selected = ui.app.roll().selection();
+  CHECK(selected.size() == 1);
+  if (selected.size() != 1) return;
+  const uint32_t id = selected.front();
+  const uint8_t pitch = ui.app.roll().cursor_pitch();
+  const auto* n = ui.clip().find(id);
+  CHECK(n && n->start == Q / 4 && n->length == Q / 4 && n->pitch == pitch);
+  ui.tap(twill::kX);
   CHECK(ui.app.inspector_open());
-  for (int i = 0; i < 3; ++i) ui.tap(twill::kDown);
+  CHECK(ui.go_to_row("Start"));
   ui.tap(twill::kRight);  // Start: an eighth of a step later
-  ui.tap(twill::kDown);
+  CHECK(ui.go_to_row("Length"));
   ui.tap(twill::kLeft);   // Length: an eighth of a step shorter
-  const twill::Note* n = nullptr;
-  for (const twill::Note& x : ui.clip().notes)
-    if (x.pitch == pitch && x.start == Q / 4 + fine) n = &x;
-  CHECK(n && n->length == Q / 4 - fine);
-  ui.tap(twill::kDown);
-  ui.tap(twill::kA);      // Snap to grid
-  n = nullptr;
-  for (const twill::Note& x : ui.clip().notes)
-    if (x.pitch == pitch && x.start == Q / 4) n = &x;
-  CHECK(n && n->length == Q / 4);
+  n = ui.clip().find(id);
+  CHECK(n && n->start == Q / 4 + fine && n->length == Q / 4 - fine && n->pitch == pitch);
+  CHECK(ui.go_to_row("Snap to grid"));
+  ui.tap(twill::kA);
+  n = ui.clip().find(id);
+  CHECK(n && n->start == Q / 4 && n->length == Q / 4 && n->pitch == pitch);
 }
 
 // An undo after a paste takes back the paste and nothing more, however the edit before it ended:

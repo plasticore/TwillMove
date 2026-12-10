@@ -308,7 +308,19 @@ void identity() {
   CHECK(r.result() == Result::Stale);
   r.send(Action::LaunchSlot, 1, 1);
   r.render(12);
-  CHECK(r.trace.count_on == 1 && r.trace.on[0].track == 1 && r.trace.on[0].pitch == 60);
+  // After moving the track, its Session slot still launches the same clip. The other
+  // track keeps its Arrangement placement. Neither note may move or fire twice.
+  CHECK(r.trace.count_on == 2);
+  const auto heard = [&](int track, int pitch) {
+    return std::count_if(r.trace.on.begin(), r.trace.on.begin() + r.trace.count_on,
+                         [&](const auto& n) { return n.track == track && n.pitch == pitch; });
+  };
+  CHECK(heard(1, 60) == 1 && heard(0, 67) == 1);
+  CHECK(std::count_if(r.trace.begin(), r.trace.end(), [&](const Event& e) {
+    return e.kind == Event::On && e.track == left && e.clip == source && e.id == 60;
+  }) == 1);
+  CHECK(r.engine.session_state(1).active == 0);
+  CHECK(r.engine.session_state(0).active == -1 && !r.engine.session_state(0).muted);
   r.stop();
 
   const uint64_t old_scene = r.model.scenes[1];
@@ -418,21 +430,33 @@ void midi_layers() {
       if (event.kind != Engine::MidiEvent::Anchor) events.push_back(event);
   };
   drain();
-  CHECK(events.size() >= 3);
-  if (events.size() >= 3) {
-    CHECK(events[0].m.status == 0xB2 && events[0].m.data1 == 74 && events[0].m.data2 == 10);
-    CHECK(events[1].m.is_note_on() && events[1].m.data1 == 60);
-    CHECK(events[2].m.status == 0xB2 && events[2].m.data1 == 1 && events[2].m.data2 == 42);
+  // Same-wire order matters for the lock; the other track's Arrangement note may interleave.
+  std::vector<MidiMessage> session;
+  for (const auto& e : events) if (e.m.channel() == 2) session.push_back(e.m);
+  CHECK(events.size() == 4);
+  CHECK(std::count_if(events.begin(), events.end(), [](const auto& e) {
+    return e.m.status == 0x93 && e.m.data1 == 67 && e.m.data2 == 100;
+  }) == 1);
+  CHECK(session.size() == 3);
+  if (session.size() == 3) {
+    CHECK(session[0].status == 0xB2 && session[0].data1 == 74 && session[0].data2 == 10);
+    CHECK(session[1].status == 0x92 && session[1].data1 == 60 && session[1].data2 == 100);
+    CHECK(session[2].status == 0xB2 && session[2].data1 == 1 && session[2].data2 == 42);
   }
   r.render(13000);
   drain();
-  const auto off = std::find_if(events.begin(), events.end(), [](const auto& e) { return e.m.is_note_off(); });
+  const auto off = std::find_if(events.begin(), events.end(), [](const auto& e) {
+    return e.m.channel() == 2 && e.m.data1 == 60 && e.m.is_note_off();
+  });
+  CHECK(std::count_if(events.begin(), events.end(), [](const auto& e) {
+    return e.m.channel() == 3 && e.m.data1 == 67 && e.m.is_note_off();
+  }) == 1);
   CHECK(off != events.end());
   CHECK(off != events.end() && std::any_of(off, events.end(), [](const auto& e) {
-    return e.m.type() == 0xB0 && e.m.data1 == 74 && e.m.data2 >= 60;
+    return e.m.status == 0xB2 && e.m.data1 == 74 && e.m.data2 >= 60;
   }));
   CHECK(std::count_if(events.begin(), events.end(), [](const auto& e) {
-    return e.m.type() == 0xB0 && e.m.data1 == 1;
+    return e.m.status == 0xB2 && e.m.data1 == 1;
   }) == 1);
   r.send(Action::StopTrack);
   r.render(85000);
@@ -521,18 +545,28 @@ void independent_live_owner() {
   r.send(Action::LaunchSlot);
   r.render(12);
   auto audible = notes();
-  CHECK(audible.size() == 1 && audible[0].is_note_on() && audible[0].channel() == 2);
+  // Live + Session share the same physical ch2/C4; Arrangement's ch3/G4 is independent.
+  const auto ons = [&](int channel, int pitch) {
+    return std::count_if(audible.begin(), audible.end(), [&](const auto& m) {
+      return m.is_note_on() && m.channel() == channel && m.data1 == pitch && m.data2 == 100;
+    });
+  };
+  CHECK(audible.size() == 2 && ons(2, 60) == 1 && ons(3, 67) == 1);
   r.send(Action::StopTrack);
   r.render(96000);
   audible = notes();
   CHECK(std::none_of(audible.begin(), audible.end(), [](const auto& m) {
-    return m.data1 == 60 && m.is_note_off();
+    return m.channel() == 2 && m.data1 == 60 && m.is_note_off();
   }));
-  CHECK(r.engine.playing());
+  CHECK(std::count_if(audible.begin(), audible.end(), [](const auto& m) {
+    return m.channel() == 3 && m.data1 == 67 && m.is_note_off();
+  }) == 1);
+  CHECK(r.engine.playing() && r.engine.session_state(0).muted);
   r.engine.live_note(0, 60, 0);
   r.render(12);
   audible = notes();
-  CHECK(audible.size() == 1 && audible[0].is_note_off() && audible[0].data1 == 60);
+  CHECK(audible.size() == 1 && audible[0].is_note_off() &&
+        audible[0].channel() == 2 && audible[0].data1 == 60);
   r.stop();
 }
 
@@ -675,14 +709,23 @@ void ui_and_pressure() {
   CHECK(app.start());
   CHECK(app.view() == App::View::Arrangement);
   CHECK(app.engine().workers() == 0);
+  int samples = 0;
+  const auto audio = [&](int frames) {
+    std::array<float, 512> scratch{};
+    while (frames > 0) {
+      const int chunk = std::min(frames, 256);
+      platform.audio_cb(platform.audio_user, scratch.data(), chunk);
+      samples += chunk;
+      frames -= chunk;
+    }
+  };
   const auto frame = [&](uint32_t buttons) {
     platform.set_held(buttons);
     platform.advance_ms(16);
     InputState input;
     platform.poll_input(input);
     CHECK(app.frame(input, canvas));
-    std::array<float, 512> scratch{};
-    platform.audio_cb(platform.audio_user, scratch.data(), 256);
+    audio(256);
   };
   const auto tap = [&](uint32_t button) { frame(button); frame(0); };
   frame(0);
@@ -692,6 +735,10 @@ void ui_and_pressure() {
   CHECK(!app.engine().playing() && !app.engine().session_mode());
 
   // A seeded clip runs with one L1 press. The next L1 queues and then cancels.
+  const int block = Engine::kSubBlock;
+  const int first_grid = (samples + block - 1) / block * block;
+  const int bar_frames = int(std::lround(double(app.project().bar_ticks()) * 60 * Engine::kSampleRate /
+                                         (app.project().tempo * Q)));
   tap(kL);
   CHECK(app.engine().session_mode() && app.engine().session_state(0).active == 0);
   tap(kDown);
@@ -702,7 +749,18 @@ void ui_and_pressure() {
   tap(kR | kR2);
   CHECK(app.view() == App::View::Session && app.engine().session_state(0).active == 1);
   tap(kR | kL);
-  CHECK(app.engine().playing() && app.engine().session_state(0).active == -1);
+  const auto stop_pending = [&] {
+    const auto s = app.engine().session_state(0);
+    return app.engine().playing() && !s.muted && s.active == 1 && s.queued == SessionGrid::kScenes;
+  };
+  CHECK(stop_pending());
+  CHECK(samples < first_grid + bar_frames);
+  audio(first_grid + bar_frames - samples);  // up to (not through) the grid where STOP is due
+  CHECK(stop_pending());
+  audio(block);
+  const auto owners = app.engine().session_states();
+  CHECK(app.engine().playing() && owners[0].muted && owners[0].active == -1 && owners[0].queued == -1);
+  CHECK(!owners[1].muted && owners[1].active == -1 && owners[1].queued == -1);  // still Arrangement
 
   tap(kL2);
   CHECK(app.view() == App::View::Arrangement && app.engine().playing());
