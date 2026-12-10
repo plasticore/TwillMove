@@ -2,6 +2,7 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -382,18 +383,52 @@ void snapshot_burst() {
   engine->play();
   for (unsigned id = 2; id <= 18; ++id) submit(id);
   const bool rejected = book[17].frees == 1 && book[17].freed_by == Role::UI;
+  struct PauseSubmit : Engine::Observer {
+    std::mutex lock;
+    std::condition_variable signal;
+    bool paused = false;
+    bool resume = false;
+    void note_on(int, uint8_t, uint64_t, const MacroParams&) override {}
+    void snapshot_event(SnapshotEvent event, uint64_t generation) override {
+      if (event != SnapshotEvent::BeforeEnqueue || generation != 19) return;
+      std::unique_lock<std::mutex> hold(lock);
+      paused = true;
+      signal.notify_one();
+      signal.wait(hold, [this] { return resume; });
+    }
+  } pause;
+
+  // The UI has collected and is about to enqueue 19, but the callback first
+  // fills outgoing_ while adopting 2..17. Both steps use the public API.
+  auto next = build_snapshot(song, 8, 19);
+  book[18] = {reinterpret_cast<uintptr_t>(next.get()), 19, 0, Role::UI};
+  engine->set_observer(&pause);
+  bool accepted = false;
+  std::thread submitter([&] { accepted = engine->submit(std::move(next)); });
+  {
+    std::unique_lock<std::mutex> hold(pause.lock);
+    applied &= pause.signal.wait_for(hold, std::chrono::seconds(2), [&] { return pause.paused; });
+  }
   applied &= render(callback, 17);
-  bool held_until_collect = true;
+  {
+    std::lock_guard<std::mutex> hold(pause.lock);
+    pause.resume = true;
+  }
+  pause.signal.notify_one();
+  submitter.join();
+
+  bool held_until_collect = accepted;
   for (unsigned i = 0; i < 16; ++i) held_until_collect &= book[i].frees == 0;
+  HeapCounts full_retirement;
+  const bool deferred = render(full_retirement, 17);
   heap_counts = &ui;
   engine->collect_garbage();
   heap_counts = nullptr;
   bool collected = true;
   for (unsigned i = 0; i < 16; ++i)
     collected &= book[i].frees == 1 && book[i].freed_by == Role::UI;
-  applied &= render(callback, 17);
-  submit(19);
   applied &= render(callback, 19);
+  engine->set_observer(nullptr);
 
   heap_role = Role::Teardown;
   heap_counts = &teardown;
@@ -409,12 +444,14 @@ void snapshot_burst() {
                 item.generation, item.frees, role_name(item.freed_by));
   }
   for (const auto& [role, counts] : {std::pair{"warmup_callback", warmup}, {"callback", callback},
-                                     {"ui_submit_collect", ui}, {"teardown", teardown}}) {
+                                     {"callback_full_retirement", full_retirement}, {"ui_submit_collect", ui}, {"teardown", teardown}}) {
     std::printf("RT-03 actual role=%s ordinary_new=%u ordinary_delete=%u\n",
                 role, counts.allocations, counts.frees);
   }
-  result("RT-02", "public_burst_and_recovery", applied && rejected && held_until_collect && collected && freed);
+  result("RT-02", "public_burst_and_recovery", applied && deferred && rejected && held_until_collect && collected && freed);
   result("RT-03", "ordinary_new_delete_in_safe_callback", callback.allocations == 0 && callback.frees == 0);
+  result("RT-03", "ordinary_new_delete_at_full_retirement",
+         deferred && full_retirement.allocations == 0 && full_retirement.frees == 0);
 }
 
 std::vector<Engine::MidiEvent> take_notes(Engine& engine) {
