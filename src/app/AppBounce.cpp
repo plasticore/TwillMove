@@ -60,7 +60,7 @@ int App::bounce_frames(const Project& project, Tick ticks) {
   return frames <= std::numeric_limits<int>::max() ? int(std::llround(frames)) : 0;
 }
 
-int App::bounce_target_track(int source) const {
+int App::bounce_target_track(int source, bool left, bool right) const {
   const int playable = std::min(int(project_.tracks.size()), p_.max_tracks());
   const int n = std::min(playable, SessionGrid::kColumns);
   const bool transfer_solo = project_.tracks[size_t(source)].solo;
@@ -75,17 +75,18 @@ int App::bounce_target_track(int source) const {
     // but nothing references does not count, as a bounce replaces the sound, not its clips.
     if (!t.arrangement.empty()) continue;
     const int col = session_grid_.column_for_track(t.session_id);
-    if (col >= 0) {
-      const auto& column = session_grid_.columns[size_t(col)];
-      const auto used = [](ClipId id) { return id != 0; };
-      if (std::any_of(column.clips.begin(), column.clips.end(), used) ||
-          std::any_of(column.stops.begin(), column.stops.end(), [](bool stop) { return stop; }) ||
-          std::any_of(column.fills.begin(), column.fills.end(), used)) continue;
-    }
+    if (col < 0 || session_grid_.track_index(project_, col) != i) continue;
+    const auto& column = session_grid_.columns[size_t(col)];
+    const auto used = [](ClipId id) { return id != 0; };
+    if (std::any_of(column.clips.begin(), column.clips.end(), used) ||
+        std::any_of(column.stops.begin(), column.stops.end(), [](bool stop) { return stop; }) ||
+        std::any_of(column.fills.begin(), column.fills.end(), used)) continue;
     const auto* group = bounce_group(project_, t);
     if (t.mute || !(t.level > 0) || !std::isfinite(t.level) || !bounce_route_open(project_, t)) continue;
     if (any_solo && !(t.solo || transfer_solo || (group && group->solo))) continue;
-    if (group && ((t.pan <= -1 && group->pan >= 1) || (t.pan >= 1 && group->pan <= -1))) continue;
+    // Stereo sampler pan and Group pan are balance controls, not mono panners.
+    if (!(left && t.pan < 1 && (!group || group->pan < 1)) &&
+        !(right && t.pan > -1 && (!group || group->pan > -1))) continue;
     return i;
   }
   return -1;
@@ -243,8 +244,10 @@ bool App::bounce_clip(int source, ClipId clip_id, bool to_sampler) {
     message("Raise the Master to audition the bounce", 4);
     return false;
   }
-  const int target = bounce_target_track(source);
-  if (target < 0) { message("Bounce needs an audible empty track; check Mute, Solo and Group levels", 4); return false; }
+  if (bounce_target_track(source) < 0) {
+    message("Bounce needs an audible empty track; check Mute, Solo and Group levels", 4);
+    return false;
+  }
   if (!capture_file_supported(p_.portable_root_fd())) { message("No protected WAV folder", 4); return false; }
   const int frames = bounce_frames(project_, clip->length);
   if (frames <= 0 || uint64_t(frames) > kCaptureFileMaxFrames) {
@@ -286,6 +289,16 @@ bool App::bounce_clip(int source, ClipId clip_id, bool to_sampler) {
     }
     wav = encode_wav16(pcm.data(), frames);
   }
+  // Inspect the actual encoded take before publication: playable notes may still produce
+  // silence (probability, automation, or values that round to zero in PCM16).
+  bool left = false, right = false;
+  for (size_t i = 44; i + 3 < wav.size() && !(left && right); i += 4) {  // canonical stereo WAV
+    left |= (wav[i] | wav[i + 1]) != 0;
+    right |= (wav[i + 2] | wav[i + 3]) != 0;
+  }
+  if (!left && !right) { message("Bounce rendered silence; source unchanged", 4); return false; }
+  const int target = bounce_target_track(source, left, right);
+  if (target < 0) { message("Bounce: check the empty track and Group pan", 4); return false; }
   std::string path, logical, error;
   if (!publish_rendered_sample(wav, bounce_basename(from.name, bars, to_sampler), logical, path, error)) {
     message("Bounce not assigned: " + error, 5);

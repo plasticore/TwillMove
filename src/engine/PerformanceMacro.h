@@ -10,8 +10,6 @@
 
 namespace twill {
 
-enum class PerformanceFilter : uint8_t { Off, HighPass, LowPass };
-
 struct PerformanceMacroRequest {
   uint64_t project = 0, stop = 0, solo = 0;
   uint8_t muted_groups = 0;
@@ -45,17 +43,21 @@ class PerformanceMacroDsp {
     if (snapshot && (gated_ || request_.solo || request_.muted_groups)) bind(*snapshot);
   }
 
+  void reset() {
+    request_ = {};
+    gated_ = false;
+    tracks_ = {};
+    groups_ = {};
+    ids_ = {};
+    filter_mix_ = {};
+    high_.clear();
+    low_.clear();
+  }
+
   void adopt(const Snapshot* old, const Snapshot& next) {
     if (!same_mix_project(old, next)) {
       // The old project's effects must never touch the new project's first sample.
-      request_ = {};
-      gated_ = false;
-      tracks_ = {};
-      groups_ = {};
-      ids_ = {};
-      filter_mix_ = {};
-      high_.clear();
-      low_.clear();
+      reset();
     } else if (gated_ || request_.solo || request_.muted_groups) {
       bind(next);
     }

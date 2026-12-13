@@ -844,6 +844,17 @@ bool Track::operator==(const Track& o) const {
          mute == o.mute && solo == o.solo && arrangement == o.arrangement;
 }
 
+bool valid_actions(const std::vector<PerformanceAction>& actions) {
+  if (actions.size() > kMaxActions) return false;
+  Tick previous = 0;
+  for (const auto& a : actions) {
+    if (a.start < previous || a.end <= a.start || a.end > kMaxActionTick || a.filter > PerformanceFilter::LowPass ||
+        (a.muted_groups & ~3u) || (!a.muted_groups && a.filter == PerformanceFilter::Off)) return false;
+    previous = a.end;
+  }
+  return true;
+}
+
 bool Project::operator==(const Project& o) const {
   return name == o.name && tempo == o.tempo && time_sig_num == o.time_sig_num &&
          time_sig_den == o.time_sig_den && loop == o.loop && loop_start == o.loop_start &&
@@ -851,7 +862,7 @@ bool Project::operator==(const Project& o) const {
          performance_axes == o.performance_axes && mix_groups == o.mix_groups &&
          group_inserts == o.group_inserts && master_insert == o.master_insert &&
          mix == o.mix && midi_clock == o.midi_clock && swing == o.swing && swing_grid == o.swing_grid &&
-         tracks == o.tracks &&
+         actions == o.actions && tracks == o.tracks &&
          clips == o.clips && next_clip_id == o.next_clip_id;
 }
 
@@ -881,7 +892,7 @@ void Project::set_time_signature(int num, int den) {
 }
 
 Tick Project::song_end() const {
-  Tick end = 0;
+  Tick end = actions.empty() ? 0 : actions.back().end;
   for (const Track& t : tracks)
     for (const Placement& pl : t.arrangement) end = std::max(end, pl.start + pl.length);
   return end;

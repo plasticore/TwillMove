@@ -398,11 +398,11 @@ bool App::create_clip_in_session_roll() {
   return session_editor_clip_ != 0;
 }
 
-void App::play_session_editor() {
+void App::play_session_editor(bool immediate) {
   if (fill_roll() || !open_clip() || !focus_session_slot(session_editor_)) return;
   roll_->finish_edit();
   close_inspector();
-  send_session(Engine::SessionAction::LaunchSlot, true);
+  send_session(Engine::SessionAction::LaunchSlot, immediate, !immediate);
 }
 
 void App::open_session_reference_menu(SessionSlotKey key) {
@@ -523,6 +523,118 @@ void App::choose_session_variant(SessionSlotKey source) {
   session_route_panel_ = true;
 }
 
+void App::collect_scene_menu() {
+  if (engine_->session_take().status.load() != SessionTake::Idle) {
+    message("Finish and review or discard the take first", 3); return;
+  }
+  if (!engine_->playing() || !engine_->session_mode() || !can_duplicate_live_session_clip()) return;
+  struct ScenePick {
+    uint64_t epoch, generation, revision, request, stop;
+    std::array<SessionSlot, SessionGrid::kColumns> cells{};
+    std::array<uint64_t, SessionGrid::kColumns> runs{};
+    std::array<int, SessionGrid::kColumns> rows{};
+    std::vector<int> free;
+    int index = 0;
+    bool linked = false, leave_empty = false;
+  };
+  auto pick = std::make_shared<ScenePick>();
+  pick->epoch = session_grid_.epoch;
+  pick->generation = session_grid_.generation;
+  pick->revision = history_.revision();
+  pick->request = session_request_;
+  pick->stop = engine_->stop_generation();
+  // The single packed route word is authoritative. Stamps only corroborate
+  // ownership and note adoption; they are never used to assemble a row.
+  auto validate = [this, pick](bool first) {
+    if (!engine_->playing() || !engine_->session_mode() || engine_->stop_generation() != pick->stop ||
+        session_grid_.epoch != pick->epoch || session_grid_.generation != pick->generation ||
+        history_.revision() != pick->revision || synced_revision_ != pick->revision ||
+        engine_->playing_revision() != snapshot_counter_ || session_request_ != pick->request ||
+        engine_->fill_status().mask || !can_duplicate_live_session_clip()) {
+      message("Wait for Session, Fill or edits to settle", 3); return false;
+    }
+    const auto states = engine_->session_states();
+    bool any = false;
+    for (int col = 0; col < SessionGrid::kColumns; ++col) {
+      const int track = session_grid_.track_index(project_, col);
+      if (track < 0) continue;
+      const auto state = states[col];
+      if (state.queued >= 0) return false;
+      const int source = state.muted ? -2 : state.active;
+      SessionSlot cell{0, true};  // unclaimed silence is explicit unless user chooses Continue
+      uint64_t run = 0;
+      if (state.active >= 0) {
+        const auto key = session_grid_.slot_key(state.active, col);
+        const auto slot = session_grid_.slot(key);
+        const auto stamp = engine_->session_capture(col);
+        if (!slot || !slot->clip || slot->stop || !stamp.run || stamp.epoch != key.epoch ||
+            stamp.track != key.track || stamp.scene != key.scene || stamp.clip != slot->clip ||
+            std::any_of(session_note_edits_.begin(), session_note_edits_.end(), [&](const auto& edit) {
+              return edit.run == stamp.run && edit.clip == stamp.clip && edit.key.track == key.track &&
+                     edit.revision > stamp.note_revision;
+            })) {
+          message("Wait for note edits or unmute the active track", 3); return false;
+        }
+        any = true;
+        cell = *slot;
+        run = stamp.run;
+      }
+      if (first) {
+        pick->rows[col] = source;
+        pick->cells[col] = cell;
+        pick->runs[col] = run;
+      } else if (pick->rows[col] != source || !(pick->cells[col] == cell) || pick->runs[col] != run) {
+        message("Playback changed; collect again", 3); return false;
+      }
+    }
+    // Never silently omit an Arrangement-owned part, including tracks beyond column eight.
+    for (const auto& track : project_.tracks) {
+      const int col = session_grid_.column_for_track(track.session_id);
+      if (col >= 0 && (states[col].active >= 0 || states[col].muted)) continue;
+      if (!track.arrangement.empty()) {
+        message("Arrangement backing: STOP or launch that track first", 4); return false;
+      }
+    }
+    if (!any) { message("Launch a Session clip first", 3); return false; }
+    return true;
+  };
+  if (!validate(true)) return;
+  const auto layout = session_grid_.file_layout(project_);
+  for (int row = 0; row < SessionGrid::kScenes; ++row) {
+    if (std::none_of(layout.tracks.begin(), layout.tracks.end(), [row](const auto& t) {
+          return t[row].clip || t[row].stop;
+        }) && std::none_of(session_grid_.song.begin(), session_grid_.song.end(), [&](const auto& part) {
+          return part.scene == session_grid_.scenes[row];
+        })) pick->free.push_back(row);
+  }
+  if (pick->free.empty()) { message("No free Scene. Clear an unused row first", 4); return; }
+  std::string summary;
+  for (int col = 0; col < SessionGrid::kColumns; ++col)
+    if (pick->cells[col].clip) summary += "T" + std::to_string(col+1) + ":" + std::to_string(pick->rows[col]+1) + " ";
+  std::vector<InspectorField> fields;
+  fields.push_back({"Free row", [pick] { return std::to_string(pick->free[pick->index]+1) + " / empty"; },
+      [pick](int d, bool) { pick->index = std::clamp(pick->index+d, 0, int(pick->free.size())-1); }});
+  fields.push_back({"Source rows", [summary] { return summary; }, nullptr});
+  fields.push_back({"Clips", [pick] { return std::string(pick->linked ? "Linked edits" : "Independent"); },
+      [pick](int, bool) { pick->linked = !pick->linked; }});
+  fields.push_back({"Silent columns", [pick] { return std::string(pick->leave_empty ? "Empty: continue" : "STOP"); },
+      [pick](int, bool) { pick->leave_empty = !pick->leave_empty; }});
+  fields.push_back({"Save Scene", [pick] { return "Row " + std::to_string(pick->free[pick->index]+1); }, nullptr,
+      [this, pick, validate] {
+        if (!validate(false)) return;
+        auto cells = pick->cells;
+        if (pick->leave_empty) for (auto& cell : cells) if (cell.stop) cell = {};
+        const int row = pick->free[pick->index];
+        if (!history_.collect_scene(row, cells, pick->linked, pick->epoch, pick->generation, pick->revision)) {
+          message("Scene changed or full; collect again", 3); return;
+        }
+        close_inspector();
+        message("Added Scene " + std::to_string(row+1) + " / playback unchanged", 3);
+      }});
+  open_inspector("Collect playing Scene", std::move(fields), "Relaunch starts at zero. No mixer, Fill or FX changes.");
+  session_route_panel_ = true;
+}
+
 void App::open_session_cell_menu() {
   const auto key = session_grid_.slot_key(session_row_, session_column_);
   const auto slot = session_grid_.slot(key);
@@ -543,7 +655,7 @@ void App::open_session_cell_menu() {
   const InspectorField fill_item{"Edit Fill Scenes", [] { return std::string("8 x 3"); }, nullptr,
                                   [this] { open_fill_scenes(); }};
   if (song_busy() || !slot) {
-    std::vector<InspectorField> items{quantization, clip_length, song_item};
+    std::vector<InspectorField> items{quantization, clip_length, song_item, take_field()};
     if (!engine_->playing() && !session_locked() && !song_busy()) items.push_back(fill_item);
     open_inspector("Session", std::move(items), "The launch grid and new clip length are independent.");
     session_route_panel_ = true;
@@ -555,6 +667,16 @@ void App::open_session_cell_menu() {
   };
   std::vector<InspectorField> items;
   const auto add_keyboard = [&] {
+    const int track = session_grid_.track_index(project_, session_column_);
+    if (track >= 0 && has_sound_preset(project_.tracks[size_t(track)])) {
+      items.push_back({"Edit track sound", [track] { return "T" + std::to_string(track + 1); }, nullptr,
+                       [this, key] {
+        if (!focus_session_slot(key)) { message("Track no longer available"); return; }
+        set_track(session_grid_.track_index(project_, session_column_));
+        show(View::Instrument);
+        input_.wait_for_neutral();
+      }});
+    }
     items.push_back({"Performance keyboard", [] { return std::string("8 pads"); }, nullptr,
                      [this, key] { open_performance(key); }});
   };
@@ -571,9 +693,13 @@ void App::open_session_cell_menu() {
       if (focus_session_slot(key) && send_session(Engine::SessionAction::StopTrack)) close_inspector();
     }});
     add_session_output_fields(items, key);
+    items.push_back(take_field());
     items.push_back(quantization);
     items.push_back(clip_length);
     items.push_back(song_item);
+    if (playing && engine_->session_mode())
+      items.push_back({"Collect Scene", [] { return std::string("Playing cells"); }, nullptr,
+                       [this] { collect_scene_menu(); }});
     add_keyboard();  // X, Up, A still wraps directly to the pads.
     open_inspector("Track " + std::to_string(session_column_ + 1) + " routing", std::move(items),
                    "Clips/scenes use the grid. Track STOP/return: next bar.");
@@ -610,6 +736,7 @@ void App::open_session_cell_menu() {
     items.push_back({"Return to ARP clip", [this] { return arp_take_text(); }, nullptr,
                      [this] { return_to_arp_clip(); }});
   add_session_output_fields(items, key);
+  items.push_back(take_field());
   items.push_back(quantization);
   items.push_back(clip_length);
   items.push_back(song_item);
@@ -628,6 +755,7 @@ void App::open_session_cell_menu() {
 }
 
 void App::update_session_notice() {
+  update_take_notice();
   const auto song = engine_->song_state();
   if (song.result != song_last_result_) {
     song_last_result_ = song.result;
@@ -739,7 +867,8 @@ void App::draw_session(Canvas& c) {
                                            : "A: NEW / EDIT CLIP   X: CELL MENU",
          th.text_secondary);
   const auto song = engine_->song_state();
-  const std::string mode = song.active ? (song.entry >= 0 ? "SONG: SECTION " + std::to_string(song.entry + 1) : "SONG: STARTING")
+  const std::string mode = engine_->session_take().status.load() != SessionTake::Idle ?
+      "TAKE: " + take_field().value() : song.active ? (song.entry >= 0 ? "SONG: SECTION " + std::to_string(song.entry + 1) : "SONG: STARTING")
                                        : engine_->playing() ? "TRANSPORT: PLAYING" : "TRANSPORT: STOPPED";
   c.text(body, content_.right() - u(8) - body.measure(mode.c_str()), y + int(u(17)), mode.c_str(), th.text);
   const char* keys = control && arp_matches_input(performance_.focus)

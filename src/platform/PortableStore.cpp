@@ -537,6 +537,15 @@ bool portable_list(int root, std::vector<std::string>& out, std::string& err) {
   return true;
 }
 
+bool portable_previous_available(int root, const std::string& leaf) {
+  std::string error, id;
+  if (!valid_root(root, error) || !portable_leaf(leaf)) return false;
+  auto shelf = directory(root, "portable", error);
+  if (!shelf) return false;
+  auto pkg = directory(shelf.get(), leaf + kSuffix, error);
+  return pkg && pointer_read(pkg.get(), "LAST_GOOD", id, error, nullptr);
+}
+
 bool portable_open(int root, const std::string& leaf, bool previous, PortableBundle& out,
                    std::string& err, const PortableIo* io) {
   err.clear();
@@ -679,6 +688,7 @@ PortableCommit portable_commit(int root, const std::string& leaf, const std::str
 namespace {
 bool unsupported(std::string& error) { return bad(error, "Portable projects are not available on this platform"); }
 }
+bool portable_previous_available(int, const std::string&) { return false; }
 bool portable_open(int, const std::string&, bool, PortableBundle&, std::string& e, const PortableIo*) { return unsupported(e); }
 PortableCommit portable_commit(int, const std::string&, const std::string&, const PortableBundle&, std::string& e,
                                const PortableIo*) { unsupported(e); return PortableCommit::Failed; }

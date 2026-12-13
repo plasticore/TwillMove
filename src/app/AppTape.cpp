@@ -40,12 +40,12 @@ const char* tape_speed_name(TapeDeck::Speed speed) {
 const char* tape_drop_label(App::TapeDrop target) {
   switch (target) {
     case App::TapeDrop::Sampler: return "Sampler >";
-    case App::TapeDrop::Clip: return "Clip    >";
+    case App::TapeDrop::Clip: return "Sampler Clip >";
     default: return "Slicer  >";
   }
 }
 const char* tape_drop_word(App::TapeDrop target) {
-  return target == App::TapeDrop::Sampler ? "Sampler" : target == App::TapeDrop::Clip ? "Clip" : "Slicer";
+  return target == App::TapeDrop::Sampler ? "Sampler" : target == App::TapeDrop::Clip ? "Sampler Clip" : "Slicer";
 }
 int step_tape_bars(int bars, int step) {
   const int n = int(std::size(kTapeBars));
@@ -57,6 +57,31 @@ int step_tape_bars(int bars, int step) {
 int step_tape_source(TapeDeck::Source source, int step) {
   const int n = 3;
   return (int(source) + step + n) % n;
+}
+
+// Solo taps native voices or their track insert. MIDI Out and hosted plug-ins
+// do not feed that tap, even when they can be heard on a different bus.
+bool tape_can_tap(const Track& track) {
+#if TWILL_PLUGINS
+  if (track.instrument == InstrumentType::Plugin) return false;
+#endif
+  return track.instrument != InstrumentType::MidiOut;
+}
+
+// A Drop must not hide a new sample behind an existing mixer gate. Do not
+// alter the user's Solo settings to make a silent destination appear valid.
+bool tape_route_open(const Project& p, const Track& track, int max_tracks,
+                     bool left = true, bool right = true) {
+  if (track.mute || !(track.level > 0) || !std::isfinite(track.level)) return false;
+  const auto* bus = track.mix_group ? &p.mix_groups[size_t(track.mix_group - 1)] : nullptr;  // validated
+  if (bus && (bus->mute || !(bus->level > 0))) return false;
+  if (!track.solo && !(bus && bus->solo)) {
+    const int count = std::min(max_tracks, int(p.tracks.size()));
+    for (int i = 0; i < count; ++i) if (p.tracks[size_t(i)].solo) return false;
+    for (const auto& group : p.mix_groups) if (group.solo) return false;
+  }
+  return (left && track.pan < 1 && (!bus || bus->pan < 1)) ||
+         (right && track.pan > -1 && (!bus || bus->pan > -1));
 }
 }  // namespace
 
@@ -92,7 +117,7 @@ bool App::tape_open() {
   if (tape_source_ == TapeDeck::Source::SoloTrack) {
     if (track_ < 0 || track_ >= int(project_.tracks.size()) ||
         !project_.tracks[size_t(track_)].session_id ||
-        project_.tracks[size_t(track_)].instrument == InstrumentType::MidiOut) {
+        !tape_can_tap(project_.tracks[size_t(track_)])) {
       message("Select an audio track before opening a Solo Track tape", 4);
       return false;
     }
@@ -112,7 +137,12 @@ bool App::tape_open() {
       message("Mix + Ext In needs a 48 kHz input; this one runs at " + std::to_string(info.sample_rate), 5);
       return false;
     }
-    tape_input_channels_ = info.channels > 0 ? info.channels : 1;
+    if (!Platform::valid_capture_format(info.sample_rate, info.channels)) {
+      p_.capture_close();
+      message("Unsupported Mix + Ext In channel count", 4);
+      return false;
+    }
+    tape_input_channels_ = info.channels;
     tape_input_open_ = true;
     p_.capture_monitor(false, 0, 0);  // external monitoring stays off: it feeds back
   }
@@ -141,7 +171,7 @@ bool App::tape_open() {
   tape_closing_ = false;
   tape_open_bars_ = tape_bars_;
   tape_committed_ = true;  // an empty tape has nothing to lose
-  tape_arm_pending_ = tape_input_lost_ = tape_solo_degraded_ = false;
+  tape_arm_pending_ = tape_input_lost_ = tape_input_incomplete_ = tape_solo_degraded_ = false;
   tape_saved_version_ = 0;
   tape_project_ = mix_project_generation_;
   tape_solo_id_ = solo;
@@ -237,6 +267,10 @@ bool App::tape_overdub() {
     return false;
   }
   if (tape_closing_ || tape_drop_pending() || portable_busy()) return false;
+  if (project_.tempo != tape_open_tempo_ || project_.bar_ticks() != tape_open_bar_ || tempo_override_) {
+    message("Restore the tape's original tempo and meter before overdubbing", 4);
+    return false;
+  }
   if (tape_input_lost_ || (tape_solo_id_ && tape_source_track() < 0)) {
     message("Overdub source no longer available. Close and reopen the tape", 4);
     return false;
@@ -255,6 +289,7 @@ bool App::tape_undo() {
       (state == TapeDeck::State::Playing && deck.undo_available());
   if (!undoable) { message("Nothing to undo on the tape", 3); return false; }
   if (tape_closing_ || tape_drop_pending() || !deck.act(TapeDeck::Action::Undo)) return false;
+  tape_input_incomplete_ = false;  // undo restores the complete pre-overdub recording
   tape_committed_ = false;
   message("Tape undo requested", 2);
   invalidate_all();
@@ -271,9 +306,12 @@ bool App::tape_cancel() {
 }
 
 void App::tape_lose_input(const char* reason) {
+  // Losing a device after a completed take cannot invalidate recorded audio.
+  // A fault while writing does invalidate this version, not an earlier Undo.
+  tape_input_incomplete_ = engine_->tape().take_in_progress();
   if (tape_input_open_) { p_.capture_close(); tape_input_open_ = false; }
   tape_input_lost_ = true;
-  message(std::string(reason) + ". Close and reopen the tape", 5);
+  message(std::string(reason) + (tape_input_incomplete_ ? ". Take incomplete" : ". Reopen to record again"), 5);
   invalidate_all();
 }
 
@@ -291,14 +329,22 @@ void App::pump_tape_input() {
     tape_lose_input("Tape input format changed");
     return;
   }
+  // The input can supply samples before audio_boundary adopts this opening.
+  // They predate any possible Arm and must not be counted as a mailbox overrun.
+  if (!engine_->tape().open_ack()) return;
+  if (frames > TapeDeck::kExtFrames) { tape_lose_input("Tape input overrun"); return; }
   tape_push_.resize(2 * frames);
   for (size_t f = 0; f < frames; ++f) {
     const float* in = tape_input_.data() + f * size_t(ch);
+    if (!std::isfinite(in[0]) || (ch > 1 && !std::isfinite(in[1]))) {
+      tape_lose_input("Invalid tape input");
+      return;
+    }
     tape_push_[2 * f] = in[0];
     tape_push_[2 * f + 1] = ch >= 2 ? in[1] : in[0];
   }
   if (engine_->tape().ext_push(tape_push_.data(), frames) != frames)
-    tape_lose_input("Tape input overrun; the capture is incomplete");
+    tape_lose_input("Tape input overrun");
 }
 
 bool App::tape_set_speed(TapeDeck::Speed speed) {
@@ -412,7 +458,8 @@ bool App::tape_uncommitted() const {
   const auto state = deck.state();
   if (state == TapeDeck::State::Empty || state == TapeDeck::State::Closed)
     return tape_arm_pending_;
-  return !tape_committed_ || deck.content_version() != tape_saved_version_;
+  return !tape_committed_ || deck.content_version() != tape_saved_version_ ||
+         deck.speed() != tape_saved_speed_ || deck.reverse() != tape_saved_reverse_;
 }
 
 int App::tape_find_track(uint64_t mix_id) const {
@@ -428,7 +475,7 @@ int App::tape_source_track() const {
   for (int i = 0; i < count; ++i) {
     const auto& track = project_.tracks[size_t(i)];
     if (track.session_id == tape_solo_id_ && track.mix_source_reset == tape_solo_reset_ &&
-        track.instrument != InstrumentType::MidiOut) return i;
+        tape_can_tap(track)) return i;
   }
   return -1;
 }
@@ -437,10 +484,8 @@ bool App::tape_empty_target(int index, TapeDrop target) const {
   if (index < 0 || index >= std::min(int(project_.tracks.size()), p_.max_tracks()) ||
       index == tape_source_track()) return false;
   const auto& track = project_.tracks[size_t(index)];
-  if (track.mute || track.instrument == InstrumentType::MidiOut || !track.arrangement.empty()) return false;
-#if TWILL_PLUGINS
-  if (track.instrument == InstrumentType::Plugin) return false;
-#endif
+  if (!tape_can_tap(track) || !track.arrangement.empty() ||
+      !tape_route_open(project_, track, p_.max_tracks())) return false;
   // Keep any unslotted edited material too. A track owns one instrument; editing that
   // instrument must not silently revoice an old clip when it is inserted again.
   for (const Clip& clip : project_.clips)
@@ -457,8 +502,20 @@ bool App::tape_empty_target(int index, TapeDrop target) const {
 
 bool App::tape_drop_allowed() {
   if (tape_project_ != mix_project_generation_ || tape_closing_) return false;
-  if (tape_input_lost_) {
-    message("Tape input was interrupted. Drop refused; close and reopen the tape", 5);
+  if (tape_solo_id_ && (tape_solo_degraded_ || tape_source_track() < 0)) {
+    message("Solo source changed. Tape kept; no track was replaced", 5);
+    return false;
+  }
+  if (tape_input_incomplete_) {
+    message("Tape input was interrupted. Undo the incomplete pass or close the tape", 5);
+    return false;
+  }
+  if (engine_->tape().rendered_frames() > kCaptureFileMaxFrames) {
+    message("Drop is limited to 30 s. Increase the tape speed", 5);
+    return false;
+  }
+  if (!valid_mix_routing(project_) || !valid_insert_fx(project_) || !(project_.mix.master > 0)) {
+    message("Check the Master level and mixer before dropping", 4);
     return false;
   }
   if (song_busy() || recording_ || sampling_ || arp_.take || music_capture_claimed() ||
@@ -491,8 +548,8 @@ bool App::tape_drop(TapeDrop target) {
       if (tape_empty_target(i, target)) { to = i; break; }
   }
   if (to < 0) {
-    message(target == TapeDrop::Clip ? "Select an empty, unmuted Session track for the tape clip"
-                                    : "No empty, unmuted track for the tape", 4);
+    message(target == TapeDrop::Clip ? "Choose an audible empty Session track for the Sampler Clip"
+                                    : "Need an audible empty track. Check Solo, Mute and Group levels", 4);
     return false;
   }
   const uint64_t token = deck.request_read();
@@ -575,6 +632,17 @@ void App::finish_tape_drop() {
   std::string path, error;
   auto wav = encode_wav16(pcm.get(), int(frames));
   pcm.reset();
+  // Even an apparently open route can eliminate all signal from a
+  // one-sided recording. Inspect the actual stereo PCM16 before publication.
+  bool left = false, right = false;
+  for (size_t i = 44; i + 3 < wav.size() && !(left && right); i += 4) {
+    left |= (wav[i] | wav[i + 1]) != 0;
+    right |= (wav[i + 2] | wav[i + 3]) != 0;
+  }
+  if (!tape_route_open(project_, project_.tracks[size_t(to)], p_.max_tracks(), left, right)) {
+    message((left || right) ? "Check the destination pan. Tape kept" : "Silent take. No track was changed", 5);
+    return;
+  }
   const std::string base = "Tape " + std::to_string(tape_open_bars_) +
       (tape_open_bars_ == 1 ? " bar " : " bars ") + tape_drop_word(target);
   std::string logical;
@@ -607,12 +675,13 @@ void App::finish_tape_drop() {
   history_.end_group();
 
   tape_saved_version_ = version;
+  tape_saved_speed_ = deck.speed();
+  tape_saved_reverse_ = deck.reverse();
   tape_committed_ = true;
   session_grid_.refresh(project_, p_.max_tracks());
   const bool still_on_tape = tape_panel();
   if (still_on_tape) close_inspector();
-  message(std::string("Dropped the tape to ") + tape_drop_word(target) + ": " + path +
-      (tape_solo_degraded_ ? " (source changed mid-take)" : ""), 5);
+  message(std::string("Dropped the tape to ") + tape_drop_word(target) + ": " + path, 5);
   if (still_on_tape && target != TapeDrop::Clip && col >= 0) open_performance(session_grid_.slot_key(session_row_, col));
   invalidate_all();
 }
@@ -644,7 +713,8 @@ void App::draw_tape(Canvas& c) {
     case TapeDeck::State::Overdub: state = "OVERDUB"; break;
     default: break;
   }
-  if (tape_input_lost_) state = "INPUT LOST: CLOSE AND REOPEN";
+  if (tape_input_lost_) state = tape_input_incomplete_ ? "INPUT LOST: INCOMPLETE TAKE" :
+      deck.state() == TapeDeck::State::Playing ? "INPUT LOST: DROP STILL AVAILABLE" : "INPUT LOST: REOPEN";
   else if (tape_drop_pending()) state = "PREPARING DROP";
   else if (tape_solo_degraded_) state = "SOLO SOURCE LOST: PARTIAL TAKE";
   line(40, state, theme_.text_secondary);

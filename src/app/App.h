@@ -76,6 +76,7 @@ class App {
   EditHistory& history() { return history_; }
   Engine& engine() { return *engine_; }
   ArrangementView& arrangement() { return *arrangement_; }
+  uint64_t section_project_id() const { return mix_project_generation_; }
   const Theme& theme() const { return theme_; }
   bool mix_transport_busy() const {
     return engine_->playing() || input_.pressed(kStart) || session_locked() || sampling_ || recording_;
@@ -188,7 +189,7 @@ class App {
   // Arms or disarms recording from MIDI (the settings panel's "Record from MIDI").
   void toggle_recording();
   // A panel listing every button combination.
-  void open_controls();
+  void open_controls(int page = -1, int focus = 0);
   bool quit_menu_open() const { return quit_menu_; }
   std::vector<std::string> quit_menu_items() const;  // as shown, top first
   View view() const { return view_; }
@@ -204,6 +205,8 @@ class App {
   // (copy_sound()) as one undoable edit and plays a note; the list stays open to try the next.
   // A kit's list starts with the factory kit.
   void open_sound_presets(int track);
+  void open_collection_browser();
+  void open_voice_macros();
   void save_sound_preset(int track);  // asks for a name, starting from the track's
   static constexpr const char* kSoundsFolder = "sounds";
   static constexpr const char* kKitsFolder = "kits";
@@ -324,6 +327,7 @@ class App {
   enum class TapeDrop : uint8_t { Slicer = 0, Sampler, Clip };
   bool tape_drop(TapeDrop target);  // queues a stable PCM read; completion happens in frame()
   bool tape_drop_pending() const { return tape_drop_token_ != 0; }
+  bool tape_owns_input() const { return tape_input_open_; }
   // True while the tape holds a take the project does not have: exiting would lose it.
   bool tape_uncommitted() const;
   bool has_unsaved_changes();  // compared with its file in projects/ (true if it has none)
@@ -336,6 +340,7 @@ class App {
   // Browser/recorder picks are explicit NEW source selections. A portable song binds them by
   // content immediately, even if a previous version used the same global filename.
   std::shared_ptr<const SampleData> pick_sample_source(const std::string& path, std::string& logical, std::string& error, bool keep = true);
+  int sample_slice_count(const Track& track) const;  // applicable pitches in a loaded Slicer
   size_t loaded_samples() const { return samples_.size(); }
   size_t loaded_sample_bytes() const;
   size_t multisample_bytes(const std::string& preset) const;  // its samples' share of the memory
@@ -384,6 +389,7 @@ class App {
 
  private:
   void handle_global();
+  uint32_t navigation_buttons(const InputState& input, bool suspended);
   // The quit menu, where Menu is for quitting (Platform::menu_quits: sndstation): over whatever
   // shows, a plugin's screen too, until A on an item, B or Menu.
   struct QuitItem {
@@ -435,6 +441,73 @@ class App {
   void draw_notice(Canvas& c);
   void sync_engine();
   void autosave(bool force);
+  // UI-only recent works. The version digest binds file coordinates to one exact save.
+  struct Draft {
+    char kind = 'A';  // A restart checkpoint, N named project, P portable project
+    std::string name, version, stamp, preview;
+    int track = 0, row = 0;
+    bool session = false;
+  };
+  std::vector<Draft> drafts_;
+  std::string draft_status_, draft_open_status_;
+  bool draft_preview_ = false, draft_index_failed_ = false, draft_recovered_ = false;
+  bool draft_copy_name_ = false;
+  void read_drafts();
+  bool write_drafts();
+  void open_drafts();
+  void open_quick_start();
+  void start_quick_project(bool from_template);
+  int quick_voice_ = 0;
+  int collection_index_ = 0;
+  void open_collection_project(bool demo);
+  struct VoiceChoice {
+    int id = -1;
+    std::string key, name, path;
+  };
+  struct VoiceBrowser {
+    int track = -1, filter = 0, cursor = 0;
+    uint64_t epoch = 0, revision = 0, identity = 0, reset = 0;
+    std::vector<VoiceChoice> choices;
+    std::vector<int> visible;
+    std::optional<Track> projection;
+    std::map<std::string, std::string> pending_assets;
+    std::string error, confirmed;
+    bool ping = false, waiting = false;
+  } voices_;
+  uint64_t voice_ticket_ = 0, synced_voice_ticket_ = 0;
+  void filter_voices(int dir);
+  void preview_voice(int dir);
+  void accept_voice();
+  void toggle_voice_favorite();
+  bool voice_current() const;
+  void cancel_voice();
+  void voice_input();
+  void audition_voice();
+  void update_voice_browser();
+  int voice_preset_for_play_ = -1;
+  uint64_t voice_preset_revision_ = ~uint64_t(0), voice_preset_track_ = 0;
+  int play_voice_index(const Track& t);
+  void draft_actions(Draft draft);
+  void draft_resume(Draft draft, bool previous);
+  void save_draft_preview(bool scene);
+  void draft_save_copy();
+  void draft_report_open();
+  void remember_draft(char kind, const std::string& name, const std::string& version,
+                      bool opening = false, bool previous = false, bool resume = false,
+                      const Draft* position = nullptr);
+  // Only Load/Continue of a current named file, or its verified publication, grants
+  // permission to replace it. Never infer this receipt from autosave bytes or title.
+  struct NamedSave { std::string leaf, title, version; } named_save_;
+  bool checkpoint_song(const std::string& path, const std::vector<uint8_t>& bytes,
+                       const std::string* expected_version = nullptr);
+  bool save_named_project(const std::string& requested, bool copy);
+  bool write_named_copy(const std::string& name);
+  bool load_checkpoint(const std::string& path, const std::string& name, bool previous, bool resume,
+                       const Draft* selected = nullptr);
+  void draft_save_failed(const std::string& detail, bool restart = false);
+  bool draft_can_switch();
+  void remember_position(Draft& d) const;
+  void remember_departure();
   void layout(const Canvas& c);
   void draw(Canvas& c);
   void draw_top_bar(Canvas& c);
@@ -468,6 +541,9 @@ class App {
   bool tape_committed_ = true;  // cleared as soon as any take-changing command is accepted
   bool tape_arm_pending_ = false, tape_input_lost_ = false, tape_solo_degraded_ = false;
   uint64_t tape_saved_version_ = 0;
+  TapeDeck::Speed tape_saved_speed_ = TapeDeck::Speed::Normal;
+  bool tape_saved_reverse_ = false;
+  bool tape_input_incomplete_ = false;
   uint64_t tape_project_ = 0, tape_solo_id_ = 0, tape_solo_reset_ = 0;
   float tape_open_tempo_ = 0;
   Tick tape_open_bar_ = 0;
@@ -484,7 +560,7 @@ class App {
   TapeDeck::State tape_seen_state_ = TapeDeck::State::Closed;
   void refresh_tape_panel();                // rebuilds the panel when the deck's state changes
   void draw_tape(Canvas& c);
-  int bounce_target_track(int source) const;  // first empty, auditionable Session track
+  int bounce_target_track(int source, bool left = true, bool right = true) const;  // channels with signal
   static const char* bounce_render_problem(const Snapshot& snapshot, int source);
   // Validate and prepare a 48 kHz stereo take before verified publication; bind only on success.
   bool publish_rendered_sample(const std::vector<uint8_t>& wav, const std::string& base,
@@ -624,6 +700,9 @@ class App {
   std::map<std::string, UnusedSample> unused_samples_;
   uint64_t unused_checked_us_ = 0;
   InputTracker input_;
+  uint64_t navigation_stick_source_ = 0;
+  uint32_t navigation_stick_directions_ = 0;
+  bool navigation_stick_centered_ = false;
   float scale_ = 1;
   const bool session_prototype_;
   SessionSlotKey session_editor_;
@@ -654,17 +733,21 @@ class App {
     uint8_t pitch = 0;
     int track = -1;  // original destination; Note Off addresses the original owner's slot
     Engine::SessionCaptureStamp onset{}, last{};  // last confirmed reading from that same run
+    uint8_t velocity = 100, strength = 100;  // frozen on this pad's down edge
   };
   struct Performance {
     SessionSlotKey focus{}, launch_press{};  // the Scene is a launch target, not the current source
     uint64_t track_reset = 0, stop_generation = 0;
     bool armed = false, was_playing = false, control = false;
+    uint32_t written = 0;  // successful physical-note edits in this arm on this track
     uint32_t inhibited_buttons = 0;  // held pads must go up before use in a newly selected layer
     int octave_reference = 60, kit_bank = 0, slice_bank = 0;
+    bool soft = false, l2_tap = false;
+    uint8_t strength = 100;  // live PLAY recording only, not external MIDI
     std::array<PerformancePad, 8> pads{};
     struct Axes {
       uint64_t source = 0, last_us = 0;
-      uint8_t present = 0, centered = 0, touched = 0;
+      uint8_t present = 0, centered = 0, touched = 0, key_axes = 0;
       bool shared_channel = false, inaudible = false;
       std::array<int, 4> route{{-1, -1, -1, -1}};  // instrument, MIDI channel, CC A/B
       PerformanceMapping mapping;
@@ -673,6 +756,52 @@ class App {
       PerformanceAutomation take;
     } axes;
   } performance_;
+  // UI-owned only: accepted PLAY presses, never externally received MIDI or generated playback.
+  struct RecallNote {
+    uint64_t press = 0;
+    int64_t start = 0, end = 0;
+    uint8_t pitch = 0, velocity = 0;
+    uint64_t frame = 0;  // duration across a stopped -> running handoff
+  };
+  struct RecallTake {
+    uint64_t epoch = 0, track = 0, reset = 0, source = 0, generation = 0;
+    InstrumentType instrument = InstrumentType::Macro;
+    SamplerSettings sampler;
+    MacroSettings macro;
+    int num = 0, den = 0;
+    float tempo = 0;
+    bool running = false, limited = false;
+    std::deque<RecallNote> notes;  // bounded to the last eight bars and 512 presses
+    bool matches(const Track& t, const Project& p, uint64_t current_epoch) const;
+  };
+  std::vector<RecallTake> recall_takes_;  // at most one per playable track
+  // Accepted armed presses start here. A successful Clip edit consumes just its own
+  // press; only an actual gap in recording can supersede an earlier free phrase.
+  std::optional<RecallTake> armed_recall_;
+  std::array<uint64_t, 8> recall_held_{};
+  uint64_t recall_press_ = 0, recall_serial_ = 0, synced_recall_ = 0;
+  struct RecallPanel {
+    bool open = false, clipped = false;
+    uint8_t strength = 0;  // raw by default; changing a preview never edits the take
+    int bars = 4;
+    int64_t origin = 0, offset = 0;
+    uint64_t ticket = 0, clock = 0;
+    SessionSlotKey target{};
+    Clip clip;
+  } recall_;
+  const char* recall_blocker(int track, bool capture = false) const;
+  const RecallTake* recall_take(int track) const;
+  RecallTake* recall_slot(uint64_t track);
+  void retain_armed_recall();
+  void recall_on(size_t pad, int track, uint8_t pitch, uint8_t velocity, Engine::RecallClock clock);
+  void recall_off(size_t pad, bool written = false);
+  static Tick performance_onset(Tick local, Tick length, int strength);
+  void open_recall();
+  void close_recall();
+  void update_recall_candidate();
+  void handle_recall(const InputState& state);
+  void draw_recall(Canvas& c);
+  std::string recall_hint(int track) const;
   struct PerformanceMacroUi {
     bool open = false, r2 = false, bare_r2 = false, launch = false, solo = false;
     uint32_t raw = 0, carried = 0, inhibited = 0;
@@ -692,7 +821,6 @@ class App {
   void draw_performance_macro(Canvas& canvas);
   bool session_loop_exporting() const;
   bool performance_open() const { return performance_.focus.epoch != 0; }
-  int performance_slice_count(const Track& track) const;
   static bool same_performance_run(const Engine::SessionCaptureStamp& a, const Engine::SessionCaptureStamp& b) {
     return a.run && a.run == b.run && a.epoch == b.epoch && a.track == b.track &&
            a.scene == b.scene && a.clip == b.clip && a.length == b.length;
@@ -737,7 +865,9 @@ class App {
   void stop_performance_transport();
   void leave_performance(bool finish_notes);
   void release_performance(bool finish_notes);
-  void end_performance_note(PerformancePad& pad, const Engine::SessionCaptureStamp& end);
+  void end_performance_note(size_t index, const Engine::SessionCaptureStamp& end);
+  bool performance_can_write(const Engine::SessionCaptureStamp& stamp) const;
+  const char* performance_record_label() const;
   int performance_track() const;
   uint8_t performance_pitch(int track, size_t pad) const;
   void handle_performance(const InputState& state, uint64_t now);
@@ -774,6 +904,13 @@ class App {
   void refresh_song_view();
   void toggle_song_transport();
   void open_song_actions();
+  struct SongRenderWork;
+  std::shared_ptr<SongRenderWork> song_render_;
+  void review_song_render();
+  void start_song_render();
+  void pump_song_render();
+  bool arrangement_export_ready(bool master);
+  std::string arrangement_range() const;
   void open_song_entry();
   void choose_song_scene(bool replace);
   void preview_song_append();
@@ -786,6 +923,22 @@ class App {
   bool session_edit_panel_ = false;   // only Note-safe Piano Roll panel rows stay actionable live
   std::array<uint16_t, SessionGrid::kColumns> session_seen_routes_{};
   bool session_seen_playing_ = false;
+  struct TakeSource;
+  std::shared_ptr<TakeSource> take_source_;  // UI-owned, never exposed to the live engine
+  bool retain_take_source();
+  bool take_source_current() const;
+  std::unique_ptr<Snapshot> take_reconstruction(std::string& why);
+  void listen_to_take(bool save);
+  static std::string validate_take_audio(const Project&, const Snapshot&);
+  void render_take_wav(std::unique_ptr<Snapshot>, std::vector<std::shared_ptr<const SampleData>>);
+  void launch_song_render(std::shared_ptr<SongRenderWork>);
+  SessionTake::State take_seen_ = SessionTake::Idle;
+  int take_seen_bar_ = 0, take_preview_bar_ = 0;
+  InspectorField take_field();
+  void update_take_notice();
+  void open_session_take();
+  bool build_session_take(SongExportBatch&, std::string& why);
+  void preview_session_take();
   bool session_locked() const;
   void handle_session();
   void move_session_cursor(int rows, int columns);
@@ -798,11 +951,12 @@ class App {
   void mark_editor_note(const SnapSession::NoteEdit& edit);
   void undo_editor_notes(bool redo);
   void open_session_cell_menu();
+  void collect_scene_menu();
   void open_session_reference_menu(SessionSlotKey key);
   void duplicate_session_clip(SessionSlotKey key, bool in_place);
   bool edit_session_cell_allowed();
   bool focus_session_slot(SessionSlotKey key);
-  void play_session_editor();
+  void play_session_editor(bool immediate = true);
   bool send_session(Engine::SessionAction action, bool immediate = false, bool cancel_cue = false);
   bool send_session_at(SessionSlotKey target, Engine::SessionAction action,
                        bool immediate = false, bool cancel_cue = false);
@@ -860,6 +1014,7 @@ class App {
   uint32_t voices_stolen_seen_ = 0;
   uint64_t voices_full_until_us_ = 0;  // "Voices full" shows in the top bar until then
   int inspector_scroll_ = 0;
+  int controls_back_row_ = -1;  // highlighted index row to restore when leaving a Controls page
   bool menu_used_ = false;
   bool menu_panel_ = false;  // the panel open came from tapping Menu: another tap closes it
   std::vector<Note> note_clipboard_;
@@ -872,7 +1027,7 @@ class App {
   };
   ClipTarget selected_clip_target() const;
   void use_clip_clipboard();
-  void copy_clip(const ClipTarget& target);
+  void copy_clip(const ClipTarget& target, bool replace_clipboard = false);
   void paste_clip(const ClipTarget& target);
   void commit_clip_paste(const ClipTarget& target, ClipId expected, bool overdub);
   bool can_paste_clip();

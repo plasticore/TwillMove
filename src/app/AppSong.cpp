@@ -195,7 +195,12 @@ void App::preview_song_append() {
   close_inspector();
   SongExportPreview preview;
   std::string error;
-  if (!preview_song_export(project_, session_grid_, history_, preview, error)) {
+  static_assert(Engine::kSampleRate == 48000 && Engine::kSubBlock <= 12, "Recheck Song Kit tail bounds");
+  const auto sample_frames = [this](const std::string& path) {
+    const auto it = samples_.find(sample_key(path));
+    return it == samples_.end() || !it->second ? 0 : it->second->frames;
+  };
+  if (!preview_song_export(project_, session_grid_, history_, preview, error, sample_frames)) {
     show_notice("Cannot append Song", std::move(error));
     return;
   }
@@ -209,11 +214,11 @@ void App::preview_song_append() {
     {std::to_string(preview.placements) + (preview.placements == 1 ? " new placement" : " new placements"),
      none, nullptr, nullptr, true},
     {"Cancel", none, nullptr, [this] { close_inspector(); }},
-    {"Confirm append", [] { return std::string("One undo"); }, nullptr, [this, preview] {
+    {"Confirm append", [] { return std::string("One undo"); }, nullptr, [this, preview, sample_frames] {
       close_inspector();
       if (!song_editable()) return;
       std::string reason;
-      if (!append_song_export(project_, session_grid_, history_, preview, reason))
+      if (!append_song_export(project_, session_grid_, history_, preview, reason, sample_frames))
         show_notice("Not appended", std::move(reason));
       else message("Appended to Arrangement. Select+B undoes it.", 4);
     }}
@@ -241,6 +246,10 @@ void App::open_song_actions() {
   items.push_back({"Back to Session", none, nullptr, [this] {
     close_inspector(); song_open_ = false; session_launch_press_ = {}; invalidate_all();
   }});
+  if (!active && !engine_->playing() && !session_grid_.song.empty()) {
+    items.push_back({"Render Song WAV", [this] { return std::to_string(song_total_bars_) + " bars"; },
+                     nullptr, [this] { review_song_render(); }});
+  }
   open_inspector("Song actions", std::move(items));
   session_route_panel_ = active || engine_->playing();  // these panels contain no chain edit actions
 }

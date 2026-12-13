@@ -3295,6 +3295,86 @@ void test_tape_drop_follows_reordered_target() {
   CHECK(app.project().find_clip(created) && app.project().find_clip(created)->track == moved);
 }
 
+void test_tape_late_arm_and_input_lifetime() {
+  using Deck = twill::TapeDeck;
+  using Drop = twill::App::TapeDrop;
+  TapeRig rig(true);
+  auto& app = rig.app;
+  auto& engine = app.engine();
+  app.history().set_tempo(125);
+  rig.step();
+  rig.platform.default_input = true;  // synthetic NullPlatform input, no audio device
+  app.set_tape_bars(1);
+  app.set_tape_source(Deck::Source::MixExtIn);
+  CHECK(app.tape_open());
+  // The UI may run before the first callback adopts the tape.
+  rig.platform.capture_feed = {.31f, .62f};
+  app.pump_tape_input();
+  CHECK(app.tape_owns_input());
+  rig.step();
+  const auto origin = engine.frames();
+  const int bar = app.tape_frames_for(1);
+  CHECK(bar == 92160);
+  std::vector<float> stereo(2 * bar);
+  engine.play();
+  engine.render(stereo.data(), bar - 1);  // Arm arrives inside a split scheduler grid.
+  CHECK(app.tape_arm());
+  engine.render(stereo.data(), 2);
+  CHECK(rig.deck().first_frame() == origin + bar);
+  CHECK(rig.deck().state() == Deck::State::Recording);
+  engine.render(stereo.data(), bar);
+  CHECK(rig.deck().state() == Deck::State::Playing);
+  // A later input loss must not strand an already completed take.
+  rig.platform.capture_feed.resize(Deck::kExtFrames + 1);
+  app.pump_tape_input();
+  CHECK(!app.tape_owns_input() && !app.tape_overdub());
+  CHECK(rig.drop(Drop::Sampler));
+  CHECK(!app.tape_uncommitted());
+  CHECK(app.tape_set_reverse(true) && app.tape_uncommitted() && app.save_exit_blocker());
+  CHECK(app.tape_set_reverse(false) && !app.tape_uncommitted());
+  CHECK(app.tape_set_speed(Deck::Speed::Double) && app.tape_uncommitted());
+  CHECK(app.tape_set_speed(Deck::Speed::Normal) && !app.tape_uncommitted());
+}
+
+void test_tape_drop_refusals_preserve_take() {
+  using Deck = twill::TapeDeck;
+  using Drop = twill::App::TapeDrop;
+  TapeRig rig(true);
+  auto& app = rig.app;
+  auto& edits = app.history();
+  const int source = app.track();
+  const int target = int(app.project().tracks.size()) - 1;
+  CHECK(rig.record_take(1, Deck::Source::SoloTrack));
+  auto unchanged = [&] {
+    const auto revision = edits.revision();
+    CHECK(!app.tape_drop(Drop::Sampler));
+    CHECK(edits.revision() == revision && app.tape_uncommitted() && !app.tape_drop_pending());
+    uint64_t n = 0;
+    CHECK(!rig.published(n));
+  };
+  auto track = app.project().tracks[size_t(target)];
+  track.level = 0;
+  edits.change_track(target, track);
+  unchanged();
+  CHECK(edits.undo());
+  edits.set_track_flags(source, false, true, app.project().tracks[size_t(source)].voices);
+  unchanged();
+  CHECK(edits.undo());
+  CHECK(edits.set_track_mix_group(target, 1));
+  auto group = app.project().mix_groups.front();
+  group.mute = true;
+  CHECK(edits.set_mix_group(1, group));
+  unchanged();
+  CHECK(edits.undo());
+  CHECK(app.tape_drop(Drop::Sampler));
+  edits.clear_track(source);  // the request is queued, the read lease has not been granted
+  const auto before = twill::save_project(app.project());
+  rig.step();
+  CHECK(!app.tape_drop_pending() && app.tape_uncommitted());
+  CHECK(twill::save_project(app.project()) == before);
+  unchanged();  // the same replacement must also be caught at request time
+}
+
 void test_tape_panel_and_screen() {
   TapeRig rig(true);
   auto& app = rig.app;
@@ -3387,7 +3467,6 @@ void test_ui_quick_drum_steps() {
   app.history().set_time_signature(7, 8);
   const Tick bar = app.project().bar_ticks();
   CHECK(app.history().set_clip_loop_length(cid, bar * 2 + 67));
-  ui.tap(kX, kL); ui.step(0);
   CHECK(roll.grid_ticks() == Q / 4 && roll.cursor_pitch() == 36);
   const Clip unchanged = ui.clip();
   const auto revision = app.history().revision();
@@ -3447,7 +3526,7 @@ void test_ui_quick_drum_steps() {
   ui.tap(kRight, kL); ui.step(0); CHECK(roll.grid_ticks() == initial_grid);
   auto toggle_pin = [&] {
     ui.tap(kX);
-    CHECK(app.inspector_open() && app.inspector_title() == "Step settings");
+    CHECK(app.inspector_open() && app.inspector_title() == "Step details");
     CHECK(ui.go_to_row("Pin this pad"));
     ui.tap(kA); ui.tap(kX); ui.step(0);
   };
@@ -3458,8 +3537,6 @@ void test_ui_quick_drum_steps() {
   pin(); CHECK(roll.cursor_pitch() == 39);
   CHECK(ui.clip() == unchanged);
   ui.tap(kX, kR); ui.step(0); CHECK(app.clip_clipboard_full());  // global R1+X still wins
-  ui.tap(kY, kL); ui.step(0); CHECK(app.inspector_title() == "Project scale");
-  ui.tap(kB); ui.step(0);
   // Preference persists across restart without editing the user's project or leaking to another kit.
   std::vector<uint8_t> bytes;
   CHECK(ui.platform.read_file("settings.txt", bytes));
@@ -3490,6 +3567,16 @@ void test_ui_note_panel_start_length_snap() {
   const uint8_t pitch = ui.app.roll().cursor_pitch();
   const auto* n = ui.clip().find(id);
   CHECK(n && n->start == Q / 4 && n->length == Q / 4 && n->pitch == pitch);
+  if (!n) return;
+  const twill::Note before = *n;
+  twill::Note muted = before;
+  muted.enabled = false;
+  ui.tap(twill::kX, twill::kL);  // toggle the trigger directly on the time/pitch grid
+  n = ui.clip().find(id);
+  CHECK(n && *n == muted);
+  ui.tap(twill::kA);  // re-enable the same note without leaving the grid
+  n = ui.clip().find(id);
+  CHECK(n && *n == before);
   ui.tap(twill::kX);
   CHECK(ui.app.inspector_open());
   CHECK(ui.go_to_row("Start"));
@@ -4758,7 +4845,7 @@ void test_ui_settings_order() {
   ui.tap(twill::kMenu);
   std::string got;
   for (const twill::InspectorField& f : ui.app.inspector_fields()) got += (got.empty() ? "" : ", ") + f.label;
-  const std::string want = "Song, Name, New project, Load, Save, Render to WAV, Render stems, Music, Tempo, Time signature, Swing, "
+  const std::string want = "Song, Name, New project, Load, Save, Drafts, Render to WAV, Render stems, Music, Tempo, Time signature, Swing, "
                            "Swing on, Key, Scale, MIDI, Record from MIDI, MIDI clock, MIDI devices, Settings, Theme, New song "
                            "names, Output boost, Audio buffer, Help, Controls, About, Quit Twill";
   CHECK_MSG(got == want, "%s", got.c_str());
@@ -6883,6 +6970,116 @@ void test_ui_mixer() {
   CHECK(ui.app.inspector_open());
 }
 
+// Project titles are suggestions, not ownership of the path guessed from the title.
+void test_ui_save_ownership() {
+  using namespace twill;
+  using Bytes = std::vector<uint8_t>;
+  struct Host : NullPlatform {
+    bool full = false, offline = false, race = false;
+    bool create_checkpoint(const char* path, const Bytes& data) override {
+      if (race) write_file(path, {9, 8, 7});
+      return !full && NullPlatform::create_checkpoint(path, data);
+    }
+    bool list_dir(const char* path, std::vector<DirEntry>& out) override {
+      if (offline && std::string(path) == "projects") return false;
+      return NullPlatform::list_dir(path, out);
+    }
+  } host;
+  App app(host, true);
+  CHECK(app.start());
+  Canvas canvas;
+  canvas.resize(1024, 768);
+  auto frame = [&](uint32_t keys) {
+    InputState in;
+    in.held = keys;
+    host.advance_ms(16);
+    app.frame(in, canvas);
+    canvas.take_dirty();
+    std::array<float, 1536> pcm{};
+    host.audio_cb(host.audio_user, pcm.data(), 768);
+  };
+  auto tap = [&](uint32_t keys) { frame(keys); frame(0); frame(0); };
+  auto choose = [&](const std::string& label) {
+    const auto& fields = app.inspector_fields();
+    for (int i = 0; i < int(fields.size()); ++i) if (fields[i].label == label) {
+      app.select_inspector_row(i);
+      tap(kA);
+      return;
+    }
+    CHECK_MSG(false, "No row %s in %s", label.c_str(), app.inspector_title().c_str());
+  };
+  frame(0);
+#if !TWILL_PLUGINS
+  const std::string names[] = {"Late Train", "Late Train 02", "Late Train 03"};
+  const int pitches[] = {36, 37, 39};
+  for (int i = 0; i < 3; ++i) {
+    tap(kMenu);
+    choose("New project");
+    choose("Studio template");
+    if (app.inspector_open()) tap(kA);  // discard the startup demo only
+    CHECK(app.view() == App::View::Session && app.project().clips.empty());
+    tap(kA);
+    CHECK(app.project().clips.size() == 1);
+    if (app.project().clips.empty()) { app.stop(); return; }
+    CHECK(app.history().add_note(app.project().clips.front().id, note_at(0, uint8_t(pitches[i]))) != 0);
+    if (i == 1) { host.advance_ms(4800); frame(0); }  // allow autosave before first Save
+    tap(kMenu);
+    choose("Save");
+    CHECK(app.project().name == names[i] && !app.has_unsaved_changes());
+    tap(kB);
+  }
+  for (int i = 0; i < 3; ++i) {
+    CHECK(app.load_project_file(names[i]));
+    const auto& clips = app.project().clips;
+    CHECK(clips.size() == 1 && clips.front().notes.size() == 1 &&
+          clips.front().notes.front().pitch == pitches[i]);
+    app.history().set_tempo(117 + i);
+    CHECK(app.save_project_file());
+    app.history().undo();
+    CHECK(app.save_project_file());
+    CHECK(app.project().name == names[i] && !app.has_unsaved_changes());
+  }
+  const Bytes original = host.files.at("projects/Late Train.twill");
+  host.files[App::kAutosaveName] = original;
+  {
+    Host restart;
+    restart.files = host.files;
+    App boot(restart, true);
+    CHECK(boot.start());
+    boot.history().set_tempo(137);
+    CHECK(boot.save_project_file() && boot.project().name == "Late Train 04");
+    CHECK(restart.files.at("projects/Late Train.twill") == original);
+    boot.stop();
+  }
+#endif
+  app.new_project();
+  app.project().name = "Bass/A";
+  host.write_file("projects/bass_a.TWILL", {1});
+  CHECK(app.save_project_file() && app.project().name == "Bass/A 02");
+  CHECK(host.files.at("projects/bass_a.TWILL") == Bytes{1});
+  const char* path = "projects/Bass_A 02.twill";
+  const auto saved = host.files.at(path);
+  host.write_file("projects/Renamed.twill", saved);
+  CHECK(app.load_project_file("Renamed"));
+  app.history().set_tempo(143);
+  CHECK(app.save_project_file() && host.files.at("projects/Renamed.twill") != saved && host.files.at(path) == saved);
+  host.write_file("projects/Renamed.twill", saved);  // external replacement
+  CHECK(!app.save_project_file() && app.has_unsaved_changes() && host.files.at("projects/Renamed.twill") == saved);
+  app.new_project();
+  app.project().name = "Full";
+  host.full = true;
+  CHECK(!app.save_project_file() && !host.files.count("projects/Full.twill"));
+  host.full = false;
+  host.offline = true;
+  CHECK(!app.save_project_file() && !host.files.count("projects/Full.twill"));
+  host.offline = false;
+  host.race = true;
+  CHECK(!app.save_project_file() && host.files.at("projects/Full.twill") == (Bytes{9, 8, 7}));
+  host.race = false;
+  CHECK(app.save_project_file() && app.project().name == "Full 02");
+  app.stop();
+}
+
 void test_ui_project_files() {
   UiDriver ui;
   ui.tap(twill::kDown);  // Snare row, bar 1 empty
@@ -6937,7 +7134,7 @@ void test_ui_project_files() {
   CHECK(ui.app.render_stems() == expected);
   int found = 0;
   for (const auto& f : ui.platform.files) {
-    if (f.first.rfind("renders/Eemo stems/", 0) != 0) continue;
+    if (f.first.rfind("renders/Eemo stems/", 0) != 0 || f.first == "renders/Eemo stems/manifest.txt") continue;
     ++found;
     const std::vector<uint8_t>& b = f.second;
     CHECK(b.size() > 58 && b[20] == 3 && b[34] == 32);  // IEEE float, 32 bits
@@ -7541,6 +7738,7 @@ int main(int argc, char** argv) {
       {"ui_recorder_default_fails", test_ui_recorder_default_fails},
       {"ui_recorder_midi_hushed", test_ui_recorder_midi_hushed},
       {"ui_recorder_speakers", test_ui_recorder_speakers},
+      {"ui_save_ownership", test_ui_save_ownership},
       {"ui_project_files", test_ui_project_files},
       {"ui_midi_record_and_clock", test_ui_midi_record_and_clock},
       {"ui_follow_midi_clock", test_ui_follow_midi_clock},
@@ -7564,6 +7762,8 @@ int main(int argc, char** argv) {
       {"Tape_DropTargets", test_tape_drop_targets},
       {"Tape_DropFollowsReorderedTarget", test_tape_drop_follows_reordered_target},
       {"Tape_PanelAndScreen", test_tape_panel_and_screen},
+      {"Tape_LateArmAndInputLifetime", test_tape_late_arm_and_input_lifetime},
+      {"Tape_DropRefusalsPreserveTake", test_tape_drop_refusals_preserve_take},
   };
   int run = 0;
   for (const TestCase& t : tests) {

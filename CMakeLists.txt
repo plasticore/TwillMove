@@ -71,6 +71,7 @@ add_library(twill_core STATIC
   src/engine/Effects.cpp
   src/engine/Engine.cpp
   src/engine/EngineSession.cpp
+  src/engine/EngineTake.cpp
   src/engine/EngineFill.cpp
   src/engine/EngineArp.cpp
   src/engine/EnginePerformance.cpp
@@ -97,12 +98,16 @@ add_library(twill_core STATIC
   src/app/AppCapture.cpp
   src/app/CaptureFile.cpp
   src/app/AppPortable.cpp
+  src/app/AppDrafts.cpp
   src/app/AppSession.cpp
   src/app/AppTape.cpp
   src/app/AppBounce.cpp
   src/app/AppArp.cpp
   src/app/AppSong.cpp
+  src/app/AppSongRender.cpp
+  src/app/AppTake.cpp
   src/app/AppPerformance.cpp
+  src/app/AppRecall.cpp
   src/app/AppPerformanceAxes.cpp
   src/app/AppPerformanceMacro.cpp
   src/app/AppFill.cpp
@@ -115,6 +120,8 @@ add_library(twill_core STATIC
   src/app/ArrangementView.cpp
   src/app/DemoSong.cpp
   src/app/FactorySounds.cpp
+  src/app/FactoryCollections.cpp
+  src/app/AppCollections.cpp
   src/app/InstrumentView.cpp
   src/app/MixerView.cpp
   src/app/DrumQuick.cpp

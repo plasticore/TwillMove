@@ -125,6 +125,10 @@ class NullPlatform : public Platform {
     files[rel(name)] = data;
     return true;
   }
+  bool create_checkpoint(const char* name, const std::vector<uint8_t>& data) override {
+    std::lock_guard<std::mutex> hold(files_lock);
+    return files.emplace(rel(name), data).second;
+  }
   bool list_dir(const char* path, std::vector<DirEntry>& out) override {
     // Files whose names start with path + '/': their next component, as a file or a folder.
     std::lock_guard<std::mutex> hold(files_lock);

@@ -75,6 +75,14 @@ class ArrangementView {
   void scroll_by(const Layout& l, float tracks, float bars);  // the view only; the cursor stays
   void open_clip_menu(int track, Tick start);
   void open_bar_menu(int track, int bar);
+  void open_section();
+  void open_actions();
+  void preview_section(EditHistory::SectionAction action);
+  // An editor selection, never authored playback data. Invalidated on project or meter change.
+  uint64_t mark_project_ = 0, mark_revision_ = 0;
+  int mark_bar_ = 0, mark_count_ = 1, mark_to_ = 0, mark_octave_ = 0;
+  Tick mark_meter_ = 0;
+  bool mark_visible_ = false;
 
   App& app_;
   int cursor_bar_ = 0;  // -1: the track header column

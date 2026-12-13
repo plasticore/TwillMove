@@ -410,8 +410,9 @@ void Engine::clear_session(bool keep_ownership) {
     auto& active = session_runs_[col];
     if (active.scene < 0) continue;
     release_session(col);
+    const bool keep = keep_ownership && !active.temporary_stop;
     active = {};
-    if (keep_ownership) active.scene = kMute;
+    if (keep) active.scene = kMute;
   }
   session_pending_ = {};
   publish_session();
@@ -716,6 +717,8 @@ void Engine::session_grid(double tps, double now) {
         // the Fill, live pads or axes. Its old sequence already left on punch-in.
         if (!fill_run(col)) release_session(col);
       }
+      if (pending.scene == kReturn) take_->interrupt(SessionTake::Mixed);
+      else if (pending.immediate) take_->interrupt(SessionTake::Unsupported);
       const double origin = pending.immediate ? now : pending.tick;
       if (pending.scene == kReturn) {
         active = {};

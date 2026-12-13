@@ -485,6 +485,24 @@ constexpr int kTimeSigDens[] = {1, 2, 4, 8, 16};
 // MIDI clock (24 a beat, with start, stop and continue): sent, followed, or neither.
 enum class MidiClock : uint8_t { Off = 0, Send = 1, Follow = 2 };
 
+// Arrangement-only post-insert gestures. Contiguous ranges may be edited
+// independently. A gap restores the unmodified mixer without writing its state.
+enum class PerformanceFilter : uint8_t { Off, HighPass, LowPass };
+constexpr int kMaxActions = 1024;
+constexpr Tick kMaxActionTick = 1 << 28;  // portable timeline bound, leaves space for safe bar rounding
+struct PerformanceAction {
+  Tick start = 0, end = 0;  // absolute ticks, [start,end)
+  PerformanceFilter filter = PerformanceFilter::Off;
+  uint8_t muted_groups = 0; // A=1 B=2
+  bool releasing = false;  // releasing one of two held filters can uncover the other
+  bool operator==(const PerformanceAction& o) const {
+    return start == o.start && end == o.end && filter == o.filter &&
+           muted_groups == o.muted_groups && releasing == o.releasing;
+  }
+  bool operator!=(const PerformanceAction& o) const { return !(*this == o); }
+};
+bool valid_actions(const std::vector<PerformanceAction>& actions);
+
 struct Project {
   std::string name = "Untitled";
   float tempo = 120;
@@ -508,6 +526,7 @@ struct Project {
   std::vector<Track> tracks;
   std::vector<Clip> clips;
   uint32_t next_clip_id = 1;
+  std::vector<PerformanceAction> actions;
 
   bool operator==(const Project& o) const;
   // Bars and beats: a beat is the time signature's bottom note (a quarter in 4/4, an eighth in 7/8),
@@ -523,7 +542,7 @@ struct Project {
   Clip* find_clip(uint32_t id);
   const Clip* find_clip(uint32_t id) const;
   Clip& add_clip(int track, Tick length);
-  Tick song_end() const;  // end of the last placement on any track
+  Tick song_end() const;  // end of the last placement or Arrangement gesture
   float track_param(int track, ParamId id) const;
   void set_track_param(int track, ParamId id, float value);
 };

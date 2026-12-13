@@ -1,4 +1,5 @@
 #include "app/CaptureFile.h"
+#include "platform/Platform.h"
 
 #include <algorithm>
 #include <cmath>
@@ -232,7 +233,7 @@ class Stage {
     if (faults) io = *faults;
     root = Fd(::openat(root_fd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC));
     if (!root) return os_bad(error, "Pin recording data root", errno);
-    loop = destination == CaptureDestination::LoopRender;
+    loop = destination == CaptureDestination::LoopRender || destination == CaptureDestination::SongRender;
     if (loop) {
       recorded = ensure_dir(root.get(), kRenders, io, error);
     } else {
@@ -416,7 +417,7 @@ class Stage {
   bool ready = false, terminal = false, loop = false;
 };
 
-bool checked_pcm16(const std::vector<uint8_t>& wav, WavFormat& fmt, std::string& error) {
+bool checked_pcm16(const std::vector<uint8_t>& wav, WavFormat& fmt, std::string& error, bool arrangement = false) {
   const auto* h = wav.data();
   if (wav.size() < 44 || std::memcmp(h, "RIFF", 4) != 0 || std::memcmp(h + 8, "WAVEfmt ", 8) != 0 ||
       get32(h + 16) != 16 || get16(h + 20) != 1 || get16(h + 34) != 16 || std::memcmp(h + 36, "data", 4) != 0)
@@ -426,7 +427,8 @@ bool checked_pcm16(const std::vector<uint8_t>& wav, WavFormat& fmt, std::string&
   const unsigned block = channels * 2u;
   const auto bytes = get32(h + 40);
   if ((channels != 1 && channels != 2) || rate < 8000 || rate > 192000 || get32(h + 28) != rate * block ||
-      get16(h + 32) != block || bytes == 0 || bytes % block != 0 || bytes / block > uint64_t(rate) * 30 ||
+      get16(h + 32) != block || bytes == 0 || bytes % block != 0 ||
+      (arrangement ? (channels != 2 || rate != kCaptureFileRate) : bytes / block > uint64_t(rate) * 30) ||
       size_t(bytes) != wav.size() - 44 || size_t(get32(h + 4)) != wav.size() - 8)
     return bad(error, "Device WAV has an invalid rate, frame count, or stereo layout");
   fmt = WavFormat{bytes / block, rate, channels, 16, 1};
@@ -437,6 +439,7 @@ bool checked_pcm16(const std::vector<uint8_t>& wav, WavFormat& fmt, std::string&
 
 struct CaptureFile::State {
   CaptureOverview overview;
+  uint64_t limit = kCaptureFileMaxFrames;
 #ifdef TWILL_CAPTURE_FD
   Stage stage;
   uint64_t first = 0, hash = kHashStart;
@@ -462,6 +465,7 @@ bool CaptureFile::begin(int root_fd, std::string& error, const CaptureIo* io, Ca
   if (state_) return bad(error, "Discard the previous recording before starting another");
   auto state = std::make_unique<State>();
   if (!state->stage.create(root_fd, io, error, destination)) return false;
+  if (destination == CaptureDestination::SongRender) state->limit = kSongFileMaxFrames;
   const auto placeholder = float_header(0);
   if (!state->stage.write(placeholder.data(), placeholder.size(), 0, CapturePoint::HeaderWrite, error)) return false;
   state_ = std::move(state);
@@ -483,10 +487,11 @@ bool CaptureFile::append(uint64_t first_frame, const float* stereo, size_t frame
   auto& shape = state.overview;
   if (!frames) { error.clear(); return true; }
   if (!shape.frames) state.first = first_frame;
-  if (!stereo || frames > kCaptureFileMaxFrames - shape.frames || first_frame != state.first + shape.frames ||
+  if (!stereo || frames > state.limit - shape.frames || first_frame != state.first + shape.frames ||
       first_frame > UINT64_MAX - frames) {
     state.failed = true;
-    return bad(error, "Audio capture skipped frames, overflowed, or exceeded 30 seconds");
+    return bad(error, state.limit == kSongFileMaxFrames ? "Song stream discontinuity or one-hour WAV limit" :
+                      "Audio capture skipped frames, overflowed, or exceeded 30 seconds");
   }
   std::array<uint8_t, kBlockBytes> block;
   for (size_t at = 0; at < frames;) {
@@ -616,6 +621,193 @@ CapturePublish publish_recorded_wav(int root_fd, const std::string& base, const 
   bad(error, kUnsupported);
   return CapturePublish::Failed;
 #endif
+}
+
+namespace {
+std::string numbered(const std::string& base, int i) {
+  return i == 1 ? base : base + " " + std::to_string(i);
+}
+
+// A virtual file platform has no pinned root. Its create_checkpoint() is still
+// create-only; a directory listing is only a hint, never authority to replace.
+std::string virtual_target(Platform& p, const std::string& base, const char* ext) {
+  std::vector<Platform::DirEntry> items;
+  if (!p.make_dir("renders") || !p.list_dir("renders", items)) return {};
+  for (int i = 1; i <= 100; ++i) {
+    const auto leaf = numbered(base, i) + ext;
+    if (std::none_of(items.begin(), items.end(), [&](const auto& f) { return f.name == leaf; }))
+      return "renders/" + leaf;
+  }
+  return {};
+}
+}  // namespace
+
+CapturePublish publish_arrangement_wav(Platform& p, const std::string& base, const std::vector<uint8_t>& wav,
+                                       std::string& path, std::string& error) {
+  path.clear();
+#ifdef TWILL_CAPTURE_FD
+  if (p.portable_root_fd() >= 0) {
+    WavFormat fmt;
+    if (!checked_pcm16(wav, fmt, error, true)) return CapturePublish::Failed;
+    Stage stage;
+    const size_t payload = wav.size() - 44;
+    if (!stage.create(p.portable_root_fd(), nullptr, error, CaptureDestination::SongRender) ||
+        !stage.write(wav.data(), 44, 0, CapturePoint::HeaderWrite, error) ||
+        !stage.write(wav.data() + 44, payload, 44, CapturePoint::DataWrite, error) ||
+        !stage.finish(wav.data(), 44, payload, hash_bytes(kHashStart, wav.data() + 44, payload), fmt, error))
+      return CapturePublish::Failed;
+    // Also support titles starting with punctuation or reserved DOS device names.
+    const auto name = portable_leaf(base) ? base : "Mix " + base.substr(0, 44);
+    return stage.publish(name, path, error);
+  }
+#endif
+  const auto target = virtual_target(p, base, ".wav");
+  if (target.empty() || !p.create_checkpoint(target.c_str(), wav)) {
+    error = "Cannot create a new Arrangement WAV"; return CapturePublish::Failed;
+  }
+  path = target;
+  return CapturePublish::Saved;
+}
+
+struct StemSet::State {
+  Platform* platform = nullptr;
+  std::string base, folder;
+  bool published = false;
+  std::vector<std::string> names;
+#ifdef TWILL_CAPTURE_FD
+  Fd root, renders, stage;
+  std::vector<struct stat> owned;
+  bool linked() const {
+    return bound(root.get(), kRenders, renders.get()) && bound(renders.get(), folder.c_str(), stage.get());
+  }
+#endif
+  ~State() {
+    if (published) return;
+#ifdef TWILL_CAPTURE_FD
+    if (stage) {
+      if (!linked()) return;
+      for (size_t i = 0; i < names.size(); ++i) {
+        struct stat st{};
+        if (::fstatat(stage.get(), names[i].c_str(), &st, AT_SYMLINK_NOFOLLOW) == 0 && same_inode(owned[i], st))
+          ::unlinkat(stage.get(), names[i].c_str(), 0);
+      }
+      if (linked()) ::unlinkat(renders.get(), folder.c_str(), AT_REMOVEDIR);
+      return;
+    }
+#endif
+    // Only files that this private in-memory attempt actually created.
+    if (platform && !platform->real_time())
+      for (const auto& leaf : names) platform->remove_file((folder + "/" + leaf).c_str());
+  }
+};
+
+StemSet::StemSet() = default;
+StemSet::~StemSet() = default;
+
+bool StemSet::begin(Platform& p, const std::string& base, std::string& error) {
+  if (state_ || base.empty() || base.find_first_of("/\\") != std::string::npos || base == "." || base == "..")
+    return bad(error, "Invalid stem folder");
+  state_ = std::make_unique<State>();
+  auto& s = *state_;
+  s.platform = &p;
+  s.base = base;
+#ifdef TWILL_CAPTURE_FD
+  if (p.portable_root_fd() >= 0) {
+    s.root = Fd(::openat(p.portable_root_fd(), ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+    if (!s.root) return os_bad(error, "Pin render root", errno);
+    s.renders = ensure_dir(s.root.get(), kRenders, {}, error);
+    if (!s.renders) return false;
+    for (int i = 0; i < 64; ++i) {
+      s.folder = ".twillmove-stems-" + std::to_string(::getpid()) + "-" +
+                 std::to_string(stage_sequence.fetch_add(1, std::memory_order_relaxed));
+      if (::mkdirat(s.renders.get(), s.folder.c_str(), 0700) != 0) {
+        if (errno == EEXIST) continue;
+        return os_bad(error, "Create private stem set", errno);
+      }
+      s.stage = Fd(::openat(s.renders.get(), s.folder.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+      return (s.stage && s.linked()) || bad(error, "Cannot pin private stem set");
+    }
+    return bad(error, "No private stem folder available");
+  }
+#endif
+  s.folder = virtual_target(p, base, "");
+  return (!s.folder.empty() && p.make_dir(s.folder.c_str())) || bad(error, "Cannot create new stem folder");
+}
+
+bool StemSet::write(const std::string& leaf, const std::vector<uint8_t>& bytes, std::string& error) {
+  if (!state_ || state_->published || leaf.empty() || leaf.find_first_of("/\\") != std::string::npos ||
+      leaf == "." || leaf == ".." || bytes.empty()) return bad(error, "Invalid stem file");
+  auto& s = *state_;
+#ifdef TWILL_CAPTURE_FD
+  if (s.stage) {
+    if (!s.linked()) return bad(error, "Stem folder changed");
+    Fd f(::openat(s.stage.get(), leaf.c_str(), O_RDWR | O_NOFOLLOW | O_CLOEXEC | O_CREAT | O_EXCL, 0600));
+    struct stat info{};
+    if (!f || ::fstat(f.get(), &info) || !valid_file(info, 0)) return os_bad(error, "Create stem file", errno);
+    s.names.push_back(leaf);
+    s.owned.push_back(info);
+    if (!write_at(f.get(), bytes.data(), bytes.size(), 0, {}, CapturePoint::DataWrite, error) ||
+        !sync_fd(f.get(), {}, CapturePoint::FileSync, "Sync stem file", error)) return false;
+    std::array<uint8_t, kBlockBytes> copy;
+    for (size_t pos = 0; pos < bytes.size(); pos += copy.size()) {
+      const size_t n = std::min(bytes.size() - pos, copy.size());
+      if (!read_at(f.get(), copy.data(), n, pos, {}, error) || std::memcmp(copy.data(), bytes.data() + pos, n))
+        return bad(error, "Stem failed read-back");
+    }
+    if (leaf != "manifest.txt" && (bytes.size() <= kCaptureFloatHeaderBytes ||
+        !wav_decodable(f.get(), bytes.size(), {(bytes.size() - kCaptureFloatHeaderBytes) / 8,
+                                               kCaptureFileRate, 2, 32, 3}, error))) return false;
+    if (::fstat(f.get(), &info) || !valid_file(info, bytes.size()) || !same_inode(info, s.owned.back()) ||
+        ::close(f.release()) != 0) return bad(error, "Stem file changed or close failed");
+    s.owned.back() = info;
+    return true;
+  }
+#endif
+  if (!s.platform->create_checkpoint((s.folder + "/" + leaf).c_str(), bytes))
+    return bad(error, "Cannot create stem file: " + leaf);
+  s.names.push_back(leaf);
+  return true;
+}
+
+CapturePublish StemSet::publish(const std::string& manifest, std::string& path, std::string& error) {
+  path.clear();
+  if (!state_ || state_->names.empty() || !write("manifest.txt", {manifest.begin(), manifest.end()}, error))
+    return CapturePublish::Failed;
+  auto& s = *state_;
+#ifdef TWILL_CAPTURE_FD
+  if (s.stage) {
+    if (!sync_fd(s.stage.get(), {}, CapturePoint::DirectorySync, "Sync stem set", error))
+      return CapturePublish::Failed;
+    for (size_t i = 0; i < s.names.size(); ++i) {
+      struct stat st{};
+      if (::fstatat(s.stage.get(), s.names[i].c_str(), &st, AT_SYMLINK_NOFOLLOW) != 0 ||
+          !same_contents(st, s.owned[i])) {
+        error = "Stem set changed before publish"; return CapturePublish::Failed;
+      }
+    }
+    for (int i = 1; i <= 100; ++i) {
+      const auto target = numbered(s.base, i);
+      if (!s.linked()) { error = "Stem folder moved"; return CapturePublish::Failed; }
+      if (rename_create_only(s.renders.get(), s.folder.c_str(), target.c_str()) != 0) {
+        const int e = errno;
+        if (!s.linked()) { error = "Verify renders folder before retrying"; return CapturePublish::Uncertain; }
+        if (e == EEXIST || e == ENOTEMPTY) continue;
+        os_bad(error, "Publish stem set", e); return CapturePublish::Failed;
+      }
+      s.published = true;
+      s.folder = target;
+      if (!storage::sync_file(s.renders.get()) || !s.linked()) {
+        error = "Check renders: stem publication uncertain"; return CapturePublish::Uncertain;
+      }
+      path = "renders/" + target;
+      return CapturePublish::Saved;
+    }
+    error = "Stem folder names exhausted"; return CapturePublish::Failed;
+  }
+#endif
+  s.published = true;
+  path = s.folder;
+  return CapturePublish::Saved;
 }
 
 }  // namespace twill

@@ -699,9 +699,11 @@ void clip_bridge() {
   const Clip* roll_clip = app.open_clip();
   CHECK(roll_clip && roll_clip->id != original && roll_clip->notes.front().velocity == velocity);
 
-  // Session (via Piano Roll) -> Arrangement, then Arrangement -> Arrangement.
+  // Session (via SEQ) -> Arrangement, then Arrangement -> Arrangement.
   chord();
-  tap(kR2);
+  tap(kR2);  // Sound
+  tap(kR2);  // Mixer
+  tap(kR2);  // wrap to Arrangement
   CHECK(app.view() == View::Arrangement);
   tap(kRight);
   tap(kRight);
@@ -737,6 +739,26 @@ void clip_bridge() {
   CHECK(!app.clip_clipboard_full() && app.project().clips.size() + 1 == after_overwrite);
   tap(kSelect | kA);
   CHECK(!app.clip_clipboard_full() && app.project().clips.size() == after_overwrite);
+  // Copy the distinct clip in row 1, then replace that clipboard with row 2 via the conflict menu.
+  tap(kUp);
+  chord();
+  tap(kDown);
+  const auto before_copy = save_project(app.project());
+  const auto before_copy_revision = app.history().revision();
+  chord();
+  CHECK(app.inspector_open() && app.clip_clipboard_full());
+  tap(kUp);  // from the default Cancel row to Copy selected clip
+  CHECK(app.inspector_fields()[size_t(app.inspector_selection())].label == "Copy selected clip");
+  tap(kA);
+  CHECK(!app.inspector_open() && app.clip_clipboard_full());
+  CHECK(save_project(app.project()) == before_copy && app.history().revision() == before_copy_revision);
+  tap(kDown);
+  chord();
+  CHECK(!app.clip_clipboard_full());
+  tap(kA);
+  CHECK(app.view() == View::PianoRoll);
+  const Clip* copied = app.open_clip();
+  CHECK(copied && !copied->notes.empty() && copied->notes.front().pitch == 60);
   app.stop();
 }
 
@@ -1112,10 +1134,17 @@ struct SessionScreen {
     canvas.resize(w, h);
     CHECK(app.start());
   }
-  void frame(uint32_t keys = 0) {
+  bool stick_present = false;
+  void frame(uint32_t keys = 0, float x = 0.f, float y = 0.f) {
     platform.advance_ms(16);
     InputState input;
     input.held = keys;
+    if (stick_present) {
+      input.stick_source = 1;
+      input.stick_axis_mask = (1u << kStickLX) | (1u << kStickLY);
+      input.stick_axes[kStickLX] = x;
+      input.stick_axes[kStickLY] = y;
+    }
     CHECK(app.frame(input, canvas));
     std::array<float, 512> out{};
     platform.audio_cb(platform.audio_user, out.data(), 256);
@@ -1162,6 +1191,505 @@ struct SessionScreen {
         if (at(box.x+x, box.y+y) != compare.pixels()[y*box.w+x]) { CHECK(false); return; }
   }
 };
+
+void ui_copy_section_with_trailing_rest() {
+  Project p;
+  p.tempo = 120;
+  p.tracks.resize(1);
+  const Tick bar = p.bar_ticks();
+  auto& c = p.add_clip(0, bar);
+  c.notes = {note(0, 60, Q)};
+  c.notes.front().id = c.next_note_id++;
+  p.tracks[0].arrangement = {{0, c.id, 0, bar}, {2*bar, c.id, 0, bar}};
+  SessionFileLayout layout;
+  layout.present = true;
+  SessionScreen ui(p, layout);
+  ui.frame();
+  auto& app = ui.app;
+  auto& song = app.project();
+  const auto initial = save_project(song);
+  auto copy = [&](bool extend, const char* target) {
+    ui.tap(kL | kX);
+    if (extend && ui.menu_row("Last bar") >= 0) ui.tap(kRight);
+    if (ui.menu_row("Copy to end") >= 0) ui.tap(kA);
+    CHECK(ui.menu_value("To") == target);
+    if (ui.menu_row("Confirm") >= 0) ui.tap(kA);
+    CHECK(!app.inspector_open());
+  };
+  copy(true, "4-5");
+  CHECK(song.song_end() == 5*bar);
+  const auto first = save_project(song);
+  copy(false, "6-7");
+  CHECK(song.song_end() == 7*bar);
+  const auto second = save_project(song);
+  Project loaded;
+  std::string error;
+  CHECK(load_project(second.data(), second.size(), loaded, error));
+  CHECK(loaded.song_end() == 7*bar);
+  if (loaded.tracks.size() == 1) {
+    const auto& parts = loaded.tracks[0].arrangement;
+    CHECK(parts.size() == 6);
+    if (parts.size() == 6) for (auto i : {3, 5}) {
+      const auto* rest = loaded.find_clip(parts[i].clip_id);
+      CHECK(parts[i].start == (i+1)*bar && parts[i].length == bar);
+      CHECK(rest && rest->notes.empty() && rest->lanes.empty());
+    }
+    CHECK(app.render_offline(loaded, true).size() == 2u * 17 * Engine::kSampleRate);
+  }
+  CHECK(app.history().undo() && save_project(song) == first);
+  CHECK(app.history().undo() && save_project(song) == initial);
+  CHECK(app.history().redo() && app.history().redo() && save_project(song) == second);
+  app.stop();
+}
+
+// Exercise the same PLAY buttons as the handheld; the Null driver renders only to scratch.
+void ui_recall() {
+  auto p = project();
+  p.key = 0;
+  p.scale = ScaleType::Major;
+  SessionFileLayout empty;
+  empty.present = true;
+  const auto pump = [](App& app, int frames) {
+    std::array<float, 512> scratch{};
+    while (frames > 0) {
+      const int count = std::min(251, frames);
+      HeapCalls calls;
+      callback_heap = &calls;
+      app.engine().render(scratch.data(), count);
+      callback_heap = nullptr;
+      CHECK(!calls.allocated && !calls.freed);
+      frames -= count;
+    }
+  };
+  // ARM is not a launch. The latest unrecorded phrase must supersede any
+  // earlier free notes, both stopped and with another track playing.
+  for (bool backing : {false, true}) {
+    auto board = empty;
+    board.tracks[0][0] = {p.clips[0].id, false};
+    SessionScreen ui(p, board);
+    auto& a = ui.app;
+    ui.frame(); ui.tap(kR2);
+    if (backing) ui.tap(kL);
+    ui.tap(kRight); ui.tap(kL | kY);
+    ui.tap(kDown); ui.tap(kB); ui.tap(kDown);  // stale 60,62,60
+    ui.tap(kL | kA);
+    const auto rev = a.history().revision();
+    const auto on = a.engine().recall_clock().tick;
+    ui.frame(kL2 | kX); pump(a, 2500);
+    const auto gate = a.engine().recall_clock().tick - on;
+    ui.frame(); ui.tap(kY); ui.tap(kL2); ui.tap(kA);
+    CHECK(a.history().revision() == rev && !a.engine().session_capture(1).run);
+    CHECK(a.engine().playing() == backing);
+    ui.tap(kL | kStart); CHECK(!a.save_exit_blocker());  // disarm first
+    ui.tap(kL | kA); ui.tap(kL | kStart); CHECK(a.save_exit_blocker());
+    ui.tap(kA);
+    const auto& c = a.project().clips.back();
+    CHECK(c.track == 1 && c.notes.size() == 3 && a.history().revision() == rev + 1);
+    if (c.notes.size() == 3) {
+      CHECK(c.notes[0].pitch == 72 && c.notes[0].velocity == 127 && c.notes[0].length == gate);
+      CHECK(c.notes[1].pitch == 67 && c.notes[1].velocity == 100);
+      CHECK(c.notes[2].pitch == 69 && c.notes[2].velocity == 56);
+    }
+    CHECK(a.engine().playing() == backing && !a.engine().session_capture(1).run);
+    a.stop();
+  }
+  {
+    auto board = empty;
+    board.tracks[0][0] = {p.clips[0].id, false};
+    board.tracks[1][0] = {p.clips[1].id, false};
+    SessionScreen ui(p, board);
+    auto& a = ui.app;
+    ui.frame(); ui.tap(kR2); ui.tap(kL); ui.tap(kRight); ui.tap(kL | kY);
+    ui.tap(kL | kA); ui.tap(kL);
+    CHECK(a.engine().session_state(1).queued == 0 && !a.engine().session_capture(1).run);
+    const auto on = a.engine().recall_clock().tick;
+    ui.frame(kLeft); pump(a, 96000);  // held over the quantized launch
+    const auto gate = a.engine().recall_clock().tick - on;
+    CHECK(a.engine().session_capture(1).run);
+    ui.frame(); ui.frame(kY); ui.frame(kY | kL | kA); ui.frame();  // disarm while held
+    const auto* dst = a.project().find_clip(p.clips[1].id);
+    CHECK(dst && dst->notes.size() == p.clips[1].notes.size() + 1);
+    ui.tap(kL | kStart); ui.tap(kA);
+    const auto& picked = a.project().clips.back();
+    CHECK(picked.track == 1 && picked.id != p.clips[1].id && picked.notes.size() == 1);
+    if (picked.notes.size() == 1)
+      CHECK(picked.notes.front().pitch == 64 && picked.notes.front().length == gate);
+    a.stop();
+  }
+  {
+    // Cancelling the queued launch must not cancel its pickup. Changing the
+    // Control cursor must not offer that pickup to another track either.
+    auto board = empty;
+    board.tracks[0][0] = {p.clips[0].id, false};
+    board.tracks[1][0] = {p.clips[1].id, false};
+    SessionScreen ui(p, board);
+    auto& a = ui.app;
+    ui.frame(); ui.tap(kR2); ui.tap(kL); ui.tap(kRight); ui.tap(kL | kY);
+    ui.tap(kL | kA); ui.tap(kL); ui.tap(kB); ui.tap(kL);
+    CHECK(a.engine().session_state(1).queued == -1 && !a.engine().session_capture(1).run);
+    ui.tap(kL | kB); ui.tap(kLeft); ui.tap(kA); ui.tap(kB);
+    ui.tap(kL | kA); ui.tap(kL | kStart);
+    CHECK(!a.save_exit_blocker());
+    ui.tap(kL | kB); ui.tap(kRight); ui.tap(kA); ui.tap(kB);
+    ui.tap(kL | kStart); ui.tap(kA);
+    const auto& pickup = a.project().clips.back();
+    CHECK(pickup.track == 1 && pickup.notes.size() == 1 && pickup.notes.front().pitch == 62);
+    a.stop();
+  }
+  {
+    SessionScreen ui(p, empty);
+    auto& a = ui.app;
+    ui.frame(); ui.tap(kR2); ui.tap(kL | kY); ui.tap(kL | kA);
+    // External live events and a refused pad On cannot become a phantom PLAY take.
+    int count = 0;
+    while (count < 4096 && a.engine().live_input(0, 0, 77, 100)) ++count;
+    CHECK(count > 0 && count < 4096);
+    ui.tap(kY);
+    a.engine().live_input(0, 0, 77, 0);
+    ui.tap(kL | kA); ui.tap(kL | kStart);
+    CHECK(!a.save_exit_blocker() && a.project().clips.size() == p.clips.size());
+    a.stop();
+  }
+  {
+    auto board = empty;
+    board.tracks[0][0] = {p.clips[0].id, false};
+    SessionScreen ui(p, board);
+    auto& a = ui.app;
+    ui.frame(); ui.tap(kStart);
+    CHECK(a.engine().playing());  // Arrangement still plays/stops
+    ui.tap(kStart);
+    CHECK(!a.engine().playing());
+    ui.tap(kL | kY); ui.tap(kDown); ui.tap(kStart);
+    CHECK(!a.save_exit_blocker() && !a.engine().playing());
+    ui.frame(kL); ui.frame(kL | kStart); ui.frame(kStart); ui.frame();
+    CHECK(a.save_exit_blocker() && !a.engine().playing());
+    ui.tap(kB); ui.tap(kL | kY);
+    CHECK(!a.save_exit_blocker() && !a.engine().playing());
+    ui.tap(kStart);
+    CHECK(a.engine().playing());  // back in Arrangement
+    a.stop();
+  }
+  {
+    auto board = empty;
+    board.tracks[0][0] = {p.clips[0].id, false};
+    SessionScreen ui(p, board);
+    auto& a = ui.app;
+    ui.frame(); ui.tap(kR2); ui.tap(kStart);
+    CHECK(a.engine().session_capture(0).run);  // Session still launches scene
+    ui.tap(kL | kY); ui.tap(kDown); ui.tap(kL | kStart);
+    CHECK(a.save_exit_blocker());
+    ui.tap(kR | kStart);
+    CHECK(!a.save_exit_blocker() && !a.engine().playing());
+    a.stop();
+  }
+  {
+    SessionScreen ui(p, empty);
+    auto& a = ui.app;
+    Trace trace;
+    a.engine().set_observer(&trace);
+    ui.frame(); ui.tap(kR2); ui.tap(kL | kY);
+    const auto baseline = save_project(a.project());
+    const auto revision = a.history().revision();
+    ui.frame(kL); ui.frame(kL | kStart); ui.frame(kL); ui.frame();  // no history, no L1 launch
+    CHECK(!a.save_exit_blocker() && !a.engine().playing());
+    const uint64_t at = a.engine().frames();
+    ui.tap(kDown);
+    pump(a, 3157);
+    ui.frame(kDown);  // same pitch twice, suspend with a key still held
+    pump(a, 1311);
+    ui.frame(kDown | kL | kStart); ui.frame();
+    CHECK(a.save_exit_blocker() && !a.engine().playing());
+    CHECK(trace.count_on >= 3 && trace.on[2].pitch == 60);
+    const auto attacks = trace.count_on;
+    ui.tap(kStart);  // plain Start must not rewind the preview
+    CHECK(trace.count_on == attacks);
+    ui.frame(kL); ui.frame(kL | kStart); ui.frame(kStart); ui.frame();
+    CHECK(trace.count_on == attacks + 1);
+    ui.platform.quits_on_select_start = true;
+    ui.frame(kSelect); ui.frame(kSelect | kStart); ui.frame();
+    CHECK(a.save_exit_blocker() && a.history().revision() == revision);
+    ui.tap(kSelect | kStart);
+    CHECK(a.save_exit_blocker() && a.history().revision() == revision);
+    ui.tap(kDown); ui.tap(kDown); ui.tap(kX); ui.tap(kLeft);
+    CHECK(a.history().revision() == revision && save_project(a.project()) == baseline);
+    ui.tap(kB);
+    CHECK(!a.save_exit_blocker() && !a.engine().playing());
+    pump(a, 8 * 96000 + 251);  // browsing time cannot erase the phrase
+    ui.frame(kStart);
+    CHECK(!a.save_exit_blocker() && !a.engine().playing());
+    ui.frame(kL | kStart); ui.frame(kL); ui.frame();
+    CHECK(a.save_exit_blocker() && !a.engine().playing());
+    ui.tap(kA);
+    CHECK(!a.save_exit_blocker() && a.history().revision() == revision + 1);
+    CHECK(a.project().clips.size() == p.clips.size() + 1);
+    const Clip clip = a.project().clips.back();
+    CHECK(clip.session_only && clip.track == 0 && clip.length == 16 * Q);
+    CHECK(clip.notes.size() == 2 && clip.notes[0].pitch == 60 && clip.notes[1].pitch == 60);
+    if (clip.notes.size() == 2) {
+      // Timestamp is the most recently completed 48 kHz callback, rounded to a project tick.
+      auto stamp = [at](int frames) { return int(std::llround((at + frames) * (120.0 * Q / (60 * Engine::kSampleRate)))); };
+      constexpr int second = 2 * 256 + 3157;
+      CHECK(clip.notes[0].start == 0 && clip.notes[1].start == stamp(second) - stamp(0));
+      CHECK(clip.notes[0].length == stamp(256) - stamp(0));
+      CHECK(clip.notes[1].length == stamp(second + 256 + 1311) - stamp(second));
+      CHECK(clip.notes[0].id != clip.notes[1].id);
+    }
+    ui.tap(kL | kY); ui.tap(kSelect | kB);
+    CHECK(save_project(a.project()) == baseline);
+    ui.tap(kSelect | kA);
+    CHECK(a.project().find_clip(clip.id) && *a.project().find_clip(clip.id) == clip);
+    ui.tap(kA);
+    CHECK(a.session_roll() && a.open_clip() && a.open_clip()->id == clip.id);
+    ui.tap(kL2);
+    a.engine().set_observer(nullptr);
+    a.stop();
+    App reopened(ui.platform, true);
+    CHECK(reopened.start());
+    CHECK(reopened.project().find_clip(clip.id) && *reopened.project().find_clip(clip.id) == clip);
+    const auto tick = [&](uint32_t key) {
+      InputState state; state.held = key;
+      ui.platform.advance_ms(16);
+      CHECK(reopened.frame(state, ui.canvas));
+      pump(reopened, 256);
+    };
+    tick(0); tick(kR2); tick(0); tick(kL); tick(0);
+    CHECK(reopened.engine().session_capture(0).clip == clip.id);
+    reopened.stop();
+  }
+  {
+    auto board = empty;
+    board.tracks[0][0] = {p.clips[0].id, false};
+    board.tracks[1][0] = {p.clips[1].id, false};
+    board.tracks[1][1] = {0, true};
+    board.tracks[1][2] = {p.clips[1].id, false};
+    SessionScreen ui(p, board);
+    auto& a = ui.app;
+    Trace trace;
+    a.engine().set_observer(&trace);
+    ui.frame(); ui.tap(kR2); ui.tap(kStart);  // two owners, one spanning the Arrangement wrap
+    ui.tap(kRight); ui.tap(kL | kY);
+    const auto before = a.engine().session_capture(1);
+    const auto other = a.engine().session_capture(0);
+    const Clip original = *a.project().find_clip(p.clips[1].id);
+    CHECK(before.run && other.run);
+    ui.frame(kB); pump(a, 52000); ui.frame(); ui.tap(kX);
+    ui.tap(kStart);  // PLAY bypasses global Start, as before Keep Last
+    CHECK(!a.save_exit_blocker() && a.engine().session_capture(1).run == before.run);
+    ui.frame(kL); ui.frame(kL | kStart); ui.frame(kL); ui.frame();
+    CHECK(a.save_exit_blocker() && a.engine().session_capture(1).run == before.run);
+    trace.count_on = 0;
+    pump(a, 96000 * 2);
+    int old = 0, played = 0, backing = 0;
+    for (size_t i = 0; i < trace.count_on; ++i) {
+      const auto& on = trace.on[i];
+      if (on.sample < 96000) continue;
+      if (on.track == 0) ++backing;
+      else if (on.pitch == 67 || on.pitch == 69) ++old;
+      else if (on.pitch == 62) ++played;
+    }
+    CHECK(!old && played == 1 && backing > 1);
+    CHECK(a.engine().session_capture(0).run == other.run && a.engine().session_capture(1).run == before.run);
+    ui.tap(kB);
+    CHECK(a.engine().playing() && a.engine().session_capture(1).run == before.run);
+    ui.tap(kL | kStart); ui.tap(kX); ui.tap(kUp); ui.tap(kA);
+    CHECK(a.project().clips.size() == p.clips.size() + 1);
+    const auto added = a.project().clips.back();
+    CHECK(added.id != original.id && added.length == 32 * Q && added.track == 1 && added.notes.size() == 2);
+    CHECK(added.notes.front().length > 2 * Q);
+    for (const auto& n : added.notes) CHECK(n.start % (Q / 4) == 0);
+    CHECK(*a.project().find_clip(original.id) == original);
+    CHECK(a.engine().session_capture(0).run == other.run && a.engine().session_capture(1).run == before.run);
+    ui.tap(kR | kStart); ui.tap(kL | kY); ui.focused(3, 1);
+    a.engine().set_observer(nullptr);
+    a.stop();
+  }
+  {
+    auto board = empty;
+    board.tracks[0][0] = {p.clips[0].id, false};
+    SessionScreen ui(p, board);
+    auto& a = ui.app;
+    ui.frame(); ui.tap(kR2); ui.tap(kL); ui.tap(kRight); ui.tap(kL | kY);
+    const auto other = a.engine().session_capture(0);
+    CHECK(other.run && !a.engine().session_capture(1).run);
+    ui.tap(kDown); ui.tap(kL | kStart); ui.tap(kDown); ui.tap(kDown); ui.tap(kA);
+    CHECK(a.project().clips.back().track == 1 && a.project().clips.back().length == 4*Q);
+    CHECK(a.engine().session_capture(0).run == other.run && !a.engine().session_capture(1).run);
+    a.stop();
+  }
+  {
+    auto board = empty;
+    for (auto& slot : board.tracks[0]) slot = {0, true};
+    SessionScreen ui(p, board);
+    auto& a = ui.app;
+    ui.frame(); ui.tap(kR2); ui.tap(kL | kY);
+    ui.tap(kDown); ui.tap(kL | kStart); ui.tap(kA);
+    CHECK(a.save_exit_blocker() && a.project().clips.size() == p.clips.size());
+    ui.tap(kB);
+    ui.tap(kL | kB); ui.tap(kRight); ui.tap(kA); ui.tap(kB);
+    ui.tap(kL | kStart);
+    CHECK(!a.save_exit_blocker());  // no cross-track history
+    ui.tap(kX); ui.tap(kL | kStart); ui.tap(kA);
+    CHECK(a.project().clips.back().track == 1 && a.project().clips.back().notes.size() == 1 &&
+          a.project().clips.back().notes.front().pitch == 72);
+    a.stop();
+  }
+  {
+    // The masked clip still draws probability and attack seeds. Replaying a different
+    // number of notes must not change which backing beats fire, even after cancellation.
+    auto backing = [&](bool listen) {
+      auto score = p;
+      auto board = empty;
+      for (int i = 0; i < 2; ++i) {
+        auto& clip = score.clips[i];
+        board.tracks[i][0] = {clip.id, false};
+        clip.notes.clear();
+        for (int step = 0; step < 8; ++step) {
+          auto n = note(step * Q / 4, 46 + i, Q / 8);
+          n.id = step + 1;
+          n.probability = 52;
+          clip.notes.push_back(n);
+        }
+        clip.next_note_id = 9;
+      }
+      SessionScreen ui(score, board);
+      struct AttackTrace : Trace {
+        void session_event(const Event&) override {}  // only onset timestamps matter here
+      } trace;
+      ui.app.engine().set_observer(&trace);
+      ui.frame(); ui.tap(kR2); ui.tap(kStart); ui.tap(kRight); ui.tap(kL | kY);
+      ui.tap(kDown); ui.tap(listen ? (kL | kStart) : 0);
+      pump(ui.app, 212000);
+      ui.tap(listen ? kB : 0);
+      pump(ui.app, 140000);
+      std::vector<uint64_t> beats;
+      for (size_t i = 0; i < trace.count_on; ++i)
+        if (trace.on[i].track == 0) beats.push_back(trace.on[i].sample);
+      CHECK(!trace.overflow && !beats.empty());
+      ui.app.engine().set_observer(nullptr);
+      ui.app.stop();
+      return beats;
+    };
+    CHECK(backing(false) == backing(true));
+  }
+  {
+    auto kit = p;
+    kit.tracks[0].instrument = InstrumentType::Sampler;
+    kit.tracks[0].sampler.mode = SamplerMode::Kit;
+    SessionScreen ui(kit, empty);
+    ui.frame(); ui.tap(kR2); ui.tap(kL | kY);
+    ui.tap(kDown); ui.tap(kR | kUp); ui.tap(kX);
+    ui.tap(kL | kStart); ui.tap(kA);
+    const auto& notes = ui.app.project().clips.back().notes;
+    CHECK(notes.size() == 2 && notes.front().pitch == kKitFirstNote && notes.back().pitch == kKitFirstNote + 15);
+    ui.app.stop();
+  }
+}
+
+void ui_live_sound_and_settings() {
+  auto p = project();
+  SessionFileLayout layout;
+  layout.tracks[0][0] = {p.clips[0].id, false};
+  SessionScreen ui(p, layout);
+  auto& app = ui.app;
+  app.show(App::View::Session);
+  ui.frame();
+  ui.tap(kL);
+  const auto run = app.engine().session_capture(0).run;
+  CHECK(run && app.engine().playing());
+
+  ui.tap(kMenu);
+  CHECK(app.inspector_title() == App::kMainMenuTitle && app.inspector_open());
+  const float tempo = app.project().tempo;
+  if (ui.menu_row("Tempo") >= 0) ui.tap(kRight);
+  CHECK(app.project().tempo == tempo + 1);
+  CHECK(app.engine().session_capture(0).run == run && app.engine().playing());
+  ui.tap(kB);
+  app.show(App::View::Instrument);
+  ui.frame();
+
+  // The live Sound page's first row is its Macro engine. One step stays in the Macro family.
+  const auto engine = app.project().tracks[0].macro.engine;
+  ui.tap(kRight);
+  CHECK(app.project().tracks[0].macro.engine != engine);
+  CHECK(app.project().tracks[0].instrument == InstrumentType::Macro);
+  CHECK(app.engine().session_capture(0).run == run && app.engine().playing());
+
+  ui.tap(kX | kSelect);
+  CHECK(app.inspector_open() && app.inspector_title() == app.project().tracks[0].name);
+  const float harmonics = app.project().tracks[0].macro.harmonics;
+  if (ui.menu_row("Harmonics") >= 0) ui.tap(kRight);
+  CHECK(app.project().tracks[0].macro.harmonics > harmonics);
+  CHECK(app.mix_snapshot_status() == std::string("Applied"));
+  CHECK(app.engine().session_capture(0).run == run && app.engine().playing());
+  ui.tap(kB);
+  ui.tap(kX);
+  CHECK(app.inspector_open());
+  ui.tap(kB);
+
+  app.show(App::View::Mixer);
+  ui.frame();
+  ui.tap(kX | kSelect);
+  CHECK(app.inspector_open() && app.inspector_title() == App::kMainMenuTitle);
+  ui.tap(kB);
+  CHECK(!app.inspector_open() && app.engine().session_capture(0).run == run);
+}
+
+void ui_stick_navigation_and_performance() {
+  auto p = project();
+  SessionFileLayout layout;
+  layout.tracks[0][0] = {p.clips[0].id, false};
+  layout.tracks[1][0] = {p.clips[1].id, false};
+  SessionScreen ui(p, layout);
+  auto& app = ui.app;
+  ui.stick_present = true;
+  app.show(App::View::Session);
+  ui.frame();
+  ui.tap(kDown | kRight);
+  ui.focused(1, 1);
+  struct Move { float x, y; int row, column; };
+  for (const auto& move : {Move{-0.70f, -0.70f, 0, 0}, Move{0.70f, 0.70f, 1, 1},
+                           Move{0.70f, -0.70f, 0, 2}, Move{-0.70f, 0.70f, 1, 1}}) {
+    ui.frame(0, move.x, move.y);
+    ui.focused(move.row, move.column);
+    ui.frame();
+  }
+  ui.frame(kLeft, 0.70f, 0.70f);
+  ui.focused(2, 0);  // physical left wins, the stick still moves down
+  ui.frame();
+  ui.frame(0, 0.3f, 0.3f);
+  ui.focused(2, 0);
+  ui.frame(0, 0.f, 0.8f);
+  ui.focused(3, 0);
+  for (int i = 0; i < 17; ++i) ui.frame(0, 0.f, 0.40f);  // held through hysteresis, no early repeat
+  ui.focused(3, 0);
+  ui.frame(0, 0.f, 0.40f);
+  ui.focused(4, 0);  // same repeat timing as the physical D-pad
+  ui.frame();
+  ui.tap(kUp);
+  ui.tap(kUp);
+  ui.tap(kL | kY);
+  ui.frame(0, 0.8f, -0.8f);  // Play Mode gets analog data, no synth D-pad or pad events
+  CHECK(!app.input().held(kRight | kUp) && !app.input().pressed(kRight | kUp));
+  ui.tap(kL | kB);
+  ui.frame(0, 0.8f, -0.8f);
+  CHECK(!app.input().pressed(kRight | kUp));
+  ui.frame(kL | kY, 0.8f, -0.8f);
+  ui.frame(0, 0.8f, -0.8f);
+  ui.focused(2, 0);  // leaving Performance while tilted cannot move Browse focus
+  ui.frame();
+  ui.frame(0, 0.8f, -0.8f);
+  ui.focused(1, 1);
+  ui.frame();
+  ui.frame(kR2);
+  ui.frame(kR2 | kY);
+  ui.frame();
+  CHECK(app.performance_macro_open());
+  ui.frame(0, 0.8f, 0.8f);
+  CHECK(!app.input().pressed(kRight | kDown));
+  ui.stick_present = false;
+  ui.frame();
+  CHECK(!app.input().pressed(kRight | kUp));
+}
 
 void ui_session_focus_and_local_labels() {
   auto p = project();
@@ -1318,16 +1846,24 @@ void ui_create_session_clip_lengths() {
 struct ExitUi {
   struct Host : NullPlatform {
     int root = -1, checkpoints = 0;
-    bool refuse = false, stale_read = false;
+    bool refuse = false, stale_read = false, stale_pending = false;
     int portable_root_fd() const override { return root; }
     bool write_checkpoint(const char* path, const std::vector<uint8_t>& bytes) override {
+      // Last-version backups and Drafts metadata are separate checkpoint writes.
+      // Faults here target only the main restart publication and its readback.
+      if (std::string(path) != App::kAutosaveName) return write_file(path, bytes);
       ++checkpoints;
-      return !refuse && write_file(path, bytes);
+      stale_pending = false;
+      if (refuse || !write_file(path, bytes)) return false;
+      stale_pending = stale_read;
+      return true;
     }
     bool read_file(const char* path, std::vector<uint8_t>& bytes) override {
       const bool ok = NullPlatform::read_file(path, bytes);
-      if (ok && stale_read && checkpoints && std::string(path) == App::kAutosaveName && !bytes.empty())
+      if (ok && stale_pending && std::string(path) == App::kAutosaveName && !bytes.empty()) {
+        stale_pending = false;
         bytes.back() ^= 1;
+      }
       return ok;
     }
   } host;
@@ -1567,8 +2103,11 @@ void ui_edit_session_during_playback() {
   CHECK(app.open_clip()->notes.size() == n);
   ui.tap(kSelect | kA);
   CHECK(app.open_clip()->notes.size() == n+1);
-  ui.tap(kL | kX);  // dual-mode editor remains available when no playhead belongs here
   CHECK(!app.editor_session_capture().run);
+  ui.tap(kStart);  // launch this editor's idle slot while the backing slot keeps playing
+  CHECK(app.engine().session_state(1).queued == 0 && app.engine().session_capture(0).run == drum.run);
+  ui.tap(kStart);  // cancel before the boundary
+  CHECK(app.engine().session_state(1).queued == -1);
   ui.tap(kL2);
   CHECK(app.view() == App::View::Session && app.engine().playing());
   ui.focused(0,1);
@@ -1775,8 +2314,15 @@ void ui_performance_macro() {
   ui.frame(kR2);
   CHECK(app.view() == App::View::Session && !app.performance_macro_open());
   ui.frame();
-  CHECK(app.view() != App::View::Session);  // only the R2 up transition can page here
-  app.show(App::View::Session); ui.frame();
+  CHECK(app.view() == App::View::PianoRoll);  // R2 release pages from Session to SEQ
+  CHECK(app.tab_rect(App::View::Session).x < app.tab_rect(App::View::PianoRoll).x);
+  CHECK(app.tab_rect(App::View::PianoRoll).x < app.tab_rect(App::View::Instrument).x);
+  ui.tap(kR2);
+  CHECK(app.view() == App::View::Instrument);
+  ui.tap(kL2);
+  CHECK(app.view() == App::View::PianoRoll);
+  ui.tap(kL2);
+  CHECK(app.view() == App::View::Session);
   ui.tap(kX);
   const std::string inspector = app.inspector_title();
   ui.frame(kR2); ui.frame(kR2 | kY); ui.frame();
@@ -1800,7 +2346,17 @@ void ui_performance_macro() {
   CHECK(std::none_of(wire.begin(), wire.end(), [](const auto& m){ return m.is_note_on() && m.data1 == 67; }));
   wire.clear();
 
+  // Read the interiors of the face tiles, above the legend and away from the frame.
+  const int half = (rect.w - 20) / 2, card_step = (half - 12) / 3 + 4;
+  const int row_step = (rect.h - 57 - 16) / 3;
+  const int face_x = rect.x + 10 + half, face_y = rect.y + 57;
+  const auto tile_bg = [&](int col, int row) {
+    return ui.at(face_x + col * card_step + 1, face_y + row * row_step + 1);
+  };
+  const auto lit = Color::rgb(0xffb653).argb;
   ui.frame(kY); CHECK(app.engine().performance_macro_busy());
+  CHECK(tile_bg(0, 1) == lit);  // physical Y: left, high pass
+  CHECK(tile_bg(1, 0) != lit && tile_bg(2, 1) != lit && tile_bg(1, 2) != lit);
   ui.frame(kY | kR2); CHECK(app.performance_macro_open()); // not a new Y down
   ui.frame(kR2); ui.frame(kY | kR2);
   CHECK(!app.performance_macro_open());
@@ -1809,6 +2365,10 @@ void ui_performance_macro() {
   ui.tap(kR2 | kY | kA);
   CHECK(!app.performance_macro_open());
   ui.tap(kR2 | kY); CHECK(app.performance_macro_open());
+  ui.frame(kA); CHECK(app.engine().performance_macro_busy());
+  CHECK(tile_bg(2, 1) == lit);  // physical A: right, low pass
+  CHECK(tile_bg(1, 0) != lit && tile_bg(0, 1) != lit && tile_bg(1, 2) != lit);
+  for (int n = 0; n < 12; ++n) ui.frame();  // settle the filter tail before the next scenario
   ui.tap(kDown); CHECK(app.engine().performance_macro_busy());
   InputState drop;
   drop.held = kR2 | kY;
@@ -2118,7 +2678,6 @@ void ui_fill_author_and_trigger() {
   CHECK(plain);
   auto locked = note(Q, 88, Q); locked.set_lock(kParamTimbre, .5f);
   CHECK(!app.add_editor_note(id, locked));
-  ui.tap(kL | kX);
   ui.tap(kStart);
   CHECK(app.fill_roll() && !app.engine().playing());
   ui.tap(kL2);
@@ -2153,11 +2712,15 @@ int main() {
   independent_live_owner();
   clip_bridge();
   arrangement_clip_transaction();
+  ui_copy_section_with_trailing_rest();
   overdub_content();
   ui_launch_quantization();
   ui_and_pressure();
   ui_performance_brick_keys();
+  ui_recall();
   ui_session_focus_and_local_labels();
+  ui_live_sound_and_settings();
+  ui_stick_navigation_and_performance();
   ui_create_session_clip_lengths();
   ui_save_exit_checkpoint();
   ui_save_exit_portable_checkpoint();

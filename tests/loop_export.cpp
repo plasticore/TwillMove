@@ -342,6 +342,141 @@ void safe_wav_destination() {
     CHECK(!rejected.begin(hostile.fd, why, nullptr, CaptureDestination::LoopRender));
   }
 }
+struct RenderHost : NullPlatform {
+  int root = -1;
+  int portable_root_fd() const override { return root; }
+};
+
+Project automated_mix(SessionFileLayout& grid, bool master, bool silent, bool late, int tracks = 1) {
+  Project p;
+  p.name = "Levels";
+  p.tempo = 160;
+  p.tracks.resize(tracks);
+  if (master) p.mix.master = 0;
+  grid.present = true;
+  grid.song = {{0, 1, "A"}};
+  for (int i = 0; i < tracks; ++i) {
+    auto& t = p.tracks[i];
+    t.name = "T" + std::to_string(i + 1);
+    if (!master) t.level = 0;
+    auto& c = p.add_clip(i, 8 * Q);
+    auto n = note(0, 60 + i, Q);
+    n.id = c.next_note_id++;
+    c.notes.push_back(n);
+    n.id = c.next_note_id++;
+    n.start = 4 * Q;
+    c.notes.push_back(n);
+    Lane gain;
+    gain.param = master ? kParamMasterLevel : kParamLevel;
+    if (late) { gain.set_point(0, 0); gain.set_point(4 * Q - 1, 0); }
+    gain.set_point(late ? 4 * Q : 0, silent ? 0.f : .8f);
+    c.lanes.push_back(gain);
+    t.arrangement.push_back({0, c.id, 0, c.length});
+    grid.tracks[i][0] = {c.id, false};
+  }
+  return p;
+}
+
+void automated_exports(bool master, bool silent, bool late) {
+  Temp root;
+  CHECK(root.fd >= 0);
+  if (root.fd < 0) return;
+  RenderHost h;
+  h.root = root.fd;
+  SessionFileLayout grid;
+  auto p = automated_mix(grid, master, silent, late);
+  h.files[App::kAutosaveName] = save_project(p, &grid);
+  App a(h, true);
+  CHECK(a.start());
+  CHECK(a.project().name == "Levels");
+  CHECK(a.render_song_to_wav() == !silent);
+  const auto base = root.path + "/renders/";
+  CHECK(std::filesystem::exists(base + "Levels.wav") == !silent);
+  if (silent) CHECK(a.message_text().find("Silent") != std::string::npos);
+  Canvas canvas;
+  canvas.resize(1024, 768);
+  auto frame = [&](uint32_t held = 0) {
+    InputState i;
+    i.held = held;
+    h.advance_ms(16);
+    CHECK(a.frame(i, canvas));
+    std::array<float, 1024> pcm{};
+    h.audio_cb(h.audio_user, pcm.data(), 512);
+  };
+  auto tap = [&](uint32_t key) { frame(key); frame(); frame(); };
+  auto choose = [&](const std::string& label) {
+    for (size_t i = 0; i < a.inspector_fields().size(); ++i)
+      if (a.inspector_fields()[i].label == label) { a.select_inspector_row(int(i)); tap(kA); return; }
+    std::fprintf(stderr, "Missing %s in %s\n", label.c_str(), a.inspector_title().c_str());
+    CHECK(false);
+  };
+  frame();
+  if (a.notice_open()) tap(kB);
+  tap(kR2); tap(kX); choose("Song"); tap(kX); choose("Render Song WAV"); choose("Render to WAV");
+  for (int i = 0; i < 5000; ++i) {
+    const auto& text = a.notice_text();
+    if (text.find('%') == std::string::npos && text.find("...") == std::string::npos) break;
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    frame();
+  }
+  CHECK(std::filesystem::exists(base + "Song Levels.wav") == !silent);
+  if (silent) CHECK(a.notice_text().find("Silent") != std::string::npos);
+  if (std::filesystem::is_directory(base))
+    for (const auto& f : std::filesystem::directory_iterator(base)) CHECK(f.path().extension() == ".wav");
+  a.stop();
+}
+
+void protected_sets() {
+  Temp root;
+  CHECK(root.fd >= 0);
+  if (root.fd < 0) return;
+  RenderHost h;
+  h.root = root.fd;
+  SessionFileLayout grid;
+  auto p = automated_mix(grid, false, false, false, 2);
+  h.files[App::kAutosaveName] = save_project(p, &grid);
+  App a(h, true);
+  CHECK(a.start());
+  const auto dir = root.path + "/renders/";
+  auto read = [&](const std::string& name) {
+    std::ifstream in(dir + name, std::ios::binary);
+    return std::string(std::istreambuf_iterator<char>(in), {});
+  };
+  CHECK(a.render_song_to_wav());
+  const auto first = read("Levels.wav");
+  CHECK(!first.empty());
+  bool complete = false;
+  CHECK(a.render_stems(&complete) == 2 && complete);
+  const auto old = read("Levels stems/02 T2.wav");
+  CHECK(!old.empty());
+  a.project().tracks[1].mute = true;
+  CHECK(a.render_song_to_wav());
+  CHECK(read("Levels.wav") == first && !read("Levels 2.wav").empty() && read("Levels 2.wav") != first);
+  CHECK(a.render_stems(&complete) == 1 && complete);
+  CHECK(read("Levels stems/02 T2.wav") == old);
+  CHECK(!read("Levels stems 2/01 T1.wav").empty());
+  CHECK(!std::filesystem::exists(dir + "Levels stems 2/02 T2.wav"));
+  const auto manifest = read("Levels stems 2/manifest.txt");
+  CHECK(manifest.find("01 T1.wav") != std::string::npos && manifest.find("02 T2.wav") == std::string::npos);
+  a.project().tracks[0].mix_group = 1;
+  a.project().mix_groups[0].mute = true;
+  CHECK(!a.render_song_to_wav() && !std::filesystem::exists(dir + "Levels 3.wav"));
+  CHECK(a.render_stems(&complete) == 0 && !complete);
+  {
+    StemSet abandoned;
+    std::string why;
+    CHECK(abandoned.begin(h, "Levels stems", why));
+    const float pcm[] = {1.f, 1.f, 0.f, .5f};
+    const auto wav = encode_wav_float(pcm, 2);
+    CHECK(abandoned.write("01 Test.wav", wav, why));
+    CHECK(!abandoned.write("01 Test.wav", wav, why));  // partial set must stay invisible
+  }
+  CHECK(!std::filesystem::exists(dir + "Levels stems 3"));
+  for (const auto& f : std::filesystem::directory_iterator(dir)) CHECK(f.path().filename().string().front() != '.');
+  CHECK(read("Levels stems/02 T2.wav") == old && read("Levels.wav") == first);
+  a.stop();
+}
+
 void real_session_outputs() {
   Temp root;
   CHECK(root.fd >= 0);
@@ -351,6 +486,7 @@ void real_session_outputs() {
     int portable_root_fd() const override { return root; }
   } host;
   host.root = root.fd;
+  LoopTrace trace;  // Engine retirement callbacks can run inside ~App().
   App app(host, true);
   Canvas canvas;
   canvas.resize(1024, 768);
@@ -382,7 +518,6 @@ void real_session_outputs() {
     f.write(reinterpret_cast<const char*>(sample_bytes.data()), std::streamsize(sample_bytes.size()));
   }
   CHECK(app.start());
-  LoopTrace trace;
   app.engine().set_observer(&trace);
   std::vector<float> heard;
   const auto frame = [&](uint32_t held = 0) {
@@ -492,6 +627,11 @@ int main() {
   exact_limit_and_edge_admission();
   failures_are_not_short_wavs();
   safe_wav_destination();
+  automated_exports(false, false, false);
+  automated_exports(true, false, false);
+  automated_exports(false, false, true);
+  automated_exports(true, true, false);
+  protected_sets();
   real_session_outputs();
   if (failures) std::fprintf(stderr, "%d failures\n", failures);
   else std::puts("Loop export Engine/PCM/storage checks passed");

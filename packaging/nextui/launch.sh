@@ -5,6 +5,7 @@ PAK_LOGICAL="$(CDPATH= cd -L "$(dirname "$0")" && pwd -L)"
 PAK_DIR="$(CDPATH= cd -P "$(dirname "$0")" && pwd -P)"
 [ "$PAK_LOGICAL" = "$PAK_DIR" ] || { echo "Twill Move: refusing an aliased Pak directory." >&2; exit 1; }
 case "$PAK_DIR" in
+  /mnt/SDCARD/Roms/"TwillMoveProj (MUSIC)"/"Twill Move.pak"|\
   /mnt/SDCARD/Tools/*/"Twill Move.pak"|/mnt/SDCARD/Apps/TwillMove|/mnt/SDCARD/Tools/tg5040/Music/TwillMove0.1b.pak) :;;
   *) echo "Twill Move: run from its own NextUI Pak or stock Apps/TwillMove." >&2; exit 1;;
 esac

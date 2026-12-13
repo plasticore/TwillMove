@@ -25,6 +25,8 @@ struct SongExportBatch {
   std::vector<std::vector<Placement>> expected_arrangements;
   std::vector<SongExportClip> clips;
   std::optional<uint64_t> expected_revision;
+  bool performed = false;  // live Session does not require a Song chain
+  std::vector<PerformanceAction> actions;  // new intervals only, absolute Arrangement ticks
 };
 struct SongAppendRecord;
 struct SongChange;
@@ -127,6 +129,14 @@ class EditHistory {
   ClipId write_arrangement_clip(int track, Placement geometry,
                                 const std::optional<Placement>& expected, Clip content);
   bool set_session_slot(SessionSlotKey key, SessionSlot slot);
+  bool collect_scene(int row, const std::array<SessionSlot, SessionGrid::kColumns>& inputs,
+                     bool linked, uint64_t epoch, uint64_t generation, uint64_t revision);
+  enum class SectionAction { Independent, Copy, Move };
+  bool edit_section(SectionAction action, int track, Tick begin, Tick end, Tick destination,
+                    int octaves, uint64_t revision, std::string& why);
+  // Replace only the intersection with [begin,end); null clears that slice.
+  bool edit_action(size_t index, PerformanceAction expected, Tick begin, Tick end,
+                   std::optional<PerformanceAction> replacement, uint64_t revision, std::string& why);
   bool resize_fill_row(int row, uint8_t bars);
   bool erase_fill_clip(SessionSlotKey key);
   bool set_song(uint64_t expected_epoch, const std::vector<SongSection>& sections);
@@ -184,6 +194,7 @@ class EditHistory {
   InsertFxSettings* resolve_insert_fx(const Edit& e);
   bool set_insert_fx(Edit::Kind kind, int index, const InsertFxSettings& settings, uint64_t gesture);
   void change_track_settings(int track, const Track& updated, bool reset_mix_source);
+  bool commit_arrangement(const std::shared_ptr<SongAppendRecord>& record, std::string& reason);
   bool apply_song_append(const SongAppendRecord& record, bool forward);
   static Edit inverse(const Edit& e);
   bool replay(const Group& group, bool reverse);

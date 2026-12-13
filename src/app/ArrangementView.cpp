@@ -282,6 +282,237 @@ void ArrangementView::open_main_menu() {
   app.open_inspector(App::kMainMenuTitle, std::move(fields), App::build_id());
 }
 
+void ArrangementView::open_section() {
+  if (app_.mix_transport_busy() || app_.engine().play_start_pending()) {
+    app_.message("Stop and disarm before editing sections", 3); return;
+  }
+  const Tick bar = bar_ticks();
+  const int limit = INT32_MAX / bar;
+  const int cursor = std::clamp(cursor_bar_, 0, limit-1);
+  const auto here = placement_at_cursor(app_.track());
+  const int count = here ? std::clamp(int((int64_t(here->start)+here->length+bar-1)/bar)-cursor, 1, limit-cursor) : 1;
+  if (!mark_visible_ || mark_project_ != app_.section_project_id() || mark_meter_ != bar) {
+    mark_bar_ = cursor;
+    mark_count_ = count;
+    mark_to_ = int(std::min<int64_t>(limit-1, (int64_t(app_.project().song_end())+bar-1)/bar));
+  }
+  mark_project_ = app_.section_project_id();
+  mark_meter_ = bar;
+  mark_revision_ = app_.history().revision();
+  mark_visible_ = true;
+  mark_octave_ = 0;
+  std::vector<InspectorField> fields;
+  fields.push_back({"First bar", [this] { return std::to_string(mark_bar_ + 1); },
+      [this, limit](int step, bool coarse) {
+        mark_bar_ = std::clamp(mark_bar_ + step*(coarse ? 8 : 1), 0, limit-mark_count_);
+      }, [this, cursor, count] { mark_bar_ = cursor; mark_count_ = count; }});
+  fields.push_back({"Last bar", [this] { return std::to_string(mark_bar_ + mark_count_); },
+      [this, limit](int step, bool coarse) {
+        mark_count_ = std::clamp(mark_count_ + step*(coarse ? 8 : 1), 1, limit-mark_bar_);
+      }});
+  fields.push_back({"Keep mark", [this] { return std::to_string(mark_count_) + " bars"; }, nullptr,
+      [this] { app_.close_inspector(); app_.message("Marked in this project view", 2); }});
+  fields.push_back({"Octave (this track)", [this] { return std::to_string(mark_octave_); },
+      [this](int step, bool) { mark_octave_ = std::clamp(mark_octave_ + step, -1, 1); }});
+  fields.push_back({"Only this time", [this] { return "T" + std::to_string(app_.track()+1) + " / split"; },
+      nullptr, [this] { preview_section(EditHistory::SectionAction::Independent); }});
+  fields.push_back({"Copy to end", [] { return std::string("All tracks"); }, nullptr,
+      [this] { preview_section(EditHistory::SectionAction::Copy); }});
+  fields.push_back({"Move to bar", [this] { return std::to_string(mark_to_+1); },
+      [this, limit](int step, bool coarse) {
+        mark_to_ = std::clamp(mark_to_ + step*(coarse ? 8 : 1), 0, limit-1);
+      }, [this, cursor] { mark_to_ = cursor; }});
+  fields.push_back({"Move section", [] { return std::string("All tracks"); }, nullptr,
+      [this] { preview_section(EditHistory::SectionAction::Move); }});
+  fields.push_back({"Clear mark", [] { return std::string("View only"); }, nullptr,
+      [this] { mark_visible_ = false; app_.close_inspector(); }});
+  if (!app_.project().actions.empty()) {
+    fields.push_back({"Mix actions", [this, bar] {
+        const auto& actions = app_.project().actions;
+        const int n = int(std::count_if(actions.begin(), actions.end(), [&](const auto& a) {
+          return a.start < (mark_bar_+mark_count_)*bar && a.end > mark_bar_*bar;
+        }));
+        return std::to_string(n) + " marked";
+      }, nullptr, [this] { open_actions(); }});
+  }
+  app_.open_inspector("Mark bars / section", std::move(fields), "A on First resets to cursor. R1 + arrows: 8 bars.");
+}
+
+void ArrangementView::open_actions() {
+  const auto& actions = app_.project().actions;
+  const Tick bar = bar_ticks();
+  if (mark_project_ != app_.section_project_id() || mark_meter_ != bar ||
+      mark_revision_ != app_.history().revision() || !valid_actions(actions)) {
+    app_.message("Reopen marked bars", 3); return;
+  }
+  const Tick begin = mark_bar_*bar, end = (mark_bar_+mark_count_)*bar;
+  struct Draft {
+    size_t first = 0, limit = 0, index = 0;
+    PerformanceAction original{}, value{};
+    Tick low = 0, high = 0;
+    bool deleting = false;
+  };
+  auto draft = std::make_shared<Draft>();
+  while (draft->first < actions.size() && actions[draft->first].end <= begin) ++draft->first;
+  draft->limit = draft->first;
+  while (draft->limit < actions.size() && actions[draft->limit].start < end) ++draft->limit;
+  if (draft->first == draft->limit) { app_.message("No mix actions in marked bars", 3); return; }
+  auto select = [this, draft, begin, end](size_t i) {
+    const auto& list = app_.project().actions;
+    if (mark_revision_ != app_.history().revision() || mark_project_ != app_.section_project_id() ||
+        list.size() < draft->limit) return;
+    draft->index = i;
+    draft->value = draft->original = list[i];
+    draft->value.start = std::max(begin, list[i].start);
+    draft->value.end = std::min(end, list[i].end);
+    draft->low = i ? std::max(begin, list[i-1].end) : begin;
+    draft->high = std::min(kMaxActionTick, i+1 < list.size() ? std::min(end, list[i+1].start) : end);
+    draft->deleting = false;
+  };
+  select(draft->first);
+  auto stamp = [bar](Tick t) { return std::to_string(t/bar+1) + ":" + std::to_string(t%bar); };
+  auto commit = [this, draft, begin, end, bar](bool remove) {
+    if (app_.mix_transport_busy() || app_.engine().play_start_pending() ||
+        mark_project_ != app_.section_project_id() || bar != bar_ticks()) {
+      app_.message("Stop and reopen the section", 3); return;
+    }
+    std::optional<PerformanceAction> change;
+    if (!remove) {
+      const auto& a = draft->value;
+      if (!a.muted_groups && a.filter == PerformanceFilter::Off) {
+        app_.message("No effect: use Delete slice", 3); return;
+      }
+      change = a;
+    }
+    std::string why;
+    if (!app_.history().edit_action(draft->index, draft->original, begin, end, change, mark_revision_, why)) {
+      app_.message(why, 3); return;
+    }
+    app_.close_inspector();
+    app_.invalidate_all();
+    app_.message(remove ? "Action slice removed / Select+B undo" : "Action edited / Select+B undo", 3);
+  };
+  std::vector<InspectorField> fields;
+  fields.push_back({"Action", [draft] {
+      return std::to_string(draft->index-draft->first+1) + " / " + std::to_string(draft->limit-draft->first);
+    }, [draft,select](int d, bool coarse) {
+      const auto next = size_t(std::clamp(int(draft->index) + d*(coarse?8:1), int(draft->first), int(draft->limit)-1));
+      if (draft->index != next) select(next);
+    }});
+  fields.push_back({"Original", [draft, stamp] { return stamp(draft->original.start) + "-" + stamp(draft->original.end); }, nullptr});
+  fields.push_back({"Filter", [draft] {
+      const auto& a = draft->value;
+      return std::string(a.filter == PerformanceFilter::Off ? "Off" :
+          a.filter == PerformanceFilter::HighPass ? "HP" : "LP") + (a.releasing ? " slow" : "");
+    }, [draft](int d, bool) {
+      auto& a = draft->value;
+      a.filter = PerformanceFilter((int(a.filter) + d + 3) % 3);
+      a.releasing = false;
+      draft->deleting = false;
+    }});
+  for (int g = 0; g < 2; ++g) {
+    fields.push_back({g ? "Group B" : "Group A",
+        [draft,g] { return std::string((draft->value.muted_groups & (1<<g)) ? "Mute" : "Pass"); },
+        [draft,g](int, bool) { draft->value.muted_groups ^= uint8_t(1<<g); draft->deleting = false; }});
+  }
+  for (int mode = 0; mode < 3; ++mode) {
+    fields.push_back({mode == 0 ? "Start" : mode == 1 ? "End (excl.)" : "Move",
+        [draft, stamp, mode] { return stamp(mode == 1 ? draft->value.end : draft->value.start); },
+        [draft, mode, bar](int d, bool coarse) {
+          auto& a = draft->value;
+          const Tick delta = d * (coarse ? std::max<Tick>(1, bar/16) : 1);
+          if (mode == 0) a.start += std::clamp(delta, draft->low-a.start, a.end-1-a.start);
+          if (mode == 1) a.end += std::clamp(delta, a.start+1-a.end, draft->high-a.end);
+          if (mode == 2) {
+            const Tick move = std::clamp(delta, draft->low-a.start, draft->high-a.end);
+            a.start += move; a.end += move;
+          }
+          draft->deleting = false;
+        }});
+  }
+  fields.push_back({"Apply slice", [draft,stamp] { return stamp(draft->value.start) + "-" + stamp(draft->value.end); },
+      nullptr, [commit] { commit(false); }});
+  fields.push_back({"Delete slice", [draft,stamp,begin,end] {
+      if (draft->deleting) return std::string("A again to erase");
+      return stamp(std::max(begin,draft->original.start)) + "-" + stamp(std::min(end,draft->original.end));
+    }, nullptr, [draft,commit] { if (draft->deleting) commit(true); else draft->deleting = true; }});
+  app_.open_inspector("Marked mix actions", std::move(fields),
+                      "Bar:tick. R1: 1/16 bar. Switching action discards edits. B cancels.");
+}
+
+void ArrangementView::preview_section(EditHistory::SectionAction action) {
+  using Action = EditHistory::SectionAction;
+  const auto& p = app_.project();
+  const int track = app_.track();
+  if (app_.mix_transport_busy() || mark_revision_ != app_.history().revision() ||
+      mark_project_ != app_.section_project_id() || mark_meter_ != bar_ticks()) {
+    app_.message("Project changed: reopen sections", 3); return;
+  }
+  const Tick bar = bar_ticks();
+  const Tick begin = mark_bar_ * bar, end = (mark_bar_ + mark_count_) * bar;
+  const int target = action == Action::Independent ? mark_bar_ :
+      action == Action::Move ? mark_to_ : int((int64_t(std::max(p.song_end(), end)) + bar - 1) / bar);
+  if (target > INT32_MAX / bar - mark_count_) { app_.message("Section exceeds timeline", 3); return; }
+  std::vector<InspectorField> preview;
+  auto range = [this](int b) { return std::to_string(b+1) + "-" + std::to_string(b+mark_count_); };
+  const auto from = range(mark_bar_), to = range(target);
+  const auto label = action == Action::Independent ? "Make independent" :
+      action == Action::Move ? "Move all tracks" : "Copy all tracks";
+  preview.push_back({"From", [from] { return from; }, nullptr});
+  preview.push_back({"To", [to] { return to; }, nullptr});
+  int parts = 0;
+  for (int i = 0; i < int(p.tracks.size()); ++i) {
+    if (action == Action::Independent && i != track) continue;
+    for (const auto& pl : p.tracks[i].arrangement) {
+      const int64_t edge = int64_t(pl.start)+pl.length;
+      if (edge <= begin || pl.start >= end) continue;
+      ++parts;
+      if (parts > 4096) { app_.message("Choose fewer bars", 3); return; }
+      if (pl.start >= begin && edge <= end) continue;
+      const std::string info = "T" + std::to_string(i+1) + " clip " + std::to_string(pl.clip_id);
+      const std::string bars = std::to_string(pl.start/bar+1) + "-" + std::to_string((edge+bar-1)/bar);
+      preview.push_back({info, [bars] { return "Slice " + bars; }, nullptr});
+    }
+  }
+  int gestures = 0, cuts = 0;
+  for (const auto& a : p.actions) {
+    if (a.start >= end || a.end <= begin) continue;
+    ++gestures;
+    if (a.start < begin || a.end > end) ++cuts;
+  }
+  if (gestures) preview.push_back({"Mix actions", [gestures,cuts,action] {
+      return std::to_string(gestures) + (action == Action::Independent ? " unchanged" :
+          " / " + std::to_string(cuts) + " sliced");
+    }, nullptr});
+  if (!parts && (!gestures || action == Action::Independent)) {
+    app_.message("No matching parts in marked bars", 3); return;
+  }
+  const int oct = action == Action::Independent ? mark_octave_ : 0;
+  const std::string summary = std::to_string(parts) + " parts" +
+      (oct ? (oct > 0 ? " / +12" : " / -12") : "");
+  preview.push_back({"Confirm", [summary] { return summary; }, nullptr,
+    [this, action, track, begin, end, target, bar, oct] {
+      if (app_.mix_transport_busy() || app_.engine().play_start_pending() ||
+          mark_project_ != app_.section_project_id() || bar != bar_ticks()) {
+        app_.message("Stop and reopen the section", 3); return;
+      }
+      std::string why;
+      if (!app_.history().edit_section(action, track, begin, end, target*bar, oct, mark_revision_, why)) {
+        app_.message(why, 4); return;
+      }
+      app_.close_inspector();
+      cursor_bar_ = mark_bar_ = target;
+      mark_revision_ = app_.history().revision();
+      mark_octave_ = 0;
+      edge_bar_ = -1;
+      clamp_scroll(layout());
+      follow_cursor();
+      app_.invalidate_all();
+      app_.message("Section edited / Select+B undo", 3);
+    }});
+  app_.open_inspector(label, std::move(preview), "Only marked bars. Source clips stay intact. B: cancel.");
+}
+
 void ArrangementView::handle_input() {
   const InputTracker& in = app_.input();
   Project& p = app_.project();
@@ -290,6 +521,10 @@ void ArrangementView::handle_input() {
   const Layout l = layout();
   bool moved = false;
 
+  if (in.raw() == (kL | kX) && in.pressed(kX)) {
+    open_section();
+    return;
+  }
   // L/R held: zoom and page.
   if (in.held(kL) || in.held(kR)) {
     if (!in.held(kA) && !in.held(kB)) {
@@ -543,8 +778,9 @@ std::vector<Hint> ArrangementView::hints() const {
     return {{"Left/Right", "length"}, {"Y", "repeat"}};
   }
   if (in.held(kB)) return {{"Left/Right", "move clip"}, {"release", "delete"}};
-  if (in.held(kL) || in.held(kR)) return {{"Left/Right", "zoom"}, {"Up/Down", "page"}, {"Start", "from cursor"}};
-  if (cursor_bar_ < 0) return {{"A+Left/Right", "engine"}, {"X", "track settings"}, {"Select+Right", "roll"}};
+  if (in.held(kL)) return {{"X", "sections"}, {"Left/Right", "zoom"}, {"Up/Down", "page"}, {"Start", "from cursor"}};
+  if (in.held(kR)) return {{"Left/Right", "zoom"}, {"Up/Down", "page"}, {"Start", "from cursor"}};
+  if (cursor_bar_ < 0) return {{"A+Left/Right", "engine"}, {"X", "track settings"}};
   if (placement_at(app_.track(), cursor_bar_) < 0) return {{"A", "new clip"}, {"X", "menu"}, {"Start", "play"}};
   return {{"A", "select"}, {"B", "delete"}, {"Y", "duplicate"}, {"X", "open"}, {"Start", "play"}};
 }
@@ -566,6 +802,11 @@ void ArrangementView::draw(Canvas& c) {
   c.text(ruler_f, content.x + app_.u(10), ruler_f.baseline_in(l.ruler.y, l.ruler.h), "ARRANGE", th.text_secondary,
          app_.u(0.6f));
   c.fill(l.ruler, th.header);
+  if (mark_visible_ && mark_project_ == app_.section_project_id() && mark_meter_ == bar_ticks()) {
+    const int x = std::max(l.ruler.x, bar_x(l, mark_bar_));
+    const int right = std::min(l.ruler.right(), bar_x(l, mark_bar_ + mark_count_));
+    if (right > x) c.fill(Rect{x, l.ruler.y, right-x, int(app_.u(3))}, th.cursor);
+  }
   const int base = ruler_f.baseline_in(l.ruler.y, l.ruler.h);
   const int label_every = bars_per_cell_ >= 4 ? 4 : bars_per_cell_ >= 2 ? 2 : 1;
   for (int bar = scroll_bar_; bar_x(l, bar) < l.ruler.right(); ++bar) {
@@ -573,6 +814,19 @@ void ArrangementView::draw(Canvas& c) {
     if (bar % label_every) continue;
     c.vline(x, l.ruler.y + int(app_.u(6)), l.ruler.bottom(), th.grid_bar);
     c.text(ruler_f, x + app_.u(4), base, std::to_string(bar + 1).c_str(), th.text);
+  }
+  // Filter and Group A/B activity sit on the time ruler, not any one track.
+  for (const auto& a : p.actions) {
+    const int left = bar_x(l, double(a.start)/bar_ticks());
+    if (left >= l.ruler.right()) break;
+    const int right = std::max(left+1, bar_x(l, double(a.end)/bar_ticks()));
+    const int x = std::max(left, l.ruler.x), width = std::min(right, l.ruler.right()) - x;
+    if (width <= 0) continue;
+    const int bottom = l.ruler.bottom() - line;
+    if (a.filter != PerformanceFilter::Off)
+      c.fill(Rect{x, bottom-3*line, width, line}, th.cursor);
+    if (a.muted_groups & 1) c.fill(Rect{x, bottom-2*line, width, line}, th.track_fill(1));
+    if (a.muted_groups & 2) c.fill(Rect{x, bottom-line, width, line}, th.track_fill(2));
   }
   c.fill(Rect{content.x, l.ruler.bottom() - line, content.w, line}, th.text);
 

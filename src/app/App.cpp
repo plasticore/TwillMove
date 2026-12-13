@@ -7,12 +7,14 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <initializer_list>
 #include <iterator>
 #include <set>
 
 #include "app/ArrangementView.h"
 #include "app/DemoSong.h"
 #include "app/FactorySounds.h"
+#include "app/FactoryCollections.h"
 #include "app/InstrumentView.h"
 #include "app/MixerView.h"
 #include "app/Paper.h"
@@ -31,8 +33,8 @@ constexpr float kTopBarH = 32, kHintBarH = 28, kTopText = 16, kHintText = 13;
 constexpr float kPanelW = 250, kPanelTitle = 18, kPanelText = 13, kPanelRowH = 24;
 constexpr uint64_t kAutosaveDelayUs = 3000000;  // save 3 s after the last edit
 constexpr int kStrip = 32;                      // see App::draw
-constexpr App::View kTabViews[] = {App::View::Arrangement, App::View::Session, App::View::Instrument,
-                                   App::View::Mixer, App::View::PianoRoll};
+constexpr App::View kTabViews[] = {App::View::Arrangement, App::View::Session, App::View::PianoRoll,
+                                   App::View::Instrument, App::View::Mixer};
 constexpr App::View kLegacyTabViews[] = {App::View::Arrangement, App::View::PianoRoll,
                                          App::View::Instrument, App::View::Mixer};
 bool exports_solo_tracks(const Project& project) {
@@ -65,8 +67,10 @@ App::App(Platform& platform, bool session_prototype)
 App::~App() = default;
 
 bool App::start() {
+  named_save_ = {};
   scale_ = p_.ui_scale();
   load_settings();
+  read_drafts();
   if (int n = make_factory_sounds(p_)) p_.log("made %d factory sounds", n);
   std::vector<uint8_t> bytes;
   SessionFileLayout saved;
@@ -102,6 +106,8 @@ bool App::start() {
   const bool ok = open_audio();
   if (p_.real_time() && p_.midi()) midi_sender_->start_thread();
   saved_revision_ = history_.revision();
+  if (loaded) remember_draft('A', project_.name, portable_sha256(bytes.data(), bytes.size()), true);
+  else if (had_autosave) show_notice("Restart file unavailable", "Original kept. Main menu > Drafts can open previous saves.");
   return ok;
 }
 
@@ -142,6 +148,10 @@ bool App::open_audio() {
 
 void App::set_safe_audio(bool on) {
   if (on == safe_audio() && audio_pref_ >= 0) return;
+  if (tape_main_) {
+    message("Close the tape before changing the audio device", 4);
+    return;
+  }
   if ((capture_ && capture_->take) || (instrument_ && instrument_->recorder_open())) {
     message("Finish or discard recording before changing the audio device", 4);
     return;
@@ -163,6 +173,7 @@ std::string App::audio_buffer_text() const {
 }
 
 void App::stop() {
+  song_render_.reset();  // joins the isolated writer before platform shutdown
   close_performance_macro();
   if (tape_input_open_) { p_.capture_close(); tape_input_open_ = false; }
   shutdown_capture();
@@ -185,6 +196,7 @@ void App::stop() {
 void App::set_track(int t) {
   t = std::max(0, std::min(t, int(project_.tracks.size()) - 1));
   if (t == track_) return;
+  if (voices_.track >= 0) close_inspector();
   if (arp_.key.epoch && (t >= int(project_.tracks.size()) || project_.tracks[size_t(t)].session_id != arp_.key.track))
     clear_arp("ARP target changed; audition cleared");
   track_ = t;
@@ -262,7 +274,7 @@ void App::toggle_screen_menu() {
   }
   // What the screen shows: the song in the arrangement (and the mixer), the open clip in the roll,
   // the track in the sound view.
-  if (view_ == View::PianoRoll) {
+  if (view_ == View::PianoRoll && (!session_locked() || session_roll())) {
     if (open_clip()) roll_->open_clip_settings();
     else roll_->open_scale_settings();  // harmonic context is available before the first note
   } else if (view_ == View::Session && song_open_) open_song_actions();
@@ -518,6 +530,7 @@ int App::multisample_missing(const std::string& path) const {
 
 void App::free_unused_samples() {
   // A rejected submit can leave the live snapshot borrowing the previous samples.
+  if (voice_ticket_ != synced_voice_ticket_) return;
   if (history_.revision() != synced_revision_ || transport_changes_ != synced_transport_ ||
       loads_done_ != synced_loads_) return;
   const uint64_t now = p_.micros();
@@ -527,6 +540,12 @@ void App::free_unused_samples() {
   // The newest snapshot matches the project here (sync_engine() ran earlier in the frame).
   // A multisample's samples count as named by the tracks that use its preset.
   auto used = [&](const std::string& path) {
+    if (voices_.projection) {
+      const auto& s = voices_.projection->sampler;
+      if (!s.sample.empty() && sample_key(s.sample) == path) return true;
+      for (const auto& slot : s.kit)
+        if (!slot.sample.empty() && sample_key(slot.sample) == path) return true;
+    }
     for (const Track& t : project_.tracks) {
       if (!t.sampler.sample.empty() && sample_key(t.sampler.sample) == path) return true;
       for (const KitSlot& k : t.sampler.kit)
@@ -604,7 +623,6 @@ void App::message(const std::string& text, int seconds) {
 
 namespace {
 constexpr const char* kProjectsFolder = "projects";
-constexpr const char* kRendersFolder = "renders";
 const char kNameChars[] = " ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 
 std::string file_safe(const std::string& name) {
@@ -772,98 +790,301 @@ std::string App::load_text() {
   return b;
 }
 
-void App::open_controls() {
-  // Every button combination, in one place: the hint bar shows only what fits, which on a 640x480
-  // screen is about four. Headings are rows with no value.
-  static const char* const kRows[][2] = {
-      {"EVERYWHERE", ""},
-      {"Start", "play / stop"},
-      {"L1 or R1 + Start", "play from cursor"},
-      {"L2 / R2", "prev / next view"},
-      {"Sel + Left / Right", "prev / next view"},
-      {"Sel + B / A", "undo / redo"},
-      {"R1 + X", "copy / paste clip"},
-      {"Sel + X, or Menu", "settings"},
-      {"Menu + Start", "save and exit"},
-      {"ARRANGEMENT", ""},
-      {"A", "new clip / select"},
-      {"A + Left / Right", "clip length"},
-      {"B", "delete clip"},
-      {"B + Left / Right", "move clip"},
-      {"Y", "duplicate clip"},
-      {"X", "open clip / panel"},
-      {"L1 or R1 + D-pad", "zoom / page"},
-      {"L1 + Y", "open performance pads"},
-      {"PIANO ROLL", ""},
-      {"A", "add / select note"},
-      {"A + Left / Right", "length"},
-      {"A + Up / Down", "pitch"},
-      {"B", "delete note"},
-      {"B + D-pad", "move notes"},
-      {"A or B + L1 + L / R", "fine"},
-      {"A or B + R1 + U / D", "octave"},
-      {"Y + D-pad", "select area"},
-      {"Y + A", "select all"},
-      {"X", "note / clip panel"},
-      {"L1 or R1 + D-pad", "grid / page"},
-      {"Sel + Up / Down", "notes / lane"},
-      {"DRUM STEPS", ""},
-      {"L1 + X", "piano roll / steps"},
-      {"R1 + Y", "next pinned pad"},
-      {"Y + Left / Right", "previous / next bar"},
-      {"Y + Up / Down", "velocity; release Y to apply"},
-      {"Y (tap)", "next hit in cell"},
-      {"X", "step settings / pin this pad"},
-      {"SOUND", ""},
-      {"Up / Down", "choose"},
-      {"Left / Right", "change"},
-      {"A", "browse"},
-      {"B", "reset"},
-      {"Y", "listen"},
-      {"X", "track settings"},
-      {"Sel + Up / Down", "track"},
-      {"PERFORMANCE", ""},
-      {"L1 (tap)", "launch Session target"},
-      {"L1 + A", "arm / disarm record"},
-      {"L1 + B", "pads / control"},
-      {"L1 + Y", "return to the originating view"},
-      {"R1 + Up / Down", "octave / kit bank in pads"},
-      {"MIXER", ""},
-      {"A + D-pad", "change"},
-      {"B", "reset"},
-      {"Y", "listen"},
-      {"X", "FX / selected insert"},
-      {"L1 + X", "routing / bus insert"},
-      {"L1 + Y", "Music capture"},
-      {"MUSIC CAPTURE", ""},
-      {"A", "selected capture action"},
-      {"B or X", "hide, keep recording"},
-      {"Start", "transport only"},
-      {"INSERT EFFECT", ""},
-      {"Up / Down", "choose"},
-      {"Left / Right", "change"},
-      {"R1 + Left / Right", "coarse parameter step"},
-      {"A", "toggle Bypass"},
-      {"B", "back"},
-      {"X", "close"},
-      {"PANELS", ""},
-      {"R1 + Left / Right", "bigger steps"},
-      {"B or X", "close"},
+void App::open_controls(int page, int focus) {
+  struct Row {
+    const char* label;
+    const char* value;
+    bool keys = true;
+    bool session_only = false;
   };
+  struct Page {
+    const char* title;
+    std::initializer_list<Row> rows;
+    bool session_only = false;
+  };
+  static const Page pages[] = {
+    {"Global", {
+      {"L2 / R2", "Previous / next page"},
+      {"Sel + Left / Right", "Previous / next page"},
+      {"Sel + X, or Menu", "Page settings"},
+      {"Sel + B / A", "Undo / redo"},
+      {"Start", "Play / stop in Arrangement"},
+      {"L1 or R1 + Start", "Play from cursor"},
+      {"Menu + Start", "Save and exit"},
+      {"Main menu > Drafts", "Resume / 4-bar preview", false},
+      {"New project", "Continue / template / blank", false, true},
+      {"Left stick", "D-pad incl. diagonals", false},
+      {"Play / PERF MACRO", "Use physical D-pad", false, true},
+      {"Up / Down", "Select a menu row"},
+      {"Left / Right", "Change a value"},
+      {"R1 + Left / Right", "Larger changes"},
+      {"A", "Confirm / run action"},
+      {"B or X", "Close panel"},
+    }},
+    {"Arrangement", {
+      {"D-pad", "Bar / track"},
+      {"A", "New clip / select"},
+      {"X", "Clip, track or main menu"},
+      {"A + Left / Right", "Playback length / engine"},
+      {"A + Y + Left / Right", "Repeat original loop"},
+      {"B (tap)", "Remove placement"},
+      {"B + Left / Right", "Move placement"},
+      {"Y", "Duplicate shared clip"},
+      {"L1 + X", "Mark / edit section"},
+      {"L1 or R1 + L / R", "Zoom timeline"},
+      {"L1 or R1 + U / D", "Page through tracks"},
+      {"L1 + Y", "Play pads on this track", true, true},
+    }},
+    {"Session", {
+      {"D-pad", "Select cell / scene"},
+      {"A", "Create clip or edit"},
+      {"X", "Cell menu / launch grid"},
+      {"Y", "Preview first note (stopped)"},
+      {"A + B", "Clear cell (stopped)"},
+      {"L1 (tap)", "Queue clip / cancel cue"},
+      {"R1 + R2", "Launch clip now"},
+      {"Start", "Launch scene"},
+      {"R1 + Start", "Stop all"},
+      {"R1 + L1", "Mute track next bar"},
+      {"X > Return track", "Arrangement next bar", false},
+      {"X > Collect Scene", "Save active rows", false},
+      {"L1 + Y", "Play pads"},
+      {"R2 + Y", "PERF MACRO"},
+    }, true},
+    {"Sound", {
+      {"Sel + Up / Down", "Select track"},
+      {"L1 + X", "Audition sounds / roles"},
+      {"L1 + Y", "Fix sound macros"},
+      {"Browse: arrows", "U/D list, L/R sound", false},
+      {"A / B", "Keep / cancel sound"},
+      {"X / Y", "Favorite / replay"},
+      {"PLAY R2 + arrows", "Macro 1 L/R, 2 D/U", false, true},
+      {"Up / Down", "Select parameter"},
+      {"Left / Right", "Adjust sound"},
+      {"R1 + Left / Right", "Larger changes"},
+      {"A", "Run action / browse"},
+      {"B", "Reset selected value"},
+      {"Y", "Preview (stopped)"},
+      {"X", "Track settings"},
+      {"File browser", "", false},
+      {"R1 + Up / Down", "Jump 10 entries"},
+      {"Left / Right", "First / last sample"},
+      {"Y", "Preview sample"},
+      {"B", "Parent / close"},
+      {"X", "Close browser"},
+    }},
+    {"Mixer", {
+      {"D-pad", "Strip / parameter"},
+      {"A", "Mute / Solo on their rows"},
+      {"A + D-pad", "Adjust selected value"},
+      {"A + R1 + D-pad", "Larger changes"},
+      {"B", "Reset selected value"},
+      {"Y", "Listen (stopped)"},
+      {"X", "FX / selected insert"},
+      {"L1 + X", "Group routing"},
+      {"L1 + Y", "Music capture"},
+      {"Insert effects", "", false},
+      {"Up / Down", "Select parameter"},
+      {"Left / Right", "Adjust"},
+      {"R1 + Left / Right", "Larger changes"},
+      {"A on Bypass", "Toggle bypass"},
+      {"B / X", "Back / close"},
+    }},
+    {"SEQ", {
+      {"D-pad", "Time / pitch"},
+      {"A", "Add / select / enable note"},
+      {"A + Left / Right", "Change length"},
+      {"A + Up / Down", "Change pitch"},
+      {"B (tap)", "Delete note(s)"},
+      {"B + D-pad", "Move note(s)"},
+      {"A/B + L1 + L / R", "Fine time / length"},
+      {"A/B + R1 + U / D", "Pitch by octave"},
+      {"Y (tap)", "Toggle note selection"},
+      {"Y + D-pad", "Box select"},
+      {"Y + A", "Select all notes"},
+      {"X", "Note / clip settings"},
+      {"L1 + Y", "Scale settings (pitched)"},
+      {"L1 + X", "Toggle trigger on / off"},
+      {"L1 or R1 + L / R", "Change snap grid"},
+      {"L1 or R1 + U / D", "Page pitches"},
+      {"Sel + Down / Up", "Lane / notes"},
+      {"Start", "Play from open clip"},
+      {"L2 (Session clip)", "Return to Session cell", true, true},
+      {"R1 + Start (live)", "Stop Session transport", true, true},
+      {"Automation / velocity", "", false},
+      {"Left / Right", "Move in time"},
+      {"Up / Down", "Set point / velocity"},
+      {"R1 + Up / Down", "Larger changes"},
+      {"B", "Remove point / reset vel."},
+      {"Drum Kit", "", false},
+      {"Y (tap)", "Next hit in cell"},
+      {"Y + Left / Right", "Jump by a bar"},
+      {"Y + Up / Down", "Velocity; release to set"},
+      {"R1 + Y", "Next pinned pad"},
+      {"L1 + Y + D-pad", "Box select drums"},
+      {"X > Pin this pad", "Pin selected pad", false},
+    }},
+    {"Clip & note clipboard", {
+      {"R1 + X (empty)", "Copy selected Clip"},
+      {"R1 + X (full)", "Paste at selected cell/bar"},
+      {"Paste", "Stop playback first", false},
+      {"Paste succeeds", "Clipboard clears", false},
+      {"Conflict menu", "", false},
+      {"Overwrite", "Replace destination", false},
+      {"Overdub", "Merge compatible content", false},
+      {"Copy selected clip", "Replace clipboard", false},
+      {"Cancel / B", "Keep clipboard", false},
+      {"Arrangement", "", false},
+      {"Sel + Y / R1", "Copy / paste whole Clip"},
+      {"SEQ", "", false},
+      {"Sel + Y / R1", "Copy / paste notes"},
+    }},
+    {"Perform - Play / Control", {
+      {"L1 + Y", "Open / leave Play"},
+      {"Select", "Leave Play"},
+      {"Down B Left Right", "Pads 1-4"},
+      {"Y A Up X", "Pads 5-8"},
+      {"R1 + Up / Down", "Octave / kit / slice bank"},
+      {"L2 tap", "Soft 56 / normal 100"},
+      {"Hold L2 + pad", "Accent 127"},
+      {"R1 + L2", "REC snap 0-100% (1/16)"},
+      {"L1 (tap)", "Launch target / cancel cue"},
+      {"L1 + A", "Arm / disarm recording"},
+      {"L1 + Start", "Keep last PLAY phrase"},
+      {"Keep last (temporary)", "", false},
+      {"Up / Down", "1 / 2 / 4 / 8 bars"},
+      {"Left / Right", "Nudge start (R1: beat)"},
+      {"X", "Raw / snap 1/16"},
+      {"R1 + L2", "Preview snap 0-100%"},
+      {"L1 + Start", "Replay candidate"},
+      {"A / B", "Add new Clip / cancel"},
+      {"Arm + tap L1", "Create empty, stopped clip", false},
+      {"REC", "Records into sounding clip", false},
+      {"R1 + Start", "Stop all"},
+      {"L1 + B", "Play / Control"},
+      {"Control layer", "", false},
+      {"D-pad, then A", "Choose and set target"},
+      {"B", "Return to Play pads"},
+      {"X", "Stick map"},
+      {"Y (with ARP)", "Toggle Latch"},
+      {"Stick map", "", false},
+      {"Up / Down", "Select axis"},
+      {"Left / Right or A", "Assign target"},
+      {"LX / LY", "Macro 1 / Mod wheel"},
+      {"RX / RY", "Macro 2 / Pitch bend"},
+    }, true},
+    {"PERF MACRO", {
+      {"R2 + Y", "Open / close macros"},
+      {"Up (hold)", "Solo target track"},
+      {"Down (tap)", "Toggle Group A mute"},
+      {"Left (tap)", "Toggle Group B mute"},
+      {"Right (hold)", "Play armed Fill"},
+      {"Y (hold)", "High-pass filter"},
+      {"A (hold)", "Low-pass filter"},
+      {"L1 (tap)", "Launch target clip"},
+      {"Start", "Launch target scene"},
+      {"R1 + Start", "Stop all and close"},
+      {"L2 / tap R2", "Close and change page"},
+    }, true},
+    {"Fill Scenes", {
+      {"Session X", "Edit Fill Scenes (stopped)", false},
+      {"D-pad", "Choose Fill cell"},
+      {"A", "Create / edit Fill clip"},
+      {"X", "Arm row / set 1 or 2 bars"},
+      {"B", "Back to Session"},
+      {"L2 (Fill clip)", "Back to Fill grid"},
+      {"During playback", "", false},
+      {"R2 + Y", "Open PERF MACRO"},
+      {"Right (hold)", "Play armed Fill"},
+      {"Requirements", "Internal clock + synth/sample", false},
+    }, true},
+    {"Song & Arpeggiator", {
+      {"Session X > Song", "", false},
+      {"Session X", "Record Arrangement: arm / finish / review"},
+      {"R2 + Y", "Take: Y HP, A LP, Down/Left mute A/B"},
+      {"Up / Down", "Select section"},
+      {"Y (stopped)", "Insert scene"},
+      {"Y (playing)", "Go to playing section"},
+      {"A (stopped)", "Section actions"},
+      {"Left / Right", "Repeats (held R1: +/-4)"},
+      {"X", "Song actions"},
+      {"Start", "Play / stop Song"},
+      {"R1 + Start", "Stop all"},
+      {"B", "Back to Session"},
+      {"Clip settings > Arpeggiator", "", false},
+      {"Play pads", "Try current ARP settings", false},
+      {"L1 + A (Play)", "Arm ARP take"},
+      {"Y (Control)", "Toggle Latch"},
+      {"Commit to Clip", "Write completed take", false},
+    }, true},
+    {"Tape, Capture & Bounce", {
+      {"Sound (sampler) > Tape", "", false},
+      {"Up / Down", "Choose tape row"},
+      {"Left / Right", "Length / source / speed"},
+      {"Reverse", "Left / Right to toggle", false},
+      {"A", "Open / Arm / Overdub / Undo"},
+      {"Drop: Left / Right", "Slicer / Sampler / Clip", false},
+      {"A on Drop", "Commit selected Drop"},
+      {"B / X", "Hide Tape panel"},
+      {"Music capture", "", false},
+      {"Mixer L1 + Y", "Open Music capture", false},
+      {"Sound > Record music", "Open capture", false},
+      {"A", "Run selected action"},
+      {"B / X", "Hide; recording continues"},
+      {"Start", "Transport only"},
+      {"Sound > Device input", "", false},
+      {"A", "Record / confirm action"},
+      {"Y", "Preview take"},
+      {"B / X", "Cancel / close"},
+      {"Clip menu > Bounce", "", false, true},
+      {"Left / Right", "Slicer / Sampler", true, true},
+      {"A", "Bounce internal audio", true, true},
+    }},
+    {"Naming & PC keyboard", {
+      {"Naming", "", false},
+      {"Left / Right", "Move cursor"},
+      {"Up / Down", "Change character"},
+      {"R1 + Up / Down", "Skip characters"},
+      {"Y", "Delete character"},
+      {"X", "Suggest a name"},
+      {"A / B", "Save / cancel"},
+      {"PC keyboard", "", false},
+      {"X / Z / S / A", "Pad A / B / X / Y"},
+      {"Q / W", "Pad L1 / R1"},
+      {"1 / 2", "Pad L2 / R2"},
+      {"Enter / Space", "Start"},
+      {"Tab / Right Shift", "Select"},
+      {"Esc", "Menu"},
+    }},
+  };
+
   std::vector<InspectorField> fields;
-  for (const auto& r : kRows) {
-    std::string label = r[0], value = r[1];
-    if (!p_.can_quit() && label == "Menu + Start") continue;
-    // Where Menu is for quitting and sleeping (sndstation), the settings are on Select + X alone.
-    if (p_.menu_quits() && label == "Sel + X, or Menu") label = "Sel + X";
-    if (p_.menu_quits() && label == "Menu + Start") label = "Menu", value = "quit, sleep";
-    else if (p_.select_start_quits() && label == "Menu + Start") label = "Sel or Menu + Start";
-    InspectorField field{label, [value] { return value; }, nullptr};
-    field.heading = value.empty();
-    field.buttons = !field.heading;
-    fields.push_back(std::move(field));
+  if (page < 0) {
+    for (int i = 0; i < int(std::size(pages)); ++i) {
+      if (pages[i].session_only && !session_prototype_) continue;
+      const int index_row = int(fields.size());
+      fields.push_back({pages[i].title, [] { return std::string(); }, nullptr,
+                        [this, i, index_row] { open_controls(i, index_row); }});
+    }
+    open_inspector("Controls", std::move(fields), "A: open page");
+    select_inspector_row(focus);
+  } else {
+    for (const Row& row : pages[page].rows) {
+      if (row.session_only && !session_prototype_) continue;
+      std::string label = row.label, value = row.value;
+      if (!p_.can_quit() && label == "Menu + Start") continue;
+      if (p_.menu_quits() && label == "Sel + X, or Menu") label = "Sel + X";
+      if (p_.menu_quits() && label == "Menu + Start") label = "Menu", value = "Quit / sleep";
+      else if (p_.select_start_quits() && label == "Menu + Start") label = "Sel or Menu + Start";
+      InspectorField field{label, [value] { return value; }, nullptr};
+      field.heading = value.empty();
+      field.buttons = row.keys && !field.heading;
+      fields.push_back(std::move(field));
+    }
+    open_inspector(pages[page].title, std::move(fields), "B: pages");
   }
-  open_inspector("Controls", std::move(fields));
+  controls_back_row_ = page >= 0 ? focus : -1;
+  menu_panel_ = true;  // this reference is usable during playback
 }
 
 // The song: its name, and saving, loading and starting one.
@@ -877,7 +1098,8 @@ void App::add_song_fields(std::vector<InspectorField>& fields) {
                       name_cursor_ = int(name_draft_.size());
                       invalidate_all();
                     }});
-  fields.push_back({"New project", [] { return std::string("press A"); }, nullptr, [this] {
+  fields.push_back({"New project", [this] { return std::string(session_prototype_ ? "quick start" : "press A"); }, nullptr, [this] {
+                      if (session_prototype_) { open_quick_start(); return; }
                       if (!confirm_discard("start a new project")) return;
                       new_project();
                       close_inspector();
@@ -906,28 +1128,26 @@ void App::add_song_fields(std::vector<InspectorField>& fields) {
                     }});
   fields.push_back({"Save", [this] { return portable_->leaf.empty() ? std::string("press A") : portable_->leaf; }, nullptr, [this] {
                       if (!portable_->leaf.empty()) begin_portable_save(portable_->leaf, false);
-                      else if (save_project_file()) message("Saved \"" + project_.name + "\"");
+                      else if (save_project_file()) message("Saved \"" + named_save_.leaf + "\"");
                     }});
   add_portable_fields(fields);
+  fields.push_back({"Drafts", [this] { return draft_index_failed_ ? std::string("index error") :
+      portable_busy() ? std::string("writing / checking") : std::to_string(drafts_.size()) + " recent"; },
+      nullptr, [this] { open_drafts(); }});
 }
 
 // Getting the music out: the song, or each track, as WAV files.
 void App::add_render_fields(std::vector<InspectorField>& fields) {
-  fields.push_back({"Render to WAV", [] { return std::string("press A"); }, nullptr, [this] {
+  fields.push_back({"Render to WAV", [this] { return arrangement_range(); }, nullptr, [this] {
+                      if (!confirm_twice("Arrangement WAV", "New WAV: master FX, 3s tail, offline voices. A again.")) return;
                       message("Rendering...");
-                      if (render_song_to_wav()) message("Saved renders/" + file_safe(project_.name) + ".wav");
+                      render_song_to_wav();
                     }});
   fields.push_back({exports_solo_tracks(project_) ? "Export solo tracks" : "Render stems",
-                    [this] { return std::string(exports_solo_tracks(project_) ? "isolated WAVs" : "press A"); }, nullptr, [this] {
-                      const bool solos = exports_solo_tracks(project_);
-                      if (solos && !confirm_twice("isolated tracks", "Solo WAVs do not sum to the mix. A again to export."))
+                    [this] { return arrangement_range(); }, nullptr, [this] {
+                      if (!confirm_twice("isolated tracks", "New folder: no master, 3s tail. FX may not sum. A again."))
                         return;
-                      bool complete = false;
-                      const int n = render_stems(&complete);
-                      if (!complete) return;  // the failed path is already displayed
-                      if (n > 0) message("Saved " + std::to_string(n) + " WAVs to renders/" + file_safe(project_.name) +
-                                         (solos ? " solo tracks" : " stems"));
-                      else message("No tracks to render");
+                      render_stems();
                     }});
 }
 
@@ -968,9 +1188,11 @@ void App::add_midi_fields(std::vector<InspectorField>& fields) {
 
 bool App::has_unsaved_changes() {
   if (!portable_->leaf.empty()) return portable_->uncertain || song_bytes() != portable_->saved_song;
+  if (named_save_.leaf.empty() || project_.name != named_save_.title) return true;
   std::vector<uint8_t> on_disk;
-  const std::string path = std::string(kProjectsFolder) + "/" + file_safe(project_.name) + ".twill";
-  if (!p_.read_file(path.c_str(), on_disk)) return true;
+  const std::string path = std::string(kProjectsFolder) + "/" + named_save_.leaf + ".twill";
+  if (!p_.read_file(path.c_str(), on_disk) ||
+      portable_sha256(on_disk.data(), on_disk.size()) != named_save_.version) return true;
 #if TWILL_PLUGINS
   capture_plugin_states();
 #endif
@@ -979,10 +1201,7 @@ bool App::has_unsaved_changes() {
 }
 
 bool App::confirm_discard(const char* what) {
-  if (tape_uncommitted() || tape_drop_pending()) {
-    message("Drop or close the tape before switching projects", 5);
-    return false;
-  }
+  if (!draft_can_switch()) return false;
   if (!has_unsaved_changes()) return true;
   return confirm_twice(what, std::string("Unsaved changes: press A again to ") + what);
 }
@@ -996,6 +1215,10 @@ void App::ask_quit() {
 }
 
 const char* App::save_exit_blocker() const {
+  if (engine_ && engine_->session_take().status.load() != SessionTake::Idle)
+    return "Session X > Record Arrangement: finish or discard the take first.";
+  if (song_render_) return "Song WAV busy. B to cancel, then exit.";
+  if (recall_.open) return "Temporary phrase: A to add or B to discard preview before exiting.";
   if (portable_busy()) return "Portable operation in progress. Press the shortcut again when it finishes.";
   if (capture_saving()) return "WAV still saving. Press the shortcut again when it finishes.";
   if (capture_ && capture_->work) return "Keep or discard the music take before exiting.";
@@ -1007,12 +1230,16 @@ const char* App::save_exit_blocker() const {
   if (arp_.take) return "Commit or discard the ARP take before exiting.";
   if (tape_drop_pending()) return "Wait for the tape Drop before exiting.";
   if (tape_uncommitted()) return "Drop or close the tape before exiting.";
-  if (name_edit_ && (name_portable_ || name_sound_)) return "Finish or cancel the named save before exiting.";
+  if (name_edit_ && (name_portable_ || name_sound_ || draft_copy_name_)) return "Finish or cancel the named save before exiting.";
   return nullptr;
 }
 
 void App::save_and_exit() {
   if (const auto* reason = save_exit_blocker()) { message(reason, 5); return; }
+  if (draft_recovered_ && portable_->leaf.empty()) {
+    draft_save_failed("Recovered restart data is protected. Save a new copy before exiting.");
+    return;
+  }
   if (portable_->leaf.empty() && (portable_->protect_autosave || uses_portable_assets(project_))) {
     show_notice("Save and exit paused",
                 "Restart data is protected. Save the project from the main menu before exiting.");
@@ -1042,6 +1269,16 @@ void App::save_and_exit() {
 #endif
   close_inspector();
   if (!portable_->leaf.empty()) {
+    if (!has_unsaved_changes()) {
+      remember_departure();
+      engine_->stop();
+      portable_->allow_quit = quit_ = true;
+      return;
+    }
+    if (portable_->read_only || portable_->uncertain) {
+      draft_save_failed("Use Save a copy to preserve this portable version.");
+      return;
+    }
     begin_portable_save(portable_->leaf, false, true);
     return;  // pump_portable checks publication AND that no newer edits arrived
   }
@@ -1057,11 +1294,12 @@ void App::save_and_exit() {
     show_notice("Project not saved", error.empty() ? "Check the Song scenes and mixer settings, then retry." : error);
     return;
   }
-  std::vector<uint8_t> on_disk;
-  if (!p_.write_checkpoint(kAutosaveName, bytes) || !p_.read_file(kAutosaveName, on_disk) || on_disk != bytes) {
-    show_notice("Still open", "Could not confirm the restart save. Check the storage and retry.");
+  if (!checkpoint_song(kAutosaveName, bytes)) {
+    draft_save_failed("Could not confirm the restart save. Check the storage.", true);
     return;
   }
+  remember_draft('A', project_.name, portable_sha256(bytes.data(), bytes.size()));
+  remember_departure();
   saved_revision_ = history_.revision();
 #if TWILL_PLUGINS
   plugin_dirty_ = false;
@@ -1083,29 +1321,83 @@ bool App::confirm_twice(const char* what, const std::string& prompt) {
 }
 
 bool App::save_project_file() {
+  if (portable_busy()) { message("A project operation is still running", 4); return false; }
+  if (draft_recovered_) { draft_save_copy(); return false; }
   if (!portable_->leaf.empty()) {  // synchronous control API; the Project menu uses the async form
     if (!begin_portable_save(portable_->leaf, false)) return false;
     finish_portable();
     return portable_->last_saved;
   }
   if (uses_portable_assets(project_)) { message("Detached project assets cannot be written to a legacy file"); return false; }
-  p_.make_dir(kProjectsFolder);
+  return save_named_project(project_.name, false);
+}
+
+bool App::write_named_copy(const std::string& name) {
+  if (name.empty() || portable_busy() || uses_portable_assets(project_) || !portable_->leaf.empty()) {
+    message("Choose a valid new project name", 4); return false;
+  }
+  return save_named_project(name, true);
+}
+
+bool App::save_named_project(const std::string& requested, bool copy) {
+  const auto pause = [&](const std::string& reason) {
+    if (copy) message(reason, 4);  // stay in the name editor
+    else draft_save_failed(reason);
+    return false;
+  };
+  // A title edited in the name dialog denotes a new work. An imported file may have a
+  // title different from its actual filename, so update by its verified leaf, not title.
+  const bool update = !copy && !named_save_.leaf.empty() && requested == named_save_.title;
+  std::string title = requested;
+  std::string leaf = update ? named_save_.leaf : file_safe(title);
+  if (!update) {
+    std::vector<Platform::DirEntry> files;
+    if (!p_.make_dir(kProjectsFolder) || !p_.list_dir(kProjectsFolder, files))
+      return pause("Cannot inspect projects folder.");
+    auto lower = [](std::string s) {
+      for (char& c : s) if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
+      return s;
+    };
+    std::set<std::string> used;
+    for (const auto& f : files) used.insert(lower(f.name));
+    for (size_t i = 2; used.count(lower(leaf + ".twill")); ++i) {
+      if (copy) return pause("Name already taken. Choose a different name.");
+      title = requested + (i < 10 ? " 0" : " ") + std::to_string(i);
+      leaf = file_safe(title);
+    }
+    if (leaf.size() > 240) return pause("Choose a shorter project name.");
+  }
 #if TWILL_PLUGINS
-  capture_plugin_states();
+  if (!capture_plugin_states()) return pause("Could not capture plug-in state.");
 #endif
-  const std::string path = std::string(kProjectsFolder) + "/" + file_safe(project_.name) + ".twill";
-  const auto bytes = song_bytes();
-  if (bytes.empty()) {
-    show_notice("Project not saved", valid_mix_routing(project_) && valid_insert_fx(project_)
-        ? "Repair missing scenes in the Song chain before saving. The previous file was kept."
-        : "Invalid group routing or insert settings. The previous file was kept.");
-    return false;
+  // Do not rename the live project or advance its receipt until the write is verified.
+  const auto grid = current_file_layout();
+  std::vector<uint8_t> bytes;
+  const auto* layout = session_prototype_ || file_had_session_ ? &grid : nullptr;
+  if (title == project_.name) bytes = save_project(project_, layout);
+  else {
+    auto next = project_;
+    next.name = title;
+    bytes = save_project(next, layout);
   }
-  if (!p_.write_file(path.c_str(), bytes)) {
-    message("Couldn't save " + path);
-    return false;
+  if (bytes.empty()) return pause(valid_mix_routing(project_) && valid_insert_fx(project_)
+      ? "Repair missing scenes in the Song chain before saving."
+      : "Invalid group routing or insert settings.");
+  const auto path = std::string(kProjectsFolder) + "/" + leaf + ".twill";
+  const std::string expected = update ? named_save_.version : std::string{};
+  if (!checkpoint_song(path, bytes, &expected))
+    return pause(update ? "File changed or save failed. Check storage or save a copy." :
+                          "New file not confirmed. Check storage or choose a different name.");
+  if (copy || title != project_.name) {
+    project_.name = title;
+    ++transport_changes_;
+    saved_revision_ = ~0ull;
+    last_edit_us_ = p_.micros();
   }
-  portable_->protect_autosave = false;
+  named_save_ = {leaf, title, portable_sha256(bytes.data(), bytes.size())};
+  draft_recovered_ = portable_->protect_autosave = false;
+  remember_draft('N', leaf, named_save_.version);
+  if (copy) message("Saved a separate copy: " + leaf, 4);
   return true;
 }
 
@@ -1133,6 +1425,12 @@ void App::install_song_grid(const SessionFileLayout& saved) {
 }
 
 void App::replace_project(Project p, const SessionFileLayout& saved, const AppPortableJob* verified) {
+  if (voices_.track >= 0) close_inspector();
+  remember_departure();
+  named_save_ = {};
+  draft_status_.clear();
+  draft_open_status_.clear();
+  draft_recovered_ = draft_copy_name_ = false;
   close_performance_macro();
   cancel_capture_for_project();
   if (mixer_) mixer_->forget_project();
@@ -1142,6 +1440,9 @@ void App::replace_project(Project p, const SessionFileLayout& saved, const AppPo
   song_name_entry_ = -1;
   name_portable_ = name_portable_export_ = name_edit_ = name_sound_ = false;
   song_start_request_ = 0;
+  if (recall_.open) message("Project changed: unsaved PLAY preview cleared", 4);
+  recall_takes_.clear();
+  recall_held_ = {};
   leave_performance(false);  // never write a pending gesture into a replacement project
   if (session_roll()) show(View::Session);
   fill_edit_ = false;
@@ -1168,26 +1469,17 @@ void App::replace_project(Project p, const SessionFileLayout& saved, const AppPo
 }
 
 bool App::load_project_file(const std::string& name) {
-  std::vector<uint8_t> bytes;
-  const std::string path = std::string(kProjectsFolder) + "/" + name + ".twill";
-  Project p;
-  SessionFileLayout saved;
-  std::string error;
-  if (!p_.read_file(path.c_str(), bytes) || !load_project(bytes.data(), bytes.size(), p, error, &saved) || p.tracks.empty()) {
-    message(error.empty() ? "Couldn't read " + path : "Couldn't load: " + error);
+  if (name.empty() || name.find_first_of("/\\") != std::string::npos || name.find(char(0)) != std::string::npos)
     return false;
-  }
-  if (uses_portable_assets(p)) { show_notice("Project not opened", "Detached asset references require Open portable."); return false; }
-  if (!tape_close_for_project()) return false;
-  replace_project(std::move(p), saved);
-  portable_source_supported(bytes, portable_->import_block);
-  return true;
+  return load_checkpoint(std::string(kProjectsFolder) + "/" + name + ".twill", name, false, false);
 }
 
-void App::new_project() {
-  if (!tape_close_for_project()) return;
+namespace {
+constexpr const char* kQuickVoices[] = {"Drums", "Bass", "Chords", "Lead", "Pluck", "Pad", "Keys", "Synth"};
+
+Project factory_template(int tracks, std::string name) {
   Project p;
-  p.name = auto_names_ ? fresh_song_name() : "Untitled";
+  p.name = std::move(name);
   p.loop = false;
   // Track 1 is the factory drum kit; the rest are macro oscillators set up for parts, and named for
   // them: virtual analog (bass), wavetable (chords), formant (lead), plucked string, string machine
@@ -1195,16 +1487,88 @@ void App::new_project() {
   p.tracks.push_back(factory_kit_track());
   const int engines[7] = {8, 13, 11, 19, 6, 10, 0};
   const int voices[7] = {1, 3, 1, 3, 3, 3, 1};
-  const char* names[7] = {"Bass", "Chords", "Lead", "Pluck", "Pad", "Keys", "Synth"};
-  for (int i = 0; i < 7 && i + 1 < p_.max_tracks(); ++i) {
+  for (int i = 0; i < 7 && i + 1 < tracks; ++i) {
     Track t;
-    t.name = names[i];
+    t.name = kQuickVoices[i + 1];
     t.colour = uint32_t(i + 1);
     t.macro.engine = engines[i];
     t.voices = voices[i];
     p.tracks.push_back(t);
   }
+  return p;
+}
+}  // namespace
+
+void App::new_project() {
+  if (!tape_close_for_project()) return;
+  replace_project(factory_template(p_.max_tracks(), auto_names_ ? fresh_song_name() : "Untitled"));
+}
+
+void App::open_quick_start() {
+  const int count = std::clamp(p_.max_tracks(), 1, int(std::size(kQuickVoices)));
+  quick_voice_ = 0;
+  confirm_what_.clear();
+  std::vector<InspectorField> fields;
+  // Freeze the displayed draft. An autosave while this menu is open must not retarget A.
+  const bool recent = !drafts_.empty();
+  const Draft d = recent ? drafts_.front() : Draft{};
+  fields.push_back({"Continue", [d, recent] { return recent ? d.name : std::string("current"); },
+      nullptr, [this, d, recent] {
+        if (!recent) { close_inspector(); return; }
+        draft_resume(d, false);
+      }});
+  fields.push_back({"Play from template", [this] { return std::string(kQuickVoices[quick_voice_]); },
+      [this, count](int dir, bool) {
+        quick_voice_ = (quick_voice_ + count + dir) % count;
+        confirm_what_.clear();
+      }, [this] { start_quick_project(true); }});
+  fields.push_back({"Blank", [] { return std::string("empty grid"); }, nullptr,
+                    [this] { start_quick_project(false); }});
+  collection_index_ = 0;
+  for (bool demo : {false, true}) {
+    fields.push_back({demo ? "Open demo" : "Studio template",
+      [this] { return std::string(factory_collection_name(collection_index_)); },
+      [this](int dir, bool) {
+        collection_index_ = (collection_index_ + dir + kFactoryCollectionCount) % kFactoryCollectionCount;
+        confirm_what_.clear();
+      }, [this, demo] { open_collection_project(demo); }});
+  }
+  open_inspector("Quick start", std::move(fields), "L/R: voice   A: open   B: back");
+  select_inspector_row(1);
+}
+
+void App::start_quick_project(bool from_template) {
+  if (session_locked() || engine_->playing() || engine_->play_start_pending()) {
+    message("Stop playback before starting a new project", 3);
+    return;
+  }
+  if (!confirm_discard(from_template ? "play from template" : "start blank") || !tape_close_for_project()) return;
+  Project p;
+  if (from_template) {
+    p = factory_template(p_.max_tracks(), auto_names_ ? fresh_song_name() : "Untitled");
+  } else {
+    p.name = auto_names_ ? fresh_song_name() : "Untitled";
+    p.loop = false;
+    for (int i = 0; i < std::clamp(p_.max_tracks(), 1, SessionGrid::kColumns); ++i) {
+      Track t;
+      t.name = "Track " + std::to_string(i + 1);
+      t.colour = uint32_t(i);
+      p.tracks.push_back(std::move(t));
+    }
+  }
+  close_inspector();
   replace_project(std::move(p));
+  show(View::Session);
+  set_track(from_template ? quick_voice_ : 0);
+  const int col = session_grid_.column_for_track(project_.tracks[size_t(track_)].session_id);
+  if (col < 0) { message("No Session column for this track", 3); return; }
+  const auto key = session_grid_.slot_key(0, col);
+  focus_session_slot(key);
+  if (from_template) {
+    performance_.kit_bank = 0;
+    performance_.octave_reference = quick_voice_ == 1 ? 36 : 60;
+    open_performance(key);
+  }
 }
 
 std::vector<float> App::render_offline(const Project& song, bool master) {
@@ -1215,6 +1579,7 @@ std::vector<float> App::render_offline(const Project& song, bool master) {
 }
 
 std::vector<float> App::render_offline_frames(const Project& song, bool master, int frames, int bounce_source) {
+  if (!valid_actions(song.actions)) { message("Render rejected: invalid Arrangement actions"); return {}; }
   if (!valid_mix_routing(song) || !valid_insert_fx(song)) { message("Render rejected: invalid mixer settings"); return {}; }
   if (frames <= 0) return {};
   Project p = song;
@@ -1274,14 +1639,18 @@ int App::render_stems(bool* complete) {
     message("Export rejected: invalid mixer settings");
     return 0;
   }
+  if (!arrangement_export_ready(false)) return 0;
   const bool isolated = exports_solo_tracks(project_);
   const int n = std::min(int(project_.tracks.size()), p_.max_tracks());
   bool any_solo = false;
   for (int i = 0; i < n; ++i) any_solo |= project_.tracks[size_t(i)].solo;
   for (const auto& bus : project_.mix_groups) any_solo |= bus.solo;
-  const std::string folder = std::string(kRendersFolder) + "/" + file_safe(project_.name) +
-                             (isolated ? " solo tracks" : " stems");
-  int written = 0;
+  const auto base = file_safe(project_.name);
+  StemSet files;
+  std::string error, path;
+  std::string manifest = "Arrangement: " + base + "\n48 kHz float32 stereo, 3s tail, no master; isolated FX may not sum.\n";
+  manifest += any_solo ? "Selection: solo tracks/groups\n" : "Selection: unmuted tracks\n";
+  int written = 0, silent = 0;
   for (int k = 0; k < n; ++k) {
     const Track& t = project_.tracks[size_t(k)];
     // Only what the mix plays: not muted (or left out by a solo), with clips, and making sound.
@@ -1298,31 +1667,59 @@ int App::render_stems(bool* complete) {
       p.tracks[size_t(i)].mute = i != k;
     }
     const std::vector<float> out = render_offline(p, false);
-    if (out.empty()) return written;
-    if (written == 0) p_.make_dir(folder.c_str());
+    if (out.empty()) return 0;
+    bool signal = false;
+    for (float v : out) {
+      if (!std::isfinite(v)) { message("Invalid audio. Stems not published.", 4); return 0; }
+      signal |= v != 0;
+    }
+    if (written == 0 && !files.begin(p_, base + (isolated ? " solo tracks" : " stems"), error)) {
+      message(error, 5); return 0;
+    }
     char num[8];
     std::snprintf(num, sizeof num, "%02d ", k + 1);
-    const std::string path = folder + "/" + num + file_safe(t.name) + ".wav";
-    if (!p_.write_file(path.c_str(), encode_wav_float(out.data(), int(out.size() / 2)))) {
-      message("Couldn't write " + path);
-      return written;
+    const std::string leaf = num + file_safe(t.name) + ".wav";
+    if (!files.write(leaf, encode_wav_float(out.data(), int(out.size() / 2)), error)) {
+      message(error, 5); return 0;
     }
+    manifest += leaf + " | frames=" + std::to_string(out.size() / 2) + " | " +
+                (t.mix_group ? std::string("Group ") + char('A' + t.mix_group - 1) : "Direct") +
+                (t.solo ? " | solo" : "") + (bus && bus->solo ? " | group solo" : "") +
+                (signal ? "" : " | SILENT") + "\n";
     ++written;
+    if (!signal) ++silent;
   }
+  if (written == 0 || written == silent) {
+    message("No signal in stems. Check automation, levels and probability.", 5); return 0;
+  }
+  if (files.publish(manifest, path, error) != CapturePublish::Saved) {
+    message(error, 5); return 0;
+  }
+  message(std::to_string(written) + " WAVs" + (silent ? " (" + std::to_string(silent) + " silent)" : "") +
+          ": " + path, 5);
   if (complete) *complete = true;
   return written;
 }
 
 bool App::render_song_to_wav() {
+  if (!arrangement_export_ready(true)) return false;
   const std::vector<float> out = render_offline(project_, true);
   if (out.empty()) return false;
-  const int frames = int(out.size() / 2);
-  p_.make_dir(kRendersFolder);
-  const std::string path = std::string(kRendersFolder) + "/" + file_safe(project_.name) + ".wav";
-  if (!p_.write_file(path.c_str(), encode_wav16(out.data(), frames))) {
-    message("Couldn't write " + path);
+  if (std::any_of(out.begin(), out.end(), [](float v) { return !std::isfinite(v); })) {
+    message("Invalid audio. WAV not published.", 5); return false;
+  }
+  const auto wav = encode_wav16(out.data(), int(out.size() / 2));
+  // Check the actual quantized payload, not a dB threshold or just the first block.
+  if (wav.size() <= 44 || std::none_of(wav.begin() + 44, wav.end(), [](uint8_t v) { return v != 0; })) {
+    message("Silent PCM16 mix. Check automation, levels and probability.", 5); return false;
+  }
+  std::string path, error;
+  const auto result = publish_arrangement_wav(p_, file_safe(project_.name), wav, path, error);
+  if (result != CapturePublish::Saved) {
+    message(result == CapturePublish::Uncertain ? "Check renders before retrying" : error, 5);
     return false;
   }
+  message("Saved " + path, 5);
   return true;
 }
 
@@ -1550,7 +1947,9 @@ bool App::finish_name_edit(bool accept) {
     std::string name = name_draft_;
     while (!name.empty() && name.back() == ' ') name.pop_back();
     while (!name.empty() && name.front() == ' ') name.erase(name.begin());
-    if (name_portable_) {
+    if (draft_copy_name_) {
+      if (!write_named_copy(name)) return false;
+    } else if (name_portable_) {
       if (name_portable_export_) {
         if (!begin_portable_save(name, true, false, true)) return false;
       } else if (!save_portable_copy(name)) return false;
@@ -1576,7 +1975,7 @@ bool App::finish_name_edit(bool accept) {
       saved_revision_ = ~0ull;  // autosave the new name
     }
   }
-  name_edit_ = false;
+  name_edit_ = draft_copy_name_ = false;
   name_portable_ = name_portable_export_ = false;
   song_name_entry_ = -1;
   if (track && !name_sound_) arrangement_->open_track_settings(name_track_, 0);  // back to the Name row
@@ -1627,7 +2026,7 @@ void App::draw_name_edit(Canvas& c) {
   const Rect r = inspector_rect_;
   const bool track = name_track_ >= 0;
   const bool kit = name_sound_ && name_track_ < int(project_.tracks.size()) && is_kit(project_.tracks[size_t(name_track_)]);
-  draw_panel_frame(c, name_portable_ ? "SAVE PORTABLE COPY AS" : song_name_entry_ >= 0 ? "SECTION NAME" : name_sound_ ? (kit ? "SAVE THE KIT AS" : "SAVE THE SOUND PRESET AS") : track ? "TRACK NAME" : "PROJECT NAME");
+  draw_panel_frame(c, draft_copy_name_ ? "SAVE DRAFT COPY AS" : name_portable_ ? "SAVE PORTABLE COPY AS" : song_name_entry_ >= 0 ? "SECTION NAME" : name_sound_ ? (kit ? "SAVE THE KIT AS" : "SAVE THE SOUND PRESET AS") : track ? "TRACK NAME" : "PROJECT NAME");
   const Font& f = Font::get(FontFace::Regular, u(kPanelText));
   const Font& big = Font::get(FontFace::SemiBold, u(20));
   const Font& faint = Font::get(FontFace::Regular, u(14));
@@ -1707,7 +2106,7 @@ void App::load_settings() {
     if (line == "audio=low") audio_pref_ = 0;
     if (line.rfind("boost=", 0) == 0) boost_db_ = std::max(0, std::min(12, std::atoi(line.c_str() + 6) / 3 * 3));
     const size_t eq = line.find('=');
-    if (eq != std::string::npos && (line.rfind("rec.", 0) == 0 || line.rfind("session.launch_bars=", 0) == 0 ||
+    if (eq != std::string::npos && (line.rfind("rec.", 0) == 0 || line.rfind("voices.", 0) == 0 || line.rfind("session.launch_bars=", 0) == 0 ||
                                    line.rfind("session.new_clip_bars=", 0) == 0 || line.rfind("steps.pins.", 0) == 0))
       settings_more_[line.substr(0, eq)] = line.substr(eq + 1);
     at = end + 1;
@@ -1888,6 +2287,8 @@ void App::step_sound(int track, int step) {
 // --- Inspector ------------------------------------------------------------------------------
 
 void App::open_inspector(std::string title, std::vector<InspectorField> fields, std::string note) {
+  if (voices_.track >= 0) cancel_voice();
+  if (draft_preview_) { stop_capture_preview(); draft_preview_ = false; }
   if (music_capture_panel() && title != inspector_title_) stop_capture_preview();
   session_launch_press_ = {};
   session_route_panel_ = false;
@@ -1900,6 +2301,7 @@ void App::open_inspector(std::string title, std::vector<InspectorField> fields, 
   inspector_live_ = false;
   inspector_sel_ = 0;
   inspector_scroll_ = 0;
+  controls_back_row_ = -1;
   while (inspector_sel_ + 1 < int(inspector_fields_.size()) && inspector_fields_[size_t(inspector_sel_)].heading)
     ++inspector_sel_;
   invalidate_all();
@@ -1912,11 +2314,14 @@ void App::select_inspector_row(int row) {
 }
 
 void App::close_inspector() {
+  if (voices_.track >= 0) cancel_voice();
+  if (draft_preview_) { stop_capture_preview(); draft_preview_ = false; }
   if (music_capture_panel()) stop_capture_preview();
   if (!inspector_fields_.empty() && inspector_title_ == "Checking portable project") cancel_portable_open();
   session_route_panel_ = false;
   session_edit_panel_ = false;
   menu_panel_ = false;
+  controls_back_row_ = -1;
   pad_adjust_ = {};
   drag_adjust_token_ = 0;
   if (inspector_fields_.empty()) return;
@@ -1946,7 +2351,12 @@ bool App::adjust_inspector(int row, int step, bool coarse, AdjustSource source) 
 }
 
 void App::handle_inspector() {
+  if (voices_.track >= 0) { voice_input(); return; }
   const InputTracker& in = input_;
+  if (controls_back_row_ >= 0 && in.pressed(kB) && !in.pressed(kX)) {
+    open_controls(-1, controls_back_row_);
+    return;
+  }
   if (in.pressed(kX) || in.pressed(kB)) {
     if (!in.pressed(kX) && view_ == View::Mixer && mixer_->insert_open()) mixer_->back_from_insert(session_locked());
     else close_inspector();
@@ -1979,6 +2389,40 @@ void App::step_inspector(int dir) {
 
 // --- Frame ----------------------------------------------------------------------------------
 
+uint32_t App::navigation_buttons(const InputState& state, bool suspended) {
+  if (state.stick_source != navigation_stick_source_ || suspended || state.input_discontinuity) {
+    navigation_stick_source_ = state.stick_source;
+    navigation_stick_centered_ = false;
+    navigation_stick_directions_ = 0;
+  }
+  if (!navigation_stick_source_ || suspended || state.input_discontinuity) return state.held;
+
+  const auto axis = [&](StickAxis id) {
+    const float value = state.stick_axes[id];
+    return (state.stick_axis_mask & (1u << id)) && std::isfinite(value) ? value : 0.f;
+  };
+  const float x = axis(kStickLX), y = axis(kStickLY);
+  constexpr float engage = 0.45f, release = 0.32f;
+  if (!navigation_stick_centered_) {
+    // A stick held out of center at plug-in or while leaving Play must not start navigation.
+    navigation_stick_centered_ = std::abs(x) <= release && std::abs(y) <= release;
+    return state.held;
+  }
+
+  const auto direction = [&](float value, uint32_t negative, uint32_t positive) {
+    if (value <= -engage || (value < -release && (navigation_stick_directions_ & negative))) return negative;
+    if (value >= engage || (value > release && (navigation_stick_directions_ & positive))) return positive;
+    return uint32_t(0);
+  };
+  // Resolve the axes independently so an angled stick produces both D-pad directions.
+  const uint32_t horizontal = direction(x, kLeft, kRight);
+  const uint32_t vertical = direction(y, kUp, kDown);
+  navigation_stick_directions_ = horizontal | vertical;
+  // A physical direction wins on its own axis. The other axis can still complete a diagonal.
+  return state.held | (state.held & (kLeft | kRight) ? 0 : horizontal) |
+      (state.held & (kUp | kDown) ? 0 : vertical);
+}
+
 void App::handle_global() {
   const InputTracker& in = input_;
   // A held-button edit is over once neither A nor B is held, whether or not the view saw the
@@ -1989,8 +2433,10 @@ void App::handle_global() {
   if (p_.menu_quits()) menu_used_ = true;
   else if (in.pressed(kMenu)) menu_used_ = false;
   if (in.held(kMenu) && in.pressed(~uint32_t(kMenu))) menu_used_ = true;
-  if (in.released(kMenu) && !menu_used_ && !name_edit_ && !session_locked() && view_ != View::Session) {
-    toggle_screen_menu();  // a second tap puts it away
+  const bool settings = (in.released(kMenu) && !menu_used_ && !fill_edit_) ||
+                        (in.held(kSelect) && in.pressed(kX));
+  if (settings && !name_edit_ && !notice_open()) {
+    toggle_screen_menu();  // a second tap puts it away, even during Session playback
     return;
   }
   if (!fill_edit_ && !song_open_ && !in.held(kSelect) && !in.held(kMenu) && in.held(kR) && in.pressed(kX) &&
@@ -2023,6 +2469,8 @@ void App::handle_global() {
       else if (in.pressed(kR)) roll_->paste();
     } else if (in.pressed(kStart)) {
       if (in.held(kR)) { engine_->stop(); input_.consume_held(); }
+      else if (!inspector_open() && engine_->playing() && !fill_roll() && !editor_session_capture().run)
+        play_session_editor(false);
       else message("R1+Start stops. L2 returns to Session.", 2);
     }
     return;
@@ -2030,6 +2478,10 @@ void App::handle_global() {
   if (session_locked()) {
     if (in.held(kSelect) && (in.pressed(kLeft) || in.pressed(kRight)))
       step_view(in.pressed(kRight) ? 1 : -1);
+    if (view_ == View::Instrument && in.held(kSelect) && in.pressed(kUp | kDown)) {
+      close_inspector();
+      set_track(track_ + (in.pressed(kDown) ? 1 : -1));
+    }
     if (!in.held(kSelect) && in.pressed(kStart)) engine_->stop();
     return;
   }
@@ -2054,9 +2506,6 @@ void App::handle_global() {
     if (view_ == View::PianoRoll && (in.pressed(kUp) || in.pressed(kDown))) roll_->set_lane_focus(in.pressed(kDown));
     // In the sound view, Up / Down choose the track (elsewhere the arrangement is where to pick one).
     if (view_ == View::Instrument && (in.pressed(kUp) || in.pressed(kDown))) set_track(track_ + (in.pressed(kDown) ? 1 : -1));
-    // Select + X: what Menu does, the settings of what the screen shows (Menu is awkward to reach
-    // on some handhelds, or kept by the system).
-    if (in.pressed(kX) && !name_edit_) toggle_screen_menu();
     // Copy and paste: Y copies, R pastes at the cursor.
     if (in.pressed(kY) || in.pressed(kR)) {
       if (view_ == View::PianoRoll) in.pressed(kY) ? roll_->copy() : roll_->paste();
@@ -2135,13 +2584,27 @@ const char* App::mix_snapshot_status() const {
 
 void App::sync_engine() {
   if (session_prototype_) session_grid_.refresh(project_, p_.max_tracks());
-  if (history_.revision() == synced_revision_ && transport_changes_ == synced_transport_ &&
-      loads_done_ == synced_loads_ && session_grid_.generation == synced_session_) return;
+  if (voices_.track >= 0 && !voice_current()) close_inspector();
+  if (voice_ticket_ == synced_voice_ticket_ && history_.revision() == synced_revision_ && transport_changes_ == synced_transport_ &&
+      loads_done_ == synced_loads_ && session_grid_.generation == synced_session_ &&
+      synced_recall_ == recall_.ticket) return;
   if (!valid_mix_routing(project_) || !valid_insert_fx(project_)) return;  // keep the complete active snapshot
   const uint64_t next = snapshot_counter_ + 1;
-  auto snapshot = build_snapshot(project_, p_.max_tracks(), next,
+  // A browsed sound is a UI-only snapshot projection. The authored project, clips and
+  // autosave are never changed to audition it, even while the callback is running.
+  std::unique_ptr<Project> trial;
+  if (voices_.projection) {
+    trial = std::make_unique<Project>(project_);
+    trial->tracks[size_t(voices_.track)] = *voices_.projection;
+  }
+  const Project& audible = trial ? *trial : project_;
+  auto snapshot = build_snapshot(audible, p_.max_tracks(), next,
                                  [this](const std::string& path) {
                                    unused_samples_.erase(sample_key(path));
+                                   if (voices_.pending_assets.count(path)) {
+                                     auto sample = samples_.find(sample_key(path));
+                                     return sample == samples_.end() ? static_cast<const SampleData*>(nullptr) : sample->second.get();
+                                   }
                                    return load_sample(path).get();
                                  },
                                  [this](const std::string& path) { return load_multisample(path); }
@@ -2151,7 +2614,7 @@ void App::sync_engine() {
                                  );
   snapshot->mix_project_generation = mix_project_generation_;
   if (session_prototype_) {
-    project_session(*snapshot, project_, session_grid_);
+    project_session(*snapshot, audible, session_grid_);
     for (const auto& edit : session_note_edits_) {
       if (!edit.run || edit.key.epoch != session_grid_.epoch) continue;
       const int col = session_grid_.column_for_track(edit.key.track);
@@ -2161,7 +2624,20 @@ void App::sync_engine() {
         snapshot->session.columns[col].note_edit = edit;
     }
   }
+  if (recall_.ticket && recall_.open) {
+    const int tr = performance_track();
+    if (tr >= 0 && recall_take(tr)) {
+      auto& r = snapshot->recall;
+      r.ticket = recall_.ticket;
+      r.track = tr;
+      r.clock_generation = recall_.clock;
+      r.clip.length = recall_.clip.length;
+      r.clip.notes = recall_.clip.notes;
+    }
+  }
   if (!engine_->submit(std::move(snapshot))) return;
+  synced_voice_ticket_ = voice_ticket_;
+  synced_recall_ = recall_.ticket;
   if (synced_session_ != session_grid_.generation) session_layout_snapshot_ = next;
   synced_session_ = session_grid_.generation;
   snapshot_counter_ = next;
@@ -2191,10 +2667,13 @@ void App::autosave(bool force) {
         ? "Autosave paused: repair missing Song scenes" : "Autosave paused: invalid mixer settings", 3);
     return;
   }
-  if (!p_.write_file(kAutosaveName, bytes)) {
+  if (!checkpoint_song(kAutosaveName, bytes)) {
     p_.log("autosave failed");
+    message("Autosave failed; still in memory. Check storage and save again.", 4);
+    last_edit_us_ = p_.micros();
     return;
   }
+  remember_draft('A', project_.name, portable_sha256(bytes.data(), bytes.size()));
   saved_revision_ = history_.revision();
 #if TWILL_PLUGINS
   plugin_dirty_ = false;
@@ -2217,7 +2696,9 @@ bool App::frame(const InputState& state, Canvas& canvas) {
   if (exit_chord || (saving_for_exit && state.held)) save_exit_wait_neutral_ = true;
   const bool exit_owns_input = save_exit_wait_neutral_ || saving_for_exit;
   const char* const exit_blocker = exit_pressed ? save_exit_blocker() : nullptr;
-  input_.update(exit_owns_input ? 0 : state.held, now);
+  const uint32_t navigation = navigation_buttons(state, exit_owns_input || state.quit_requested ||
+                                                  performance_open() || perf_macro_.open);
+  input_.update(exit_owns_input ? 0 : navigation, now);
   // Quick velocity commits only on a real Y release inside the same unobstructed Steps view.
   if (view_ == View::PianoRoll && (state.input_discontinuity || state.quit_requested || exit_owns_input ||
       (state.held & (kSelect | kMenu | kStart)) || inspector_open() || notice_open() || quit_menu_))
@@ -2227,7 +2708,10 @@ bool App::frame(const InputState& state, Canvas& canvas) {
     if (view_ == View::Session) session_launch_press_ = {};
     if (view_ == View::Session || arp_.listening) input_.wait_for_neutral();
   }
-  if (state.quit_requested && !exit_owns_input) quit_ = true;
+  if (state.quit_requested && !exit_owns_input) {
+    if (recall_.open) message("Temporary phrase: A to add or B to cancel before exiting.", 4);
+    else quit_ = true;
+  }
   if (canvas.width() != size_.w || canvas.height() != size_.h) layout(canvas);
   // Twice a second: the audio load's peak into the last 3 s, and a live panel redrawn to show it.
   if (now - live_redraw_us_ >= 500000) {
@@ -2240,6 +2724,7 @@ bool App::frame(const InputState& state, Canvas& canvas) {
   pump_portable();
   pump_capture();
   pump_loads();
+  draft_report_open();
   if (fill_edit_ && engine_->playing()) {
     if (fill_roll()) show(View::Session);
     fill_edit_ = false;  // e.g. an external start can never leave this editor live
@@ -2247,6 +2732,7 @@ bool App::frame(const InputState& state, Canvas& canvas) {
     invalidate_all();
   }
   if (exit_pressed) {
+    if (voices_.track >= 0) close_inspector();
     close_performance_macro();
     menu_used_ = true;
     session_launch_press_ = {};
@@ -2275,6 +2761,9 @@ bool App::frame(const InputState& state, Canvas& canvas) {
       else finish_released_performance_pads(state.held,
           engine_->session_capture(session_grid_.column_for_track(performance_.focus.track)));
     }
+  } else if (song_render_) {
+    pump_song_render();  // modal: only cancel, never send Start into the live transport
+    pointer_.cancel();
   } else if (portable_->quit_pending) {
     quit_ = false;  // repeated OS quit events must not select "discard"
     const bool discard = input_.pressed(kX);
@@ -2282,10 +2771,13 @@ bool App::frame(const InputState& state, Canvas& canvas) {
     if (discard || save || cancel) {
       portable_->quit_pending = false;
       notice_title_.clear(); notice_text_.clear(); input_.consume_held(); invalidate_all();
-      if (discard) portable_->allow_quit = quit_ = true;
-      else if (save && save_project_file() && !has_unsaved_changes())
-        portable_->allow_quit = quit_ = true;
+      if (const auto* reason = save_exit_blocker()) message(reason, 5);
+      else if (discard) portable_->allow_quit = quit_ = true;
+      else if (save) save_and_exit();
     }
+  } else if (recall_.open && (state.quit_requested || input_.pressed(kMenu))) {
+    message("Temporary phrase: A to add or B to cancel before exiting.", 4);
+    app_has_buttons = true;
   } else if (p_.menu_quits() && input_.pressed(kMenu)) {
     if (quit_menu_) close_quit_menu();
     else open_quit_menu();
@@ -2301,18 +2793,31 @@ bool App::frame(const InputState& state, Canvas& canvas) {
     app_has_buttons = true;
   }
   const bool was_performing = performance_open();
-  const bool macro_owns_input = handle_performance_macro_input(state, app_has_buttons && !exit_owns_input);
+  const bool recall_owned_input = recall_.open;
+  const bool macro_owns_input = handle_performance_macro_input(state, app_has_buttons && !exit_owns_input && !recall_owned_input);
   if (!app_has_buttons || inspector_open() || notice_open() || input_.held(kSelect) || input_.held(kMenu))
     session_launch_press_ = {};
-  if (macro_owns_input) {
+  if (recall_owned_input) {
+    if (!exit_owns_input && !state.quit_requested && app_has_buttons) handle_recall(state);
+  } else if (macro_owns_input) {
     // The overlay has already handled this frame; no track editor may consume its buttons.
   } else if (!exit_owns_input && was_performing && (state.quit_requested || !app_has_buttons)) {
     leave_performance(true);  // system panels/quit must not strand a pad or lose a recorded note
   } else if (app_has_buttons && was_performing) {
     handle_performance(state, now);
   } else if (app_has_buttons) {
+    // Cancel the candidate before play_from() publishes its snapshot, but let global
+    // transport/paging see this edge before close_inspector() consumes held buttons.
+    const bool leave_sound = voices_.track >= 0 && !(input_.raw() & (kSelect | kMenu)) &&
+        input_.pressed(kStart | kL2 | kR2) && !state.quit_requested && !state.input_discontinuity;
+    if (leave_sound) {
+      cancel_voice();
+      input_.mask_edges(~uint32_t(kStart | kL2 | kR2));
+    } else if (voices_.track >= 0 && ((input_.raw() & (kSelect | kMenu)) ||
+               state.quit_requested || state.input_discontinuity)) close_inspector();
     const View before_shortcuts = view_;
     handle_global();
+    if (leave_sound && inspector_open()) close_inspector();  // paging already closed it
     // A tab change must not turn its last button into a command in the incoming Session view.
     // In particular R1 held while paging with R2 is not an immediate launch.
     const bool entered_session = before_shortcuts != View::Session && view_ == View::Session;
@@ -2328,15 +2833,16 @@ bool App::frame(const InputState& state, Canvas& canvas) {
       // The tape panel owns the buttons in every view: the deck records and plays while the song
       // runs, so a view's "close a stopped-only panel once playback starts" rule must not reach it.
       if (tape_panel()) handle_inspector();
-      else if (view_ == View::Arrangement && session_prototype_ && !name_edit_ && !inspector_open() &&
+      else if (name_edit_) handle_name_edit();
+      else if (view_ == View::Session && inspector_open() && input_.held(kR) && input_.pressed(kStart)) {
+        close_inspector();
+        engine_->stop();
+      } else if (menu_panel_ && inspector_open()) handle_inspector();
+      else if (view_ == View::Arrangement && session_prototype_ && !inspector_open() &&
           input_.raw() == (kL | kY) && input_.pressed(kY)) {
         open_arrangement_performance();
       } else if (view_ == View::Session) {
-        if (name_edit_ && (song_open_ || name_portable_)) handle_name_edit();
-        else if (inspector_open() && input_.held(kR) && input_.pressed(kStart)) {
-          close_inspector();
-          engine_->stop();
-        } else if (inspector_open()) {
+        if (inspector_open()) {
           // Do not dispatch edit rows after playback starts. The routing panel has only commands.
           if (!session_route_panel_ && (engine_->playing() || session_locked())) close_inspector();
           else handle_inspector();
@@ -2348,9 +2854,8 @@ bool App::frame(const InputState& state, Canvas& canvas) {
         else if (session_edit_panel_) handle_inspector();
         else close_inspector();  // a stopped-only panel can never write through into playback
       }
-      else if (!session_locked()) {
-        if (name_edit_) handle_name_edit();
-        else if (inspector_open()) handle_inspector();
+      else if (!session_locked() || view_ == View::Instrument) {
+        if (inspector_open()) handle_inspector();
         else if (view_ == View::Arrangement) arrangement_->handle_input();
         else if (view_ == View::PianoRoll) roll_->handle_input();
         else if (view_ == View::Instrument) instrument_->handle_input();
@@ -2370,7 +2875,7 @@ bool App::frame(const InputState& state, Canvas& canvas) {
 
   // The pointer, where there is one: the quit menu's, or the app's (a plugin's screen takes none).
   pointer_.update(state.pointer, now, u(4));  // consume physical releases even while input is reserved
-  if (exit_owns_input || macro_owns_input) pointer_.cancel();
+  if (exit_owns_input || macro_owns_input || recall_owned_input || recall_.open) pointer_.cancel();
   if (!exit_owns_input && quit_menu_) {
     for (const Gesture& g : pointer_.gestures()) pointer_quit_menu(g);
   } else if (!macro_owns_input && app_has_buttons && (was_performing || performance_open())) {
@@ -2403,38 +2908,40 @@ bool App::frame(const InputState& state, Canvas& canvas) {
   }
   update_arp();
   handle_midi(state.input_discontinuity || state.quit_requested, exit_owns_input);
-  // All quit sources converge here: window manager, quit menu, and portable Save/Discard.
-  if (quit_ && (tape_uncommitted() || tape_drop_pending())) {
-    quit_ = false;
-    portable_->allow_quit = false;
-    message("Drop or close the tape before exiting.", 5);
-  }
+  // Menu and platform requests use the same blockers and verified checkpoint as
+  // Select+Start. Only an explicit discard or a matching completed save may bypass it.
   if (quit_ && !portable_->allow_quit) {
-    if (portable_busy()) {
-      quit_ = false; message("Portable operation in progress. Quit again when it finishes.", 4);
-    } else if (!portable_->leaf.empty() && has_unsaved_changes()) {
-      quit_ = false;
-      if (quit_menu_) close_quit_menu();
+    quit_ = false;
+    if (const auto* reason = save_exit_blocker()) {
+      message(reason, 5);
+    } else {
+      roll_->finish_edit();
+      arrangement_->pointer({Gesture::Cancel});
+      pointer_.cancel();
       leave_performance(true);
-      portable_->quit_pending = true;
-      show_notice("Unsaved portable project", "A: Save then quit. B: Keep editing. X: Discard changes and quit.");
-      input_.consume_held();
+      if (!portable_->leaf.empty() && has_unsaved_changes()) {
+        if (quit_menu_) close_quit_menu();
+        portable_->quit_pending = true;
+        show_notice("Unsaved portable project", "A: Save then quit. B: Keep editing. X: Discard changes and quit.");
+        input_.consume_held();
+      } else save_and_exit();
     }
   }
   // Playing music, or played on a MIDI keyboard in the last five minutes: no dimming or sleeping.
-  const bool awake = engine_->playing() || sampling_ || (capture_ && capture_->take) ||
+  const bool awake = song_render_ || engine_->playing() || sampling_ || (capture_ && capture_->take) ||
                      (last_midi_in_us_ && p_.micros() - last_midi_in_us_ < 300000000ull);
   if (awake != awake_) {
     awake_ = awake;
     p_.keep_awake(awake);
   }
   sync_engine();
+  update_voice_browser();
   engine_->collect_garbage();
   free_unused_samples();
 #if TWILL_PLUGINS
   tend_plugins();
 #endif
-  if (!exit_owns_input) autosave(false);
+  if (!exit_owns_input && voices_.track < 0) autosave(false);
 #if TWILL_PLUGINS
   if (screen_.inst) {  // drawn by run_plugin_screen, and the quit menu over it
     if (quit_menu_) draw_quit_menu(canvas);
@@ -2669,7 +3176,8 @@ void App::draw(Canvas& c) {
       c.set_clip(strip);
       if (!strip.intersect(top_bar_).empty()) draw_top_bar(c);
       if (!strip.intersect(content_).empty()) {
-        if (perf_macro_.open) draw_performance_macro(c);
+        if (recall_.open) draw_recall(c);
+        else if (perf_macro_.open) draw_performance_macro(c);
         else if (performance_open()) {
           if (performance_.control) draw_session(c);
           else draw_performance(c);
@@ -2698,7 +3206,7 @@ namespace {
 using View = App::View;
 
 const char* tab_name(View v) {
-  return v == View::Arrangement ? "ARRANGE" : v == View::PianoRoll ? "ROLL" : v == View::Instrument ? "SOUND" : v == View::Session ? "SESSION" : "MIX";
+  return v == View::Arrangement ? "ARRANGE" : v == View::PianoRoll ? "SEQ" : v == View::Instrument ? "SOUND" : v == View::Session ? "SESSION" : "MIX";
 }
 
 // A lightning bolt filling `w` x `h` pixels from (x, y), antialiased: the fonts are ASCII only.
@@ -2791,12 +3299,17 @@ void App::draw_top_bar(Canvas& c) {
     }
   }
   if (record_light) {
-    x_right -= gap + fb.measure("REC");
+    // PLAY arming does not launch a Clip. A queued launch is not recording either.
+    const std::string label = sampling_ || recording_ ? "REC" : performance_record_label();
+    const bool writing = label == "REC";
+    x_right -= gap + fb.measure(label.c_str());
     name_gap = gap;
-    c.text(fb, x_right, base, "REC", theme_.cursor);
-    const int d = int(u(8));
-    x_right -= u(4) + d;
-    c.fill_rounded(Rect{int(x_right), mid - d / 2, d, d}, d / 2.0f, theme_.cursor);
+    c.text(fb, x_right, base, label.c_str(), writing ? theme_.cursor : theme_.text);
+    if (writing) {
+      const int d = int(u(8));
+      x_right -= u(4) + d;
+      c.fill_rounded(Rect{int(x_right), mid - d / 2, d, d}, d / 2.0f, theme_.cursor);
+    }
   }
 
   // View tabs: the current one an ink block.
@@ -2856,12 +3369,16 @@ void App::draw_hint_bar(Canvas& c) {
   std::vector<Hint> hints;
   if (portable_->quit_pending) {
     hints = {{"A", "save and quit"}, {"B", "keep editing"}, {"X", "discard and quit"}};
+  } else if (song_render_) {
+    hints = {{"B", "cancel WAV"}};
   } else if (notice_open()) {
     hints = {{"A", "OK"}};
   } else if (song_open_ && name_edit_) {
     hints = {{"A", "save name"}, {"B", "cancel"}, {"X", "part names"}};
   } else if (name_edit_ && name_portable_) {
     hints = {{"A", "save copy"}, {"B", "cancel"}, {"Up/Down", "character"}, {"Y", "delete"}};
+  } else if (recall_.open) {
+    hints = {{"A", "add clip"}, {"B", "cancel"}, {"X", "snap"}, {"L1+Start", "replay"}};
   } else if (perf_macro_.open) {
     hints = {{"R2+Y", "exit"}, {"L1", "tap launch"}, {"Start", "scene"}, {"R1+Start", "stop"}};
   } else if (performance_open()) {
@@ -2869,7 +3386,7 @@ void App::draw_hint_bar(Canvas& c) {
     if (performance_.control && inspector_open())
       hints = {{"Up/Down", "axis"}, {"Left/Right", "assign"}, {"B", "back"}};
     else if (performance_.control) {
-      hints = {{"A", "set target"}, {"L1", "tap to launch"}, {"X", "stick map"}};
+      hints = {{"L1+Start", "keep last"}, {"A", "set target"}, {"L1", "tap to launch"}, {"X", "stick map"}};
       if (arp_matches_input(performance_.focus)) hints.push_back({"Y", arp_.latch ? "latch off" : "latch on"});
       hints.push_back({"B", "pads"});
       hints.push_back({"L1+Y", back});
@@ -2892,6 +3409,13 @@ void App::draw_hint_bar(Canvas& c) {
     hints = {{"Up/Down", "choose"}, {"A", "action"}, {"B/X", "hide"}, {"Start", "transport"}};
   } else if (view_ == View::Mixer && mixer_->insert_open()) {
     hints = mixer_->insert_hints();
+  } else if (voices_.track >= 0) {
+    hints = {{"A", "keep"}, {"B", "cancel"}, {"X", "favorite"}};
+    if (!engine_->playing()) hints.push_back({"Y", "note"});
+    hints.push_back({"Left/Right", "sound"});
+    hints.push_back({"Up/Down", "role"});
+  } else if (controls_back_row_ >= 0) {
+    hints = {{"Up/Down", "scroll"}, {"B", "pages"}, {"X", "close"}};
   } else if (inspector_open()) {
     // Only what this panel's rows can do: a read-only page (Controls, About) just scrolls.
     bool adjusts = false, presses = false;
@@ -2912,8 +3436,8 @@ void App::draw_hint_bar(Canvas& c) {
       hints = {{"A", "new / edit clip"}, {"L1", "tap to launch"}, {"R2+Y", "macros"}, {"L1+Y", "play pads"}, {"X", "cell menu"},
                {"Start", "launch row"}, {"L2/R2", "pages"}};
     }
-  } else if (session_locked()) {
-    hints = {{"Start", "stop all"}, {"Sel+Left/Right", "view"}};
+  } else if (session_locked() && view_ != View::Instrument) {
+    hints = {{"Start", "stop all"}, {"Sel+X", "settings"}, {"Sel+Left/Right", "view"}};
     if (view_ == View::Arrangement) hints.insert(hints.begin(), {"L1+Y", "play pads"});
     if (view_ == View::Mixer) {
       hints.insert(hints.begin(), {"X", "insert"});

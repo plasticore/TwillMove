@@ -273,11 +273,25 @@ bool App::begin_portable_save(const std::string& leaf, bool copy, bool exit_afte
   if (!copy && (p.read_only || p.uncertain || p.leaf != leaf || p.generation.empty())) {
     show_notice("Cannot replace current version", "Use Save portable copy, or reopen the verified current version."); return false;
   }
+  // Reject unsupported Multi or plug-in references before any background write.
+  std::vector<PortableReference> refs;
+  std::string why;
+  if (!portable_references(project_, refs, why)) {
+    show_notice("Not portable", why + ". Original retained. Use Drafts > Save a copy for a local project.");
+    return false;
+  }
   auto j = std::make_shared<AppPortableJob>();
   j->scope = p.scope; j->root = p_.portable_root_fd(); j->data_dir = p_.data_dir(); j->leaf = leaf;
   j->exit_after_save = exit_after_save;
+  j->edit_revision = history_.revision();
+  j->session_generation = session_grid_.generation;
   j->detached_copy = copy && detached && !exit_after_save;
   j->layout = current_file_layout(); j->with_layout = session_prototype_ || file_had_session_;
+  Draft cursor;
+  remember_position(cursor);
+  j->cursor_track = cursor.track;
+  j->cursor_row = cursor.row;
+  j->cursor_session = cursor.session;
   j->captured_song = save_project(project_, j->with_layout ? &j->layout : nullptr);
   if (j->captured_song.empty() || j->captured_song.size() > kPortableMaxSongBytes) {
     show_notice("Portable copy not saved", valid_mix_routing(project_) && valid_insert_fx(project_)
@@ -303,11 +317,7 @@ bool App::begin_portable_save(const std::string& leaf, bool copy, bool exit_afte
 bool App::save_portable_copy(const std::string& leaf) { return begin_portable_save(leaf, true); }
 
 bool App::open_portable_project(const std::string& leaf, bool previous) {
-  if (tape_uncommitted() || tape_drop_pending()) {
-    message("Drop or close the tape before switching projects", 5);
-    return false;
-  }
-  if (portable_busy()) { message("A portable operation is still running"); return false; }
+  if (!draft_can_switch()) return false;
   if (p_.portable_root_fd() < 0 || !portable_leaf(leaf)) { message("Portable project unavailable"); return false; }
   auto j = std::make_shared<AppPortableJob>();
   j->kind = AppPortableJob::Open; j->scope = portable_->scope; j->leaf = leaf; j->previous = previous;
@@ -339,6 +349,11 @@ void App::install_portable_resources(const AppPortableJob& j) {
 }
 
 void App::accept_portable_open(const std::shared_ptr<AppPortableJob>& j) {
+  if (!draft_can_switch()) return;
+  if (!j->previous && !j->draft_version.empty() && j->draft_version != j->generation) {
+    show_notice("Draft has changed", "Use Open portable to review the latest version. Current project kept.");
+    return;
+  }
   if (portable_->scope != j->scope || j->edit_revision != history_.revision() ||
       j->transport != transport_changes_ || j->session_generation != session_grid_.generation ||
       j->captured_song != song_bytes() || j->new_pcm > pcm_room(p_.sample_budget(), loaded_sample_bytes())) {
@@ -348,6 +363,13 @@ void App::accept_portable_open(const std::shared_ptr<AppPortableJob>& j) {
   close_inspector();
   replace_project(std::move(j->project), j->layout, j.get());
   portable_->saved_song = song_bytes();
+  Draft selected;
+  selected.track = j->cursor_track;
+  selected.row = j->cursor_row;
+  selected.session = j->cursor_session;
+  // LAST_GOOD may have different tracks from the requested HEAD.
+  const bool matched = !j->previous && j->resume_draft && j->draft_version == j->generation;
+  remember_draft('P', j->leaf, j->generation, true, j->previous, j->resume_draft, matched ? &selected : nullptr);
   message(j->previous ? "Previous version opened. Save portable copy to keep edits." :
                         "Portable project opened. Use Save; no global autosave.", 5);
 }
@@ -368,6 +390,8 @@ void App::pump_portable() {
     if (j->commit_result == PortableCommit::Uncertain) {
       if (!j->detached_copy && j->leaf == portable_->leaf) portable_->uncertain = true;
       show_notice("Commit result uncertain", "Reopen to verify before saving again. " + j->error);
+    } else if (j->kind == AppPortableJob::Save && !j->detached_copy && !j->expected_head.empty()) {
+      draft_save_failed(j->error, j->exit_after_save);
     } else show_notice(j->kind == AppPortableJob::Save ? "Portable project not saved" : "Portable project not opened", j->error);
     return;
   }
@@ -386,16 +410,26 @@ void App::pump_portable() {
     message("Saved editable copy: " + j->leaf + ". Current project unchanged.", 5);
     return;
   }
-  portable_->last_saved = true;
   install_portable_resources(*j);
   portable_->saved_song = std::move(j->captured_song);
   // Do not replace the live Project or its history/transport. Aliases bind its captured source
   // names to verified objects; future edits are not marked saved by this older capture.
   const bool dirty = portable_->saved_song != song_bytes();
+  const bool moved = j->edit_revision != history_.revision() || j->session_generation != session_grid_.generation;
+  portable_->last_saved = !dirty;
+  draft_recovered_ = false;
+  // A stale asynchronous write may be a valid version, but its cursor cannot be
+  // taken from a later edit with a different track order.
+  Draft cursor;
+  cursor.track = j->cursor_track;
+  cursor.row = j->cursor_row;
+  cursor.session = j->cursor_session;
+  remember_draft('P', j->leaf, j->generation, false, false, false, dirty || moved ? &cursor : nullptr);
+  if (dirty) draft_status_ = "Earlier save #" + j->generation.substr(0, 8);
   if (j->exit_after_save) {
-    if (tape_uncommitted() || tape_drop_pending()) {
-      show_notice("Still editing", "The earlier version was saved. Drop or close the tape before exiting.");
-    } else if (dirty) {
+    if (const auto* reason = save_exit_blocker()) {
+      show_notice("Still editing", std::string("The earlier version was saved. ") + reason);
+    } else if (dirty || moved) {
       show_notice("Still editing", "The earlier version was saved. Retry save and exit to keep the newer edits.");
     } else {
       engine_->stop();
@@ -429,6 +463,12 @@ void App::open_portable_list() {
   open_inspector("Open portable", std::move(list), "Only folders in portable/ are listed.");
 }
 void App::name_portable_copy(bool detached) {
+  std::vector<PortableReference> refs;
+  std::string why;
+  if (!portable_references(project_, refs, why)) {
+    show_notice("Not portable", why + ". Keep external samples with the local .twill copy.");
+    return;
+  }
   if (portable_busy()) { message("A portable operation is still running"); return; }
   close_inspector(); name_edit_ = name_portable_ = true; name_sound_ = false; name_track_ = -1;
   name_portable_export_ = detached;

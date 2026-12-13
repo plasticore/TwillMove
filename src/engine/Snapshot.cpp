@@ -39,6 +39,8 @@ std::unique_ptr<Snapshot> build_snapshot(const Project& p, int max_tracks, uint6
 ) {
   auto s = std::make_unique<Snapshot>();
   s->revision = revision;
+  s->actions_valid = valid_actions(p.actions);
+  if (s->actions_valid) s->actions = p.actions;
   s->tempo = p.tempo;
   s->swing_unit = swing_unit(p.swing_grid);
   // An invalid in-memory/imported meter cannot divide by zero before Song admission gets

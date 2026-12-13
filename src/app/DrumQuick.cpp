@@ -1,4 +1,4 @@
-// Quick operations on the existing Steps grid. No alternate note ordering or playback model.
+// Quick operations on the SEQ grid. No alternate note ordering or playback model.
 #include "app/PianoRollView.h"
 
 #include <algorithm>
@@ -76,6 +76,10 @@ void PianoRollView::cancel_drum_quick() {
   if (drum_.action != DrumAction::Idle) app_.invalidate(app_.content_rect());
   drum_ = {};
   drum_drain_ = 0;
+}
+
+bool PianoRollView::drum_motion_active() const {
+  return drum_.action != DrumAction::Idle && drum_.action != DrumAction::Tap;
 }
 
 bool PianoRollView::drum_quick_input(const Layout& l, const Clip& clip, int dx, int dy) {

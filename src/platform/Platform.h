@@ -169,6 +169,14 @@ class Platform {
   virtual bool write_checkpoint(const char* path, const std::vector<uint8_t>& data) {
     return write_file(path, data);
   }
+  // Recheck the version after making its backup. Native storage rechecks after staging, too.
+  virtual bool update_checkpoint(const char* path, const std::vector<uint8_t>& data,
+                                 const std::vector<uint8_t>& expected) {
+    std::vector<uint8_t> current;
+    return read_file(path, current) && current == expected && write_checkpoint(path, data);
+  }
+  // Publish a new file, never replace an existing one. Disk ports must do this atomically.
+  virtual bool create_checkpoint(const char*, const std::vector<uint8_t>&) { return false; }
   struct DirEntry {
     std::string name;
     bool is_dir = false;

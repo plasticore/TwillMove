@@ -237,7 +237,7 @@ void App::open_session_outputs(SessionSlotKey key) {
                       [this, key] { start_session_loop_export(key); }});
   }
   open_inspector(kSessionOutputTitle, std::move(fields),
-                 "Play the selected clip. WAV records the next full cycle of the whole mix (up to 30 s).");
+                 "Selected clip: next full cycle, whole mix, 30s max. Release Perform FX first. Copy: editable + assets.");
   session_route_panel_ = true;  // both actions leave transport and project content untouched
 }
 

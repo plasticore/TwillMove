@@ -1323,6 +1323,19 @@ bool Sdl2Platform::write_checkpoint(const char* name, const std::vector<uint8_t>
   return storage_.replace(name, data, true);
 }
 
+bool Sdl2Platform::update_checkpoint(const char* name, const std::vector<uint8_t>& data,
+                                     const std::vector<uint8_t>& expected) {
+  const bool ok = storage_.replace(name, data, true, false, &expected);
+  if (ok) persist();
+  return ok;
+}
+
+bool Sdl2Platform::create_checkpoint(const char* name, const std::vector<uint8_t>& data) {
+  const bool ok = storage_.replace(name, data, true, true);
+  if (ok) persist();
+  return ok;
+}
+
 bool Sdl2Platform::list_dir(const char* path, std::vector<DirEntry>& out) {
   out.clear();
   const bool external = storage_.is_external_read(path);

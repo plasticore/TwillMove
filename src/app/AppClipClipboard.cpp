@@ -32,8 +32,8 @@ void App::paste_arrangement_clip(int track, Tick position, std::optional<Placeme
   paste_clip({track, position, placement, std::nullopt});
 }
 
-void App::copy_clip(const ClipTarget& target) {
-  if (clip_clipboard_) {
+void App::copy_clip(const ClipTarget& target, bool replace_clipboard) {
+  if (clip_clipboard_ && !replace_clipboard) {
     message("Clip clipboard is full");
     return;
   }
@@ -78,23 +78,28 @@ void App::paste_clip(const ClipTarget& target) {
     commit_clip_paste(target, 0, false);
     return;
   }
+  enum class ConflictAction { Overwrite, Overdub, CopySelected };
   const auto revision = history_.revision();
-  auto choose = [this, target, id, revision](bool overdub) {
+  const auto choose = [this, target, id, revision](ConflictAction action) {
     close_inspector();
     if (history_.revision() != revision) {
       message("The project changed. Select the destination again.");
       return;
     }
-    commit_clip_paste(target, id, overdub);
+    if (action == ConflictAction::CopySelected) copy_clip(target, true);
+    else commit_clip_paste(target, id, action == ConflictAction::Overdub);
   };
   open_inspector("Paste clip", {
     {"Overwrite", [placement = target.placement.has_value()] {
       return std::string(placement ? "Keep destination playback range" : "Replace selected clip");
-    }, nullptr, [choose] { choose(false); }},
-    {"Overdub", [] { return std::string("Merge compatible content"); }, nullptr, [choose] { choose(true); }},
+    }, nullptr, [choose] { choose(ConflictAction::Overwrite); }},
+    {"Overdub", [] { return std::string("Merge compatible content"); }, nullptr,
+     [choose] { choose(ConflictAction::Overdub); }},
+    {"Copy selected clip", [] { return std::string("Replace clipboard"); }, nullptr,
+     [choose] { choose(ConflictAction::CopySelected); }},
     {"Cancel", [] { return std::string("Keep clipboard"); }, nullptr, [this] { close_inspector(); }},
   });
-  select_inspector_row(2);
+  select_inspector_row(int(inspector_fields_.size()) - 1);
 }
 
 void App::commit_clip_paste(const ClipTarget& target, ClipId expected, bool overdub) {

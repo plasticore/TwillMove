@@ -27,6 +27,8 @@ struct PortableIo {
 
 bool portable_leaf(const std::string& leaf); // ASCII/basic Chinese display basename WITHOUT ".twillmove"
 bool portable_list(int root, std::vector<std::string>& leaves, std::string& error);
+// Presence of a syntactically valid pointer only. Opening still verifies the full generation.
+bool portable_previous_available(int root, const std::string& leaf);
 // "previous" selects LAST_GOOD only, including if HEAD is corrupt; no implicit fallback or repair.
 bool portable_open(int root, const std::string& leaf, bool previous, PortableBundle& out,
                    std::string& error, const PortableIo* io = nullptr);

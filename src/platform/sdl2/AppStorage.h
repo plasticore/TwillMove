@@ -11,6 +11,9 @@
 #include <limits.h>
 #include <string>
 #include <sys/stat.h>
+#if defined(__linux__) && !defined(__EMSCRIPTEN__)
+#include <sys/syscall.h>
+#endif
 #include <unistd.h>
 #include <utility>
 #include <vector>
@@ -317,7 +320,8 @@ class AppStorage {
     return walk_dirs(fresh_root(), rel, create);
   }
 
-  bool replace(const char* name, const std::vector<uint8_t>& bytes, bool checkpoint = false) {
+  bool replace(const char* name, const std::vector<uint8_t>& bytes, bool checkpoint = false,
+               bool create_only = false, const std::vector<uint8_t>* expected = nullptr) {
     std::string leaf, tmp;
     Fd parent = parent_of(name, leaf);
     if (!parent || !regular_target(parent.get(), leaf, true)) return false;
@@ -327,7 +331,9 @@ class AppStorage {
                        (!checkpoint || sync_file(scratch.get()));
     const bool closed = ::close(scratch.release()) == 0;
     if (wrote && closed && regular_target(parent.get(), leaf, true) &&
-        ::renameat(parent.get(), tmp.c_str(), parent.get(), leaf.c_str()) == 0)
+        (!expected || matches(parent.get(), leaf.c_str(), *expected)) &&
+        (create_only ? publish_new(parent.get(), tmp.c_str(), leaf.c_str())
+                     : ::renameat(parent.get(), tmp.c_str(), parent.get(), leaf.c_str()) == 0))
       return !checkpoint || sync_file(parent.get());
     ::unlinkat(parent.get(), tmp.c_str(), 0);
     return false;
@@ -340,6 +346,39 @@ class AppStorage {
   }
 
  private:
+  // Compare against the previously loaded bytes *after* the possibly slow SD write.
+  // Use a bounded buffer and verify that the path still names the file we just read.
+  static bool matches(int parent, const char* leaf, const std::vector<uint8_t>& bytes) {
+    Fd file(::openat(parent, leaf, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC));
+    struct stat first{}, last{};
+    if (!file || ::fstat(file.get(), &first) || !S_ISREG(first.st_mode) || first.st_nlink != 1 ||
+        first.st_size != off_t(bytes.size())) return false;
+    uint8_t buf[8192];
+    for (size_t i = 0; i < bytes.size();) {
+      const auto n = ::read(file.get(), buf, sizeof buf);
+      if (n < 0 && errno == EINTR) continue;
+      if (n <= 0 || size_t(n) > bytes.size() - i || std::memcmp(buf, bytes.data() + i, size_t(n))) return false;
+      i += size_t(n);
+    }
+    return !::fstatat(parent, leaf, &last, AT_SYMLINK_NOFOLLOW) && last.st_dev == first.st_dev &&
+           last.st_ino == first.st_ino && last.st_size == first.st_size && last.st_nlink == 1;
+  }
+
+  static bool publish_new(int parent, const char* temp, const char* leaf) {
+#if defined(__APPLE__)
+    return ::renameatx_np(parent, temp, parent, leaf, RENAME_EXCL) == 0;
+#elif defined(SYS_renameat2) && !defined(__EMSCRIPTEN__)
+    return ::syscall(SYS_renameat2, parent, temp, parent, leaf, 1u /* RENAME_NOREPLACE */) == 0;
+#elif defined(__EMSCRIPTEN__)
+    // The web port's in-memory filesystem has a single synchronous writer.
+    struct stat st{};
+    return ::fstatat(parent, leaf, &st, AT_SYMLINK_NOFOLLOW) < 0 && errno == ENOENT &&
+           ::renameat(parent, temp, parent, leaf) == 0;
+#else
+    return false;
+#endif
+  }
+
   bool relative(const char* name, std::string& result) const {
     if (!fd_ || !name) return false;
     if (name[0] == '/') {

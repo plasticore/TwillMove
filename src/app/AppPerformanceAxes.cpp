@@ -1,6 +1,7 @@
 // Performance stick handling belongs to the UI thread. The engine receives a single scoped
 // live-value packet; only a completed gesture changes Project data or allocates a snapshot.
 #include "app/App.h"
+#include "app/FactoryCollections.h"
 
 #include <algorithm>
 #include <cmath>
@@ -36,7 +37,7 @@ int destination(PerformanceTarget t) {
 
 std::string App::performance_axes_status() const {
   const auto& a = performance_.axes;
-  if (!a.present) return "STICKS: NONE DETECTED  /  PADS AVAILABLE";
+  if (!a.present) return "NO STICKS  /  R2 + L/R: MACRO 1  /  R2 + U/D: MACRO 2";
   if (a.shared_channel) return "STICKS OFF: MIDI OUT TRACKS SHARE THIS CHANNEL";
   if (a.inaudible) return "STICKS OFF: TRACK IS MUTED OR EXCLUDED BY SOLO";
   std::string line = "STICKS:";
@@ -103,6 +104,7 @@ void App::release_performance_axes(bool commit, const Engine::SessionCaptureStam
   finish_performance_automation(commit, end);
   if (a.sent != decltype(a.sent){}) engine_->set_performance_axes({}, {});
   a.sent = a.filtered = {};
+  a.key_axes = 0;
   a.centered = a.touched = 0;  // a reconnected/held stick must come home before its next gesture
   a.observed = {};
   a.last_us = 0;
@@ -142,7 +144,13 @@ void App::update_performance_axes(const InputState& state, uint64_t now, int tra
     a.inaudible = inaudible;
     invalidate_all();
   }
-  if (!present || !can_play || shared || inaudible) {
+  // No fake controller or remapping: borrow the assigned Macro lanes only while the
+  // two-button gesture owns them. Feed a final zero to close/restore each gesture.
+  const uint32_t buttons = input_.raw();
+  const bool key_layer = !midi && (buttons & kR2) && !(buttons & (kL | kR | kMenu | kSelect));
+  const int horizontal = key_layer ? int(bool(buttons & kRight)) - int(bool(buttons & kLeft)) : 0;
+  const int vertical = key_layer ? int(bool(buttons & kUp)) - int(bool(buttons & kDown)) : 0;
+  if ((!present && !horizontal && !vertical && !a.key_axes) || !can_play || shared || inaudible) {
     if (a.centered || a.touched || a.recording.run) release_performance_axes(true, stamp);
     return;
   }
@@ -161,16 +169,26 @@ void App::update_performance_axes(const InputState& state, uint64_t now, int tra
       stamp.local < stamp.length ? project_.find_clip(stamp.clip) : nullptr;
   const auto slot = clip ? session_grid_.slot({stamp.epoch, stamp.scene, stamp.track}) : std::nullopt;
   if (!slot || slot->stop || !clip || slot->clip != stamp.clip || clip->loopLengthTicks() != stamp.length) clip = nullptr;
+  const int preset = play_voice_index(t);
+  const auto* voice = preset < 0 ? nullptr : &factory_voice(preset / kFactoryRoleCount, preset % kFactoryRoleCount);
   bool limit_hit = false;
   for (int axis = 0; axis < kPerformanceAxisCount; ++axis) {
     const uint8_t bit = uint8_t(1 << axis);
-    if (!(present & bit)) continue;
     const auto target = project_.performance_axes.target(axis);
+    const int direction = target == PerformanceTarget::Macro1 ? horizontal :
+                          target == PerformanceTarget::Macro2 ? vertical : 0;
+    const bool from_keys = direction || (a.key_axes & bit);
+    if (!(present & bit) && !from_keys) continue;
     const int dest = destination(target);
     if (dest < 0 || !usable(t, target)) continue;
     const auto param = performance_param(target);
     float input = performance_value(state.stick_axes[size_t(axis)]);
     if (axis == kStickLY || axis == kStickRY) input = -input;  // up raises the musical value
+    if (from_keys) {
+      input = float(direction);
+      if (direction) { a.key_axes |= bit; a.centered |= bit; }
+      else a.key_axes &= uint8_t(~bit);
+    }
     const float magnitude = std::abs(input);
     const bool held = (a.touched & bit) != 0;
     if (magnitude <= kRelease) {
@@ -190,7 +208,15 @@ void App::update_performance_axes(const InputState& state, uint64_t now, int tra
     }
     if (!(a.centered & bit) || (!held && magnitude < kEngage)) continue;
     a.touched |= bit;
-    const float goal = std::copysign((magnitude - kRelease) / (1.f - kRelease), input);
+    float goal = std::copysign((magnitude - kRelease) / (1.f - kRelease), input);
+    if (voice && dest >= 2) {
+      // The existing Engine consumes bipolar fractions of remaining headroom. Keep
+      // the recorded lane identical to the live gesture, even after project reload.
+      const float base = project_.track_param(track, performance_macro_param(t.instrument, target));
+      const float headroom = goal < 0 ? base : 1.f - base;
+      const float travel = dest == 2 ? voice->range1 : voice->range2;
+      goal *= std::abs(goal) * std::min(1.f, travel / std::max(.001f, headroom));
+    }
     float& value = a.filtered[size_t(axis)];
     value += alpha * (goal - value);
     if (std::abs(value - goal) < 1.f / 8192) value = goal;

@@ -128,14 +128,14 @@ std::vector<uint8_t> save_project(const Project& p) {
 }
 
 std::vector<uint8_t> save_project(const Project& p, const SessionFileLayout* session) {
-  if (!valid_mix_routing(p) || !valid_insert_fx(p) ||
+  if (!valid_mix_routing(p) || !valid_insert_fx(p) || !valid_actions(p.actions) ||
       (session && (!session->valid_song(p) || !session->valid_fill(p)))) return {};
   const bool fill_layout = session && session->has_fill();
   const bool inserts = has_insert_fx_settings(p);
   const bool mix_layout = inserts || has_mix_routing(p);
   Writer w;
   w.tag("TWIL");
-  w.u32(fill_layout ? kProjectFormatFill : mix_layout ? kProjectFormatRouting : kProjectFormatLegacy);
+  w.u32(!p.actions.empty() ? kProjectFormatActions : fill_layout ? kProjectFormatFill : mix_layout ? kProjectFormatRouting : kProjectFormatLegacy);
 
   size_t c = w.begin_chunk("PROJ");
   // Opt in only to tails the song actually needs. Legacy files and sound presets keep their
@@ -383,6 +383,19 @@ std::vector<uint8_t> save_project(const Project& p, const SessionFileLayout* ses
     }
     w.end_chunk(c);
   }
+  if (!p.actions.empty()) {
+    c = w.begin_chunk("ACTN");
+    w.u16(1);
+    w.u16(uint16_t(p.actions.size()));
+    // Format 4 can also carry the formerly mandatory FILL / ROUT chunks.
+    // Declare them explicitly to detect a lost chunk instead of silently dropping it.
+    w.u8((fill_layout ? 1 : 0) | (mix_layout ? 2 : 0));
+    for (const auto& a : p.actions) {
+      w.i32(a.start); w.i32(a.end);
+      w.u8(uint8_t(a.filter)); w.u8(a.muted_groups); w.u8(a.releasing);
+    }
+    w.end_chunk(c);
+  }
   return w.take();
 }
 
@@ -431,12 +444,12 @@ bool load_project(const uint8_t* data, size_t size, Project& out, std::string& e
   }
   const uint32_t format = r.u32();
   if (!r.ok() || (format != kProjectFormatLegacy &&
-      ((format != kProjectFormatRouting && format != kProjectFormatFill) ||
+      ((format != kProjectFormatRouting && format != kProjectFormatFill && format != kProjectFormatActions) ||
        std::memcmp(tag, "TWIL", 4) != 0))) {
     error = "project file is from a newer version of the app";
     return false;
   }
-  if (format == kProjectFormatFill && !session) {
+  if (format >= kProjectFormatFill && !session) {
     // Follow the established Arrangement-only projection (see SONG), but validate every
     // authored Fill reference first. Portable resource verification also uses this API.
     SessionFileLayout checked;
@@ -456,6 +469,7 @@ bool load_project(const uint8_t* data, size_t size, Project& out, std::string& e
   int layout_tracks = 0;
   bool have_standalone = false;
   bool have_song = false;
+  int action_features = -1;
   int fill_tracks = -1;
   int route_tracks = -1;  // ROUT need not follow TRAK; bind its file-order IDs only after all tracks exist.
   std::array<uint8_t, kMaxTracks> routes{};
@@ -526,6 +540,25 @@ bool load_project(const uint8_t* data, size_t size, Project& out, std::string& e
         }
       }
       have_proj = true;
+    } else if (std::memcmp(tag, "ACTN", 4) == 0) {
+      const auto version = r.u16();
+      const int count = r.u16();
+      const int features = r.u8();
+      if (!r.ok() || format != kProjectFormatActions || action_features >= 0 || version != 1 ||
+          count < 1 || count > kMaxActions || (features & ~3) || len != size_t(5 + count * 11)) {
+        error = "invalid or unsupported Arrangement actions";
+        return false;
+      }
+      action_features = features;
+      p.actions.resize(size_t(count));
+      for (auto& a : p.actions) {
+        a.start = r.i32(); a.end = r.i32();
+        a.filter = PerformanceFilter(r.u8()); a.muted_groups = r.u8();
+        const int release = r.u8();
+        if (release > 1) { error = "invalid action transition"; return false; }
+        a.releasing = release != 0;
+      }
+      if (!r.ok() || !valid_actions(p.actions)) { error = "invalid Arrangement action range or state"; return false; }
     } else if (std::memcmp(tag, "ROUT", 4) == 0) {
       const auto version = r.u16();
       const int groups = r.u8(), tracks = r.u8();
@@ -751,7 +784,7 @@ bool load_project(const uint8_t* data, size_t size, Project& out, std::string& e
     } else if (std::memcmp(tag, "FILL", 4) == 0) {
       const uint16_t version = r.u16();
       const int tracks = r.u8();
-      if (!r.ok() || format != kProjectFormatFill || fill_tracks >= 0 ||
+      if (!r.ok() || format < kProjectFormatFill || fill_tracks >= 0 ||
           version != 1 || tracks > kMaxTracks ||
           len != size_t(3 + kFillRows + 4 * kFillRows * tracks)) {
         error = "invalid or unsupported Fill layout";
@@ -827,6 +860,11 @@ bool load_project(const uint8_t* data, size_t size, Project& out, std::string& e
     error = "project file has no project settings";
     return false;
   }
+  if (format == kProjectFormatActions &&
+      action_features != ((fill_tracks >= 0 ? 1 : 0) | (route_tracks >= 0 ? 2 : 0))) {
+    error = "missing Arrangement actions or required project features";
+    return false;
+  }
   if (format == kProjectFormatRouting || route_tracks >= 0) {
     if (route_tracks != int(p.tracks.size())) {
       error = "missing mix routing layout or track count mismatch";
@@ -859,7 +897,7 @@ bool load_project(const uint8_t* data, size_t size, Project& out, std::string& e
     if (track < p.tracks.size()) p.tracks[track].plugin = std::move(pl);
 #endif
   if (session) {
-    if (format == kProjectFormatFill && (!loaded.present || fill_tracks != int(p.tracks.size()) ||
+    if ((format == kProjectFormatFill || fill_tracks >= 0) && (!loaded.present || fill_tracks != int(p.tracks.size()) ||
                                        !loaded.has_fill() || !loaded.valid_fill(p))) {
       error = "Fill layout or Clip references do not match this project";
       return false;

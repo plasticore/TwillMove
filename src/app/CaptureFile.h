@@ -15,7 +15,10 @@ constexpr uint64_t kCaptureFileMaxFrames = uint64_t(kCaptureFileRate) * 30;
 constexpr size_t kCaptureFloatHeaderBytes = 58;
 
 enum class CapturePublish { Saved, Failed, Uncertain };
-enum class CaptureDestination { RecordedSample, LoopRender };
+// Offline Song only: 48 kHz stereo float32, at most one hour (well below 2 GiB).
+// The live take and loop-export windows retain their independent 30-second cap.
+constexpr uint64_t kSongFileMaxFrames = uint64_t(kCaptureFileRate) * 3600;
+enum class CaptureDestination { RecordedSample, LoopRender, SongRender };
 // Scoped test seam for real I/O: optional errno injection at a concrete boundary and an
 // upper bound on each read/write transfer. No global environment/authority overrides.
 enum class CapturePoint {
@@ -73,5 +76,24 @@ class CaptureFile {
 // (mono/stereo with its real input rate). Retains its processed WAV exactly; no PCM copy.
 CapturePublish publish_recorded_wav(int root_fd, const std::string& basename, const std::vector<uint8_t>& pcm16_wav,
                                    std::string& relative, std::string& error, const CaptureIo* io = nullptr);
+
+class Platform;
+
+// Offline Arrangement outputs. Never replace an existing file or merge with a
+// previous stem set. Native sets are published in one create-only directory rename.
+CapturePublish publish_arrangement_wav(Platform& platform, const std::string& base,
+                                       const std::vector<uint8_t>& wav, std::string& path, std::string& error);
+class StemSet {
+ public:
+  StemSet();
+  ~StemSet();
+  bool begin(Platform& platform, const std::string& base, std::string& error);
+  bool write(const std::string& name, const std::vector<uint8_t>& wav, std::string& error);
+  CapturePublish publish(const std::string& manifest, std::string& path, std::string& error);
+
+ private:
+  struct State;
+  std::unique_ptr<State> state_;
+};
 
 }  // namespace twill

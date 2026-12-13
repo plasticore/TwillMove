@@ -169,7 +169,10 @@ bool App::handle_performance_macro_input(const InputState& state, bool app_has_b
   }
   if ((usable & kDown) && input_.pressed(kDown)) { m.groups ^= 1; changed = true; }
   if ((usable & kLeft) && input_.pressed(kLeft)) { m.groups ^= 2; changed = true; }
-  const bool solo = (usable & kUp) && m.target.epoch == session_grid_.epoch &&
+  const auto state_take = engine_->session_take().status.load();
+  const bool taking = state_take > SessionTake::Idle && state_take < SessionTake::Ready;
+  if (taking && (usable & kUp) && input_.pressed(kUp)) message("Solo unavailable during Arrangement recording", 3);
+  const bool solo = !taking && (usable & kUp) && m.target.epoch == session_grid_.epoch &&
                     session_grid_.track_index(project_, session_grid_.column_for_track(m.target.track)) >= 0;
   changed |= solo != m.solo;
   m.solo = solo;
@@ -238,10 +241,12 @@ void App::draw_performance_macro(Canvas& c) {
   tile(0, 0, 1, "LEFT", "MUTE B", "TGL", bool(m.groups & 2));
   tile(0, 2, 1, "RIGHT", fill_name.c_str(), "HOLD", m.shown_fill.mask != 0, armed_fill_ >= 0);
   tile(0, 1, 2, "DOWN", "MUTE A", "TGL", bool(m.groups & 1));
-  tile(1, 1, 0, "Y", "HIGH PASS", "HOLD", m.filter == PerformanceFilter::HighPass);
-  tile(1, 0, 1, "X", "", "", false, false);
-  tile(1, 2, 1, "B", "", "", false, false);
-  tile(1, 1, 2, "A", "LOW PASS", "HOLD", m.filter == PerformanceFilter::LowPass);
+  // Match the Brick Pro's Nintendo-style legends, not the Xbox face-button diamond.
+  // Only the visual positions change: kY still holds HPF and kA still holds LPF.
+  tile(1, 1, 0, "X", "", "", false, false);
+  tile(1, 0, 1, "Y", "HIGH PASS", "HOLD", m.filter == PerformanceFilter::HighPass);
+  tile(1, 2, 1, "A", "LOW PASS", "HOLD", m.filter == PerformanceFilter::LowPass);
+  tile(1, 1, 2, "B", "", "", false, false);
 }
 
 }  // namespace twill

@@ -27,6 +27,7 @@
 #include "engine/VoiceDsp.h"
 #include "engine/PerformanceMacro.h"
 #include "model/PerformanceArp.h"
+#include "model/SessionTake.h"
 #include "platform/Midi.h"
 #if TWILL_PLUGINS
 #include "platform/Plugins.h"
@@ -137,6 +138,7 @@ class Engine {
   uint64_t session_reply() const { return session_reply_.load(); }
   static SessionResult reply_result(uint64_t reply) { return SessionResult(reply & 255); }
   static uint64_t reply_sequence(uint64_t reply) { return reply >> 8; }
+  SessionTake& session_take() { return *take_; }
   SessionState session_state(int column) const;
   std::array<SessionState, SessionGrid::kColumns> session_states() const;
   // Most recent audible scheduler grid of a Session COLUMN (not a project track index).
@@ -224,6 +226,11 @@ class Engine {
   TapeDeck& tape() { return tape_; }
   // Samples rendered since the engine started, as of the last audio callback.
   uint64_t frames() const { return clock_frames_.load(std::memory_order_relaxed); }
+  // One callback-boundary observation, including when there is no active Clip.
+  struct RecallClock { uint64_t generation = 0; int64_t tick = 0; bool playing = false; };
+  RecallClock recall_clock() const;
+  void request_recall(uint64_t ticket) { recall_requested_.store(ticket, std::memory_order_release); }
+  bool snapshot_space() const { return incoming_.has_space(); }
   // A note played live (a MIDI keyboard): velocity 0 releases it. On MIDI Out tracks it goes
   // straight out.
   void live_note(int track, uint8_t pitch, uint8_t velocity, MixInputTarget mix = {});
@@ -481,6 +488,7 @@ class Engine {
   std::atomic<uint64_t> arp_config_ack_{0};
   uint64_t arp_ui_config_ = 0;  // UI producer only
   Command arp_ui_last_{Command::ClearArp, 0, 0, 0, nullptr};  // recognize latch-only Off for guaranteed delivery
+  uint32_t recall_dsp_rng_ = 0x6a74c3d9u;  // audition must not advance backing randomness
   uint32_t arp_dsp_rng_ = 0x54f1a4b3u;  // never perturb ordinary note probability or modulation draws
   uint64_t arp_preview_clock_ = 0, arp_watchdog_ = 0;
   double arp_preview_phase_ = 0;
@@ -596,6 +604,12 @@ class Engine {
                 "Performance control must not take an audio-thread lock");
   uint64_t macro_seen_ = 0;  // audio thread only
   std::atomic<bool> macro_audible_{false};
+  // Single music-bus DSP: live filter wins, temporary group mutes combine.
+  PerformanceMacroRequest live_macro_{};
+  PerformanceAction playing_action_{};
+  bool action_tail_ = false;
+  void combine_performance_macro(bool live_edge);
+  void update_arrangement_action(bool arrangement);
   void read_performance_macro();
   void publish_performance_macro();
   struct FillRequest { uint64_t token = 0, project = 0, epoch = 0, layout = 0; int row = -1; } fill_request_;
@@ -638,6 +652,9 @@ class Engine {
   void render_block(float* out, int frames);
   Observer* observer_ = nullptr;
 
+  std::unique_ptr<SessionTake> take_ = std::make_unique<SessionTake>();
+  void capture_session_take(bool playing, double now);
+  std::array<bool, SessionGrid::kColumns> last_fill_{};
   std::atomic<bool> session_mode_{false};
   std::atomic<uint64_t> session_reply_{0};
   std::atomic<uint64_t> session_columns_{0};
@@ -661,6 +678,7 @@ class Engine {
     const SnapClip* earlier_notes = nullptr;
     double note_edge = 0;
     uint64_t note_edit_revision = 0, note_applied_revision = 0;
+    bool temporary_stop = false;  // Session-only Take: restore previous Arrangement ownership on Stop
   };
   void advance_silent_session_run(SessionRun& active, double until);
   struct SessionPending {
@@ -763,6 +781,15 @@ class Engine {
   double started_at_ = 0;
   bool first_block_ = false;
   bool looped_ = false;
+  uint64_t recall_generation_ = 1, recall_ticket_ = 0;
+  std::atomic<uint64_t> recall_requested_{0}, recall_version_{0}, recall_published_generation_{0};
+  std::atomic<int64_t> recall_tick_{0};
+  std::atomic<bool> recall_playing_{false};
+  int recall_track_ = -1;
+  double recall_origin_ = 0;
+  size_t recall_next_ = 0;
+  void update_recall(double tps);
+  void schedule_recall(double tps);
   uint64_t clock_ = 0;         // samples rendered since start
   uint32_t rng_ = 0x2545F491;  // for note probability; fixed seed so renders repeat exactly
   std::unique_ptr<Effects> effects_;

@@ -209,10 +209,10 @@ bool portable_source_supported(const Bytes& b,std::string& error) {
   if (b.size()<8 || b.size()>kPortableMaxSongBytes) return fail(error,"Legacy source is outside the portable size limit");
   const auto format=le32(b.data()+4);
   if ((!tag(b.data(),"TWIL") && !(format==kProjectFormatLegacy && tag(b.data(),"FLUO"))) ||
-      (format!=kProjectFormatLegacy && format!=kProjectFormatRouting && format!=kProjectFormatFill))
+      (format!=kProjectFormatLegacy && format!=kProjectFormatRouting && format!=kProjectFormatFill && format!=kProjectFormatActions))
     return fail(error,"Unsupported project source for portable conversion");
   size_t tracks=0, clips=0, chunks=0;
-  bool project=false, routing=false, fill=false;
+  bool project=false, routing=false, fill=false, actions=false;
   for (size_t off=8;off<b.size();) {
     if (++chunks>1100 || b.size()-off<10) return fail(error,"Invalid or excessive legacy source chunks");
     const auto* type=b.data()+off;
@@ -238,14 +238,18 @@ bool portable_source_supported(const Bytes& b,std::string& error) {
         return fail(error,"Unsupported project routing for portable conversion");
       routing=true;
     } else if (tag(type,"FILL")) {
-      if (format!=kProjectFormatFill || fill || version!=1)
+      if (format<kProjectFormatFill || fill || version!=1)
         return fail(error,"Unsupported Fill data for portable conversion");
       fill=true;
+    } else if (tag(type,"ACTN")) {
+      if (format!=kProjectFormatActions || actions || version!=1)
+        return fail(error,"Unsupported Arrangement actions for portable conversion");
+      actions=true;
     } else return fail(error,"Unknown source chunk cannot be included in a portable project");
     off+=n;
   }
   if (!project) return fail(error,"Legacy source has no project header");
-  if (format==kProjectFormatRouting || format==kProjectFormatFill) {
+  if (format!=kProjectFormatLegacy) {
     // Do not flatten a malformed required feature. The native parser verifies
     // the full bounded ROUT/FILL payloads and every authored owner.
     if (format==kProjectFormatRouting && !routing) return fail(error,"Missing required project mix routing");
@@ -320,9 +324,9 @@ namespace {
 bool portable_envelope(const Bytes& b,std::string& error) {
   if (b.size()<8 || !tag(b.data(),"TWIL")) return fail(error,"Unsupported portable song header");
   const auto format=le32(b.data()+4);
-  if (format!=kProjectFormatLegacy && format!=kProjectFormatRouting && format!=kProjectFormatFill)
+  if (format!=kProjectFormatLegacy && format!=kProjectFormatRouting && format!=kProjectFormatFill && format!=kProjectFormatActions)
     return fail(error,"Unsupported portable song format");
-  size_t tracks=0, clips=0, projects=0, layouts=0, chains=0, routings=0, fills=0;
+  size_t tracks=0, clips=0, projects=0, layouts=0, chains=0, routings=0, fills=0, actions=0;
   for (size_t off=8; off<b.size();) {
     if (b.size()-off<10) return fail(error,"Truncated portable song chunk");
     const auto* type=b.data()+off;
@@ -349,7 +353,10 @@ bool portable_envelope(const Bytes& b,std::string& error) {
       if (format==kProjectFormatLegacy || ++routings!=1 || !supported_mix_routing_chunk(ver))
         return fail(error,"Unsupported portable mix routing");
     } else if (tag(type,"FILL")) {
-      if (format!=kProjectFormatFill || ++fills!=1 || ver!=1) return fail(error,"Unsupported portable Fill layout");
+      if (format<kProjectFormatFill || ++fills!=1 || ver!=1) return fail(error,"Unsupported portable Fill layout");
+    } else if (tag(type,"ACTN")) {
+      if (format!=kProjectFormatActions || ++actions!=1 || ver!=1)
+        return fail(error,"Unsupported portable Arrangement actions");
     } else {
       return fail(error,"Unknown portable song chunk");
     }
@@ -357,6 +364,7 @@ bool portable_envelope(const Bytes& b,std::string& error) {
   }
   if (format==kProjectFormatRouting && routings!=1) return fail(error,"Missing required portable mix routing");
   if (format==kProjectFormatFill && fills!=1) return fail(error,"Missing required portable Fill layout");
+  if (format==kProjectFormatActions && actions!=1) return fail(error,"Missing required Arrangement actions");
   return projects==1 || fail(error,"Missing portable project header");
 }
 
@@ -364,6 +372,7 @@ bool portable_envelope(const Bytes& b,std::string& error) {
 // clips orphaned from the currently playing scene. Shared clip references across tracks are valid.
 bool portable_music(const Project& p, std::string& error) {
   constexpr int32_t tick_limit=1<<28;  // leaves room for bar rounding, offsets and note ends
+  if (!valid_actions(p.actions)) return fail(error,"Invalid portable Arrangement actions");
   if (p.tracks.empty()) return fail(error,"Portable song needs at least one track");
   if (!std::isfinite(p.tempo) || p.tempo<=0 || p.tempo>2000 ||
       p.loop_start<0 || p.loop_start>tick_limit || p.loop_end<0 || p.loop_end>tick_limit)

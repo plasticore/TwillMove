@@ -32,7 +32,7 @@ void App::handle_pointer() {
       }
       continue;
     }
-    if (inspector_open() &&
+    if (inspector_open() && !menu_panel_ &&
         ((view_ == View::Session && !session_route_panel_ && (engine_->playing() || session_locked())) ||
          (session_roll_live() && !session_edit_panel_) ||
          (session_locked() && view_ == View::Mixer && !mixer_->routing_open() && !mixer_->insert_open() &&
@@ -51,7 +51,7 @@ void App::handle_pointer() {
 
 void App::pointer_view(const Gesture& g) {
   if (view_ == View::Mixer && mixer_->pointer_routing_button(g)) return;
-  if (session_locked() && view_ != View::Session && !session_roll()) return;
+  if (session_locked() && view_ != View::Session && view_ != View::Instrument && !session_roll()) return;
   switch (view_) {
     case View::Arrangement: arrangement_->pointer(g); break;
     case View::PianoRoll: roll_->pointer(g); break;

@@ -158,7 +158,15 @@ struct SnapSession {
 };
 
 enum class SongAdmission : uint8_t { Empty, Ready, Invalid, Conflict, Unsupported };
+// Audition-only, carried by the normal snapshot handoff. Never a project Clip or Session run.
+struct SnapRecall {
+  uint64_t ticket = 0, clock_generation = 0;
+  int track = -1;
+  SnapClip clip;
+};
+
 struct Snapshot {
+  SnapRecall recall;
   SnapSession session;
   SongPlan song_plan;  // bounded; completely resolved and preflighted by project_session, off the callback
   SongAdmission song_admission = SongAdmission::Empty;
@@ -182,6 +190,8 @@ struct Snapshot {
   std::array<InsertPlan, kMixGroupCount> group_inserts{};
   InsertPlan master_insert{};
   bool has_performance_lanes = false;
+  bool actions_valid = true;
+  std::vector<PerformanceAction> actions;  // immutable, sorted, bounded at projection
   std::vector<SnapClip> clips;    // placements point into this; never resized after building
   std::vector<SnapTrack> tracks;
 };

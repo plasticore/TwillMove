@@ -783,6 +783,11 @@ void InstrumentView::handle_input() {
   sel_ = std::max(0, std::min(sel_, n - 1));
   bool changed = false;
 
+  if (in.held(kL) && in.pressed(kX | kY)) {
+    if (in.pressed(kX)) app_.open_collection_browser();
+    else app_.open_voice_macros();
+    return;
+  }
   // X: the track's settings, as on its header in the arrangement.
   if (in.pressed(kX)) {
     app_.open_track_settings(app_.track());
@@ -823,7 +828,8 @@ std::vector<Hint> InstrumentView::hints() const {
   if (browser_open_)
     return {{"A", "open/pick"}, {"Y", "listen"}, {"B", "up a folder"}, {"X", "cancel"}, {"Left/Right", "top/end"},
             {"R+Up/Down", "by 10"}};
-  return {{"Up/Down", "choose"}, {"Left/Right", "change"}, {"A", "browse"}, {"B", "reset"}, {"Y", "listen"},
+  if (app_.input().held(kL)) return {{"L1+X", "Sounds"}, {"L1+Y", "Sound macros"}};
+  return {{"L1+X", "Sounds"}, {"L1+Y", "Macros"}, {"A", "browse"}, {"B", "reset"}, {"Y", "listen"},
           {"X", "track"}};
 }
 
@@ -2149,6 +2155,10 @@ bool InstrumentView::reopen_input() {
 }
 
 void InstrumentView::open_recorder(int slot) {
+  if (app_.tape_owns_input()) {
+    app_.message("Close the Mix + Ext In tape before opening Device Input", 4);
+    return;
+  }
   if (app_.music_capture_claimed() || app_.capture_saving()) {
     app_.message("Finish or discard the Music take before opening Device Input", 4);
     return;

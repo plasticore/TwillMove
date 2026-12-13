@@ -33,6 +33,7 @@ namespace twill {
 inline constexpr uint32_t kProjectFormatLegacy = 1;
 inline constexpr uint32_t kProjectFormatRouting = 2;
 inline constexpr uint32_t kProjectFormatFill = 3;
+inline constexpr uint32_t kProjectFormatActions = 4;  // ACTN required; old readers reject instead of losing macros
 inline constexpr uint16_t kMixRoutingChunkVersion = 1;
 inline constexpr uint16_t kMixRoutingChunkVersionWithInserts = 2;
 inline constexpr uint16_t kMixRoutingChunkWithBusComp = 3;

@@ -132,7 +132,8 @@ bool Engine::submit(std::unique_ptr<Snapshot> snapshot) {
   collect_garbage();
   // The usual producer is build_snapshot, but a direct engine client can also supply a projection.
   // Never pass an untrusted bus subscript/gain to the callback or evict the last playable plan.
-  if (!snapshot || !snapshot->mix_routing_valid || !snapshot->insert_fx_plan_valid ||
+  if (!snapshot || !snapshot->actions_valid || !valid_actions(snapshot->actions) ||
+      !snapshot->mix_routing_valid || !snapshot->insert_fx_plan_valid ||
       snapshot->tracks.size() > kMaxTracks) return false;
   snapshot->has_track_insert = false;
   for (const auto& t : snapshot->tracks) {
@@ -483,6 +484,7 @@ bool Engine::preview(const SampleData* sample) {
 void Engine::apply_command(const Command& c) {
   switch (c.kind) {
     case Command::Play:
+      if (!playing_.load()) ++recall_generation_;
       if (!playing_.load()) arp_transport_change(true);
       reset_midi_cc();  // lanes send their values again from here
       if (!playing_.load() && snap_ && snap_->midi_clock_out) {
@@ -514,11 +516,29 @@ void Engine::apply_command(const Command& c) {
     case Command::StopSong:
       finish_song(SessionResult::Applied);
       break;
-    case Command::Stop:
+    case Command::Stop: {
+      // O(1) only: the UI owns prefix selection after the terminal publication.
+      // Never round a partly heard bar up, and never recover a locate/source change.
+      const auto state = take_->status.load(std::memory_order_acquire);
+      if ((state == SessionTake::Recording || state == SessionTake::Ending) &&
+          snap_ && snap_->revision == take_->snapshot && take_->bar > 0) {
+        // clock_ is the first unheard frame. The last scheduler grid may still
+        // be on the preceding bar when Stop lands exactly on the downbeat.
+        const double phase = transport_phase(clock_, tempo() * kTicksPerQuarter / (60.0 * kSampleRate));
+        const double whole = std::floor((phase - take_->start + 1.e-8) / take_->bar);
+        if (whole >= 1 && whole <= 1024) take_->recoverable = Tick(whole) * take_->bar;
+      }
+      take_->interrupt(SessionTake::Interrupted);
+    }
+      ++recall_generation_;
       tape_.audio_reanchor();
       fill_request_ = {};
       finish_fill(grid_phase_, false, FillResult::Stopped);
-      macro_dsp_.set({}, snap_);
+      live_macro_ = {};
+      playing_action_ = {};
+      if (action_tail_) macro_dsp_.reset();
+      else macro_dsp_.set({}, snap_);
+      action_tail_ = false;
       publish_performance_macro();
       music_capture_->refuse_loop(MusicCaptureState::LoopChanged);
       arp_transport_change(false);
@@ -554,6 +574,14 @@ void Engine::apply_command(const Command& c) {
       stop_generation_.fetch_add(1, std::memory_order_release);
       break;
     case Command::Locate:
+      if (action_tail_) {
+        macro_dsp_.reset();
+        playing_action_ = {};
+        action_tail_ = false;
+        combine_performance_macro(true);
+      }
+      take_->interrupt(SessionTake::Interrupted);
+      ++recall_generation_;
       tape_.audio_reanchor();
       fill_request_ = {};
       finish_fill(grid_phase_, false, FillResult::Stopped);
@@ -570,6 +598,7 @@ void Engine::apply_command(const Command& c) {
   elapsed_ticks_.store(elapsed_, std::memory_order_relaxed);
       break;
     case Command::Audition: {
+      take_->interrupt(SessionTake::Unsupported);
       if (music_capture_->audio_loop_active())
         music_capture_->refuse_loop(MusicCaptureState::AuditionBusy);  // don't change the ordinary audition
       if (music_capture_->audio_active()) break;  // preserve the manual pre-master capture policy
@@ -598,6 +627,7 @@ void Engine::apply_command(const Command& c) {
       break;
     }
     case Command::Tempo:
+      if (c.value != tempo_override_) { ++recall_generation_; take_->interrupt(SessionTake::Changed); }
       if (snap_) arp_reanchor_preview(tempo() * kTicksPerQuarter / (60.0 * kSampleRate));
       if (song_sequence_ && c.value != tempo_override_) finish_song(SessionResult::Stale);
       if (snap_ && playing_.load()) {
@@ -609,11 +639,13 @@ void Engine::apply_command(const Command& c) {
       anchor_clock_ = clock_;
       break;
     case Command::Preview:
+      if (c.sample) take_->interrupt(SessionTake::Unsupported);
       if (c.sample) music_capture_->refuse_loop(MusicCaptureState::AuditionBusy);
       preview_ = c.sample;
       preview_pos_ = 0;
       break;
     case Command::LiveOn: {
+      take_->interrupt(SessionTake::Unsupported);
       // Claims are explicit: do not turn an outside player's existing note into an ARP input
       // on a coincident pitch, and never play a stale claimed On as a raw note.
       const bool physical = c.owner >= int(kTrackLiveKeys) && c.owner < int(kLiveKeys);
@@ -944,7 +976,7 @@ void Engine::start_voice(Voice& v, int track, const Note& n, int64_t gate, bool 
   v.arp_source = arp_generated;
   v.fill_source = fill_owner != 0;
   v.live_owner = arp_generated ? kArpVoiceOwner : -1;
-  v.session_run = fill_owner;
+  v.session_run = source && source == &snap_->recall.clip ? UINT64_MAX : fill_owner;
   v.session_occurrence = 0;
   v.sequenced = source != nullptr;
   // Sampler start below resets its tone/envelope and holds no dormant audio block.
@@ -959,7 +991,7 @@ void Engine::start_voice(Voice& v, int track, const Note& n, int64_t gate, bool 
     v.mod_started = clock_;
     for (int m = 0; m < kModulators; ++m) {
       v.mod_phase[m] = 0;
-      auto& random = v.arp_source ? arp_dsp_rng_ : v.fill_source ? fill_rng_ : rng_;
+      auto& random = v.session_run == UINT64_MAX ? recall_dsp_rng_ : v.arp_source ? arp_dsp_rng_ : v.fill_source ? fill_rng_ : rng_;
       random = random * 1664525u + 1013904223u;
       v.mod_random[m] = (random >> 8) / float(1 << 24) * 2 - 1;
       v.mod_out[m] = 0;
@@ -1128,6 +1160,13 @@ void Engine::start_note(int track, const Note& n, double tps, const SnapClip& so
     random ^= random << 5;
     if (int(random % 100) >= n.probability) return;
   }
+  // Keep consuming the original probability stream, even when masking this track.
+  if (track == recall_track_ && &source != &snap_->recall.clip) {
+    // A normal attack also seeds its modulator slots, even when they are all off.
+    auto& random = fill ? fill_rng_ : rng_;
+    for (int m = 0; m < kModulators; ++m) random = random * 1664525u + 1013904223u;
+    return;
+  }
   const SnapTrack& t = snap_->tracks[size_t(track)];
 #if TWILL_PLUGINS
   if (t.instrument == InstrumentType::Plugin) {
@@ -1164,7 +1203,7 @@ void Engine::start_note(int track, const Note& n, double tps, const SnapClip& so
   const bool legato =
       t.instrument == InstrumentType::Macro && t.voices == 1 && touching && (n.glide || t.legato);
   start_voice(*v, track, n, std::max<int64_t>(kSubBlock, int64_t(n.length / tps)), legato, -1,
-              &source, false, false, fill ? run : 0);
+              &source, false, run == UINT64_MAX, fill ? run : 0);
   if (v->track == track) {
     v->session_run = run;
     v->session_occurrence = run ? ++session_note_counter_ : 0;
@@ -1462,7 +1501,7 @@ void Engine::update_modulators(Voice& v, const SnapTrack& t) {
         ph += lfo_hz_now(m) * kSubBlock / sr;
         if (ph >= 1) {
           ph -= std::floor(ph);
-          auto& random = v.arp_source ? arp_dsp_rng_ : v.fill_source ? fill_rng_ : rng_;
+          auto& random = v.session_run == UINT64_MAX ? recall_dsp_rng_ : v.arp_source ? arp_dsp_rng_ : v.fill_source ? fill_rng_ : rng_;
           random = random * 1664525u + 1013904223u;
           v.mod_random[i] = (random >> 8) / float(1 << 24) * 2 - 1;
         }
@@ -2008,11 +2047,53 @@ void Engine::read_performance_macro() {
     request = {};  // a held command from the old transport or a running bounce is never replayed
   }
   fill_request_ = {request.fill_token, request.project, request.fill_epoch, request.fill_layout, request.fill_row};
+  if (!snap_ || request.project != snap_->mix_project_generation) request = {};
+  live_macro_ = request;
+  if (request.solo) take_->interrupt(SessionTake::Unsupported);
+  combine_performance_macro(true);
+}
+
+void Engine::combine_performance_macro(bool live_edge) {
+  auto request = live_macro_;
+  if (snap_ && playing_action_.end) {
+    request.project = snap_->mix_project_generation;
+    request.muted_groups |= playing_action_.muted_groups;
+    if (request.filter == PerformanceFilter::Off) {
+      request.filter = playing_action_.filter;
+      if (!live_edge) request.releasing = playing_action_.releasing;
+    }
+  }
   macro_dsp_.set(request, snap_);
   publish_performance_macro();
 }
 
+void Engine::update_arrangement_action(bool arrangement) {
+  // Random access makes seeks and loop restarts independent of every prior edge.
+  // At most 11 comparisons per audio grid; only changed states touch the DSP.
+  PerformanceAction next;
+  if (arrangement && !master_bypass_) {
+    const auto& actions = snap_->actions;
+    const double at = tick_ + 1.e-8;
+    auto it = std::upper_bound(actions.begin(), actions.end(), at,
+        [](double tick, const PerformanceAction& a) { return tick < a.start; });
+    if (it != actions.begin() && at < (--it)->end) next = *it;
+  }
+  if (!arrangement && action_tail_) {
+    // Session/Song must not inherit a filter tail or muted groups from Arrange.
+    macro_dsp_.reset();
+    action_tail_ = false;
+    playing_action_ = {};
+    combine_performance_macro(true);
+    return;
+  }
+  if (next == playing_action_) return;
+  playing_action_ = next;
+  if (next.end) action_tail_ = true;
+  combine_performance_macro(false);
+}
+
 void Engine::publish_performance_macro() {
+  if (action_tail_ && !macro_dsp_.active()) action_tail_ = false;
   const bool active = macro_dsp_.active() || fill_.mask;
   if (macro_audible_.load(std::memory_order_relaxed) != active)
     macro_audible_.store(active, std::memory_order_release);
@@ -2112,6 +2193,56 @@ void Engine::mark_audition_sends(float chorus, float delay, float reverb, int fr
   if (reverb != 0.f) audition_wet_ |= mix_.reverb_lofi ? Effects::AuditionLoFi : Effects::AuditionReverb;
 }
 
+Engine::RecallClock Engine::recall_clock() const {
+  for (int i = 0; i < 4; ++i) {
+    const auto seq = recall_version_.load();
+    if (seq & 1) continue;
+    RecallClock result{recall_published_generation_.load(), recall_tick_.load(), recall_playing_.load()};
+    if (seq == recall_version_.load()) return result;
+  }
+  return {};  // do not splice a torn timing observation into a take
+}
+
+void Engine::update_recall(double tps) {
+  const auto& r = snap_->recall;
+  const uint64_t wanted = r.ticket && r.ticket == recall_requested_.load(std::memory_order_acquire) &&
+      r.clock_generation == recall_generation_ && r.track >= 0 && r.track < int(snap_->tracks.size()) &&
+      r.clip.length > 0 && !r.clip.notes.empty() && !music_capture_->audio_active() &&
+      (snap_->tracks[r.track].instrument == InstrumentType::Macro ||
+       snap_->tracks[r.track].instrument == InstrumentType::Sampler) ? r.ticket : 0;
+  if (wanted == recall_ticket_ && (recall_track_ < 0 || r.track == recall_track_)) return;
+  // A dedicated run marker means cancellation never releases a physical key or Session voice.
+  if (recall_ticket_) for (auto& v : voices_)
+    if (v->sequenced && v->session_run == UINT64_MAX && v->track >= 0) cut(*v);
+  recall_track_ = -1;
+  recall_ticket_ = wanted;
+  recall_next_ = 0;
+  if (!wanted) return;
+  const double now = transport_phase(clock_, tps);
+  recall_origin_ = playing_.load() ? std::ceil((now - 1e-8) / snap_->bar_ticks) * snap_->bar_ticks
+                                    : double(clock_) * tps;
+}
+
+void Engine::schedule_recall(double tps) {
+  const auto& r = snap_->recall;
+  const double now = playing_.load(std::memory_order_relaxed) ? grid_phase_ : double(clock_) * tps;
+  if (now + 1e-8 < recall_origin_) return;
+  if (recall_track_ < 0) {
+    recall_track_ = r.track;
+    for (auto& v : voices_)
+      if (v->track == recall_track_ && v->sequenced) cut(*v);
+  }
+  if (now + 1e-8 >= recall_origin_ + r.clip.length) {
+    recall_origin_ += r.clip.length;
+    recall_next_ = 0;
+  }
+  // This immutable list is sorted and bounded by the PLAY capture capacity. Only the existing
+  // grid and voice path run; audition never sends a Play, Launch or Note On back to the UI.
+  while (recall_next_ < r.clip.notes.size() &&
+         r.clip.notes[recall_next_].start <= now - recall_origin_ + 1e-8)
+    start_note(recall_track_, r.clip.notes[recall_next_++], tps, r.clip, UINT64_MAX);
+}
+
 void Engine::render_block(float* out, int frames) {
   // Consume the old route first: a coalesced frame preceding a rerouting snapshot must not
   // migrate to the new physical destination. An as-yet-unknown key gets another read after adoption.
@@ -2130,6 +2261,8 @@ void Engine::render_block(float* out, int frames) {
     if (old && old->session.epoch) reconcile_session_snapshot(*s, !identify_mix);  // may release old column
     if (old) reconcile_performance_routes(*s, identify_mix ? &matches : nullptr);
     if (identify_mix) reconcile_mix_sources(*s, matches);
+    if (old && (old->tempo != s->tempo || old->bar_ticks != s->bar_ticks ||
+                old->session.epoch != s->session.epoch)) ++recall_generation_;
     // A tempo change takes effect from here: re-anchor the tick position.
     if (!snap_ || (tempo_override_ <= 0 && snap_->tempo != s->tempo)) {
       if (snap_) arp_reanchor_preview(tempo() * kTicksPerQuarter / (60.0 * kSampleRate));
@@ -2144,6 +2277,11 @@ void Engine::render_block(float* out, int frames) {
     adopt_inserts(old, *s, matches);  // last old-plan reads precede publishing it to outgoing_
     music_capture_->audio_scope(s->mix_project_generation, s->session.epoch);
     snap_ = s;
+    if (!same_mix_project(old, *s)) {
+      live_macro_ = {};
+      playing_action_ = {};
+      action_tail_ = false;
+    }
     macro_dsp_.adopt(old, *s);
     publish_performance_macro();
     // Sampler voices on a sample the new snapshot doesn't use stop here, so it can be freed.
@@ -2195,6 +2333,7 @@ void Engine::render_block(float* out, int frames) {
   bool playing = playing_.load();
   bool session = session_mode_.load();
   const double tps = tempo() * kTicksPerQuarter / (60.0 * kSampleRate);
+  update_recall(tps);
   const float glide_step = 1.0f - std::exp(-float(kSubBlock) / (kGlideSeconds * kSampleRate));
   float bus_chorus[2 * kSubBlock], bus_delay[2 * kSubBlock], bus_reverb[2 * kSubBlock];
   // The tape's own scratch: one track's output, and the Music bus mixed with the device input.
@@ -2235,6 +2374,7 @@ void Engine::render_block(float* out, int frames) {
       grid_phase_ = transport_phase(clock_, tps);
       if (fill_request_.token || fill_.mask) fill_edges(grid_phase_, tps);
     }
+    if (grid_start && recall_ticket_) schedule_recall(tps);
     if (playing && grid_start) {
       if (session) {
         session_grid(tps, grid_phase_);
@@ -2246,11 +2386,15 @@ void Engine::render_block(float* out, int frames) {
       if (fill_.mask) schedule_fill_notes(grid_phase_, tps);
       if (music_capture_->audio_loop_active()) loop_capture_clock(true, tps);
     }
+    if ((grid_start || first_block_ || session) && (!snap_->actions.empty() || action_tail_))
+      update_arrangement_action(playing && !session && !song_sequence_);
+    if (grid_start && take_->status.load(std::memory_order_relaxed) != SessionTake::Idle)
+      capture_session_take(playing, grid_phase_);
+    // Arm may arrive at a callback boundary inside the 12-frame scheduler grid. Observe
+    // that partial block too: waiting until grid_start can miss the entire next bar.
+    if (tape_open && playing && tape_.state() == TapeDeck::State::Armed)
+      tape_.audio_clock(clock_, transport_phase(clock_, tps), tps, n, true);
     if (playing && grid_start) {
-      // Follow the absolute, unwrapped song phase used by Session quantization. Unlike elapsed
-      // time since Play, it respects a mid-bar locate and does not drift by repeated addition.
-      if (tape_open && grid_phase_ >= 0 && std::isfinite(grid_phase_) && std::isfinite(tps))
-        tape_.audio_clock(clock_, grid_phase_, tps, kSubBlock, true);
       // Notes for the whole grid block start at its first sample. Ticks come from the anchor
       // rather than being summed per block, so long playback doesn't drift.
       const uint64_t block_end = clock_ + kSubBlock;
@@ -2592,6 +2736,16 @@ void Engine::render_block(float* out, int frames) {
 
   position_.store(Tick(tick_));
   clock_frames_.store(clock_, std::memory_order_relaxed);
+  // An unwrapped transport coordinate survives Arrangement and Session wraps. While stopped
+  // measure the same engine's free-running frames at project tempo. No UI timer or fake run.
+  if (snap_->session.epoch) {
+    const uint64_t seq = recall_version_.load(std::memory_order_relaxed);
+    recall_version_.store(seq + 1);
+    recall_published_generation_.store(recall_generation_);
+    recall_playing_.store(playing);
+    recall_tick_.store(std::llround(playing ? transport_phase(clock_, tps) : double(clock_) * tps));
+    recall_version_.store(seq + 2);
+  }
   elapsed_ticks_.store(elapsed_, std::memory_order_relaxed);
   active_voices_.store(active * kSubBlock / std::max(1, frames));  // average over the callback
   for (size_t i = 0; i < voices_.size(); ++i) {

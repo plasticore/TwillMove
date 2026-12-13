@@ -261,6 +261,7 @@ std::vector<uint8_t> encode_wav_float(const float* stereo, int frames, int sampl
   auto u32 = [&](uint32_t v) { for (int i = 0; i < 4; ++i) out.push_back(uint8_t(v >> (8 * i))); };
   auto u16 = [&](uint16_t v) { out.push_back(uint8_t(v)); out.push_back(uint8_t(v >> 8)); };
   const uint32_t bytes = uint32_t(frames) * 8;
+  out.reserve(58 + bytes);  // keep stem export inside its preflight PCM + WAV budget
   out.insert(out.end(), {'R', 'I', 'F', 'F'});
   u32(4 + 26 + 12 + 8 + bytes);
   // WAVE_FORMAT_IEEE_FLOAT: an 18-byte fmt chunk and a fact chunk, as the format asks.

@@ -134,6 +134,13 @@ class TapeDeck {
   bool can_overdub() const noexcept {
     return state() == State::Playing && speed() == Speed::Normal && !reverse();
   }
+  // Read the acknowledgement before state: a just-accepted overdub may still
+  // present as Playing until the audio callback starts its copy.
+  bool take_in_progress() const noexcept {
+    if (action_pending()) return true;
+    const auto s = state();
+    return s == State::Armed || s == State::Recording || s == State::OverdubCopy || s == State::Overdub;
+  }
   // The tape frame being read, for the playhead.
   size_t playhead() const noexcept { return playhead_.load(std::memory_order_acquire); }
   bool live_active() const noexcept { return live_active_.load(std::memory_order_acquire); }
@@ -287,7 +294,7 @@ class TapeDeck {
     }
   }
 
-  // At a grid block's start: `elapsed` song ticks played since the transport started, `frame` the
+  // At each rendered segment's start: `elapsed` unwrapped song ticks, `frame` the
   // engine's 48 kHz clock there, `tps` its ticks per sample. An armed deck starts writing at the
   // first frame of the next bar head, however the callbacks are cut.
   void audio_clock(uint64_t frame, double elapsed, double tps, int sub_block, bool playing) noexcept {
