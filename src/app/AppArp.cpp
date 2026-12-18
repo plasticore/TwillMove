@@ -395,7 +395,7 @@ void App::open_arpeggiator() {
   }
   if (const auto error = arp_binding_error()) { clear_arp(); message(error, 4); return; }
   const auto id = arp_.clip;
-  open_inspector("Arpeggiator", {
+  std::vector<InspectorField> fields{
     {"Mode", [this] { return arp_mode_text(); }, [this](int d, bool) {
       auto s = arp_.settings; s.mode = cycle(s.mode, d); apply_arp_settings(s);
     }},
@@ -425,6 +425,15 @@ void App::open_arpeggiator() {
     }, nullptr, [this] { update_arp(); apply_arp_settings(arp_.saved, true); }},
     {"Save track defaults", [this] { return std::string(arp_.settings == arp_.saved ? "Already saved" : "Save preview"); },
                            nullptr, [this] { save_arp_defaults(); }},
-  }, "Track " + std::to_string(track_ + 1) + " / Clip #" + std::to_string(id));
+  };
+  for (auto& field : fields) {
+    if (field.label == "Arm one loop" || field.label == "Play pads" ||
+        field.label == "Commit to Clip" || field.label == "Discard take")
+      field.menu_group = "Take";
+    else if (field.label == "Use track defaults" || field.label == "Save track defaults")
+      field.menu_group = "Track";
+    else field.menu_group = "ARP";
+  }
+  open_inspector("Arpeggiator", std::move(fields), "Track " + std::to_string(track_ + 1) + " / Clip #" + std::to_string(id));
 }
 }  // namespace twill

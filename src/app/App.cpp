@@ -850,7 +850,7 @@ void App::open_controls(int page, int focus) {
   };
   static const Page pages[] = {
     {"Global", {
-      {"L2 / R2", "Previous / next page"},
+      {"L2 / R2", "Previous / next page or menu tab"},
       {"Sel + Left / Right", "Previous / next page"},
       {"Sel + X, or Menu", "Page settings"},
       {"Sel + B / A", "Undo / redo"},
@@ -884,7 +884,8 @@ void App::open_controls(int page, int focus) {
     {"Session", {
       {"D-pad", "Select cell / scene"},
       {"A", "Create clip or edit"},
-      {"X", "Cell menu / launch grid"},
+      {"X", "Cell menu"},
+      {"X > Launch & defaults", "Launch grid and new clip length", false},
       {"Y", "Preview first note (stopped)"},
       {"A + B", "Clear cell (stopped)"},
       {"L1 (tap)", "Queue clip / cancel cue"},
@@ -892,8 +893,8 @@ void App::open_controls(int page, int focus) {
       {"Start", "Launch scene"},
       {"R1 + Start", "Stop all"},
       {"R1 + L1", "Mute track next bar"},
-      {"X > Return track", "Arrangement next bar", false},
-      {"X > Collect Scene", "Save active rows", false},
+      {"X > Track tab", "Return to Arrangement next bar", false},
+      {"X > Scenes tab", "Collect Scene / save active rows", false},
       {"L1 + Y", "Play pads"},
       {"R2 + Y", "PERF MACRO"},
     }, true},
@@ -911,7 +912,7 @@ void App::open_controls(int page, int focus) {
       {"A", "Run action / browse"},
       {"B", "Reset selected value"},
       {"Y", "Preview (stopped)"},
-      {"X", "Track settings"},
+      {"X", "Sound actions"},
       {"File browser", "", false},
       {"R1 + Up / Down", "Jump 10 entries"},
       {"Left / Right", "First / last sample"},
@@ -2024,7 +2025,11 @@ bool App::finish_name_edit(bool accept) {
   name_edit_ = draft_copy_name_ = false;
   name_portable_ = name_portable_export_ = false;
   song_name_entry_ = -1;
-  if (track && !name_sound_) arrangement_->open_track_settings(name_track_, 0);  // back to the Name row
+  if (track && !name_sound_) {
+    arrangement_->open_track_settings(name_track_, 0);  // back to the Name row
+    set_inspector_back(std::move(track_name_back_));
+  }
+  track_name_back_ = {};
   name_sound_ = false;
   return true;
 }
@@ -2059,6 +2064,7 @@ void App::step_track_name(int track, int step) {
 
 void App::edit_track_name(int track) {
   if (track < 0 || track >= int(project_.tracks.size())) return;
+  track_name_back_ = std::move(inspector_back_);
   close_inspector();
   name_edit_ = true;
   name_sound_ = false;
@@ -2344,20 +2350,92 @@ void App::open_inspector(std::string title, std::vector<InspectorField> fields, 
   inspector_title_ = std::move(title);
   inspector_note_ = std::move(note);
   inspector_fields_ = std::move(fields);
+  inspector_tabs_.clear();
+  inspector_tab_rects_.clear();
+  inspector_tab_ = 0;
+  inspector_back_ = {};
+  inspector_list_ = {};
+  panel_drag_ = PanelDrag::Off;
+  panel_drag_row_ = -1;
+  panel_drag_acc_ = 0;
+  press_was_selected_ = false;
+  // Only real menu entries count toward the limit. Read-only document/preset browsers
+  // have no groups and keep their normal scrolling behavior however long their lists get.
+  const auto count = std::count_if(inspector_fields_.begin(), inspector_fields_.end(),
+      [](const InspectorField& field) { return !field.heading; });
+  const bool groups = std::any_of(inspector_fields_.begin(), inspector_fields_.end(),
+      [](const InspectorField& field) { return field.heading || !field.menu_group.empty(); });
+  const bool menu = std::any_of(inspector_fields_.begin(), inspector_fields_.end(),
+      [](const InspectorField& field) { return field.adjust || field.press; });
+  if (count > 10 && groups && menu) {
+    std::string group = "General";
+    for (int i = 0; i < int(inspector_fields_.size()); ++i) {
+      const auto& field = inspector_fields_[size_t(i)];
+      if (field.heading) { group = field.label; continue; }
+      const std::string& label = field.menu_group.empty() ? group : field.menu_group;
+      auto tab = std::find_if(inspector_tabs_.begin(), inspector_tabs_.end(),
+          [&label](const InspectorTab& item) { return item.label == label; });
+      if (tab == inspector_tabs_.end()) inspector_tabs_.push_back({label, {i}, i, 0});
+      else tab->rows.push_back(i);
+    }
+    if (inspector_tabs_.size() <= 1) inspector_tabs_.clear();
+  }
   pad_adjust_ = {};
   drag_adjust_token_ = 0;
   inspector_live_ = false;
   inspector_sel_ = 0;
   inspector_scroll_ = 0;
   controls_back_row_ = -1;
-  while (inspector_sel_ + 1 < int(inspector_fields_.size()) && inspector_fields_[size_t(inspector_sel_)].heading)
+  if (!inspector_tabs_.empty()) inspector_sel_ = inspector_tabs_.front().selected;
+  else while (inspector_sel_ + 1 < int(inspector_fields_.size()) && inspector_fields_[size_t(inspector_sel_)].heading)
     ++inspector_sel_;
+  invalidate_all();
+}
+
+int App::inspector_page_size() const {
+  return inspector_tabs_.empty() ? int(inspector_fields_.size()) : int(inspector_tabs_[size_t(inspector_tab_)].rows.size());
+}
+
+int App::inspector_page_row(int row) const {
+  return inspector_tabs_.empty() ? row : inspector_tabs_[size_t(inspector_tab_)].rows[size_t(row)];
+}
+
+int App::inspector_local_row(int row) const {
+  if (inspector_tabs_.empty()) return row;
+  const auto& rows = inspector_tabs_[size_t(inspector_tab_)].rows;
+  auto it = std::find(rows.begin(), rows.end(), row);
+  return it == rows.end() ? -1 : int(it - rows.begin());
+}
+
+void App::switch_inspector_tab(int next) {
+  if (next == inspector_tab_ || next < 0 || next >= inspector_tab_count()) return;
+  auto& old = inspector_tabs_[size_t(inspector_tab_)];
+  old.selected = inspector_sel_;
+  old.scroll = inspector_scroll_;
+  inspector_tab_ = next;
+  inspector_sel_ = inspector_tabs_[size_t(next)].selected;
+  inspector_scroll_ = inspector_tabs_[size_t(next)].scroll;
+  pad_adjust_ = {};
+  drag_adjust_token_ = 0;
+  panel_drag_ = PanelDrag::Off;
+  panel_drag_row_ = -1;
+  panel_drag_acc_ = 0;
+  press_was_selected_ = false;
+  inspector_list_ = {};
   invalidate_all();
 }
 
 void App::select_inspector_row(int row) {
   if (inspector_fields_.empty()) return;
-  inspector_sel_ = std::max(0, std::min(row, int(inspector_fields_.size()) - 1));
+  row = std::max(0, std::min(row, int(inspector_fields_.size()) - 1));
+  for (int i = 0; i < inspector_tab_count(); ++i) {
+    const auto& rows = inspector_tabs_[size_t(i)].rows;
+    if (std::find(rows.begin(), rows.end(), row) != rows.end()) {
+      switch_inspector_tab(i);
+      break;
+    }
+  }
+  if (inspector_tabs_.empty() || inspector_local_row(row) >= 0) inspector_sel_ = row;
   invalidate_all();  // the panel's own drawing scrolls the row into view
 }
 
@@ -2375,6 +2453,10 @@ void App::close_inspector() {
   drag_adjust_token_ = 0;
   if (inspector_fields_.empty()) return;
   inspector_fields_.clear();
+  inspector_tabs_.clear();
+  inspector_tab_rects_.clear();
+  inspector_tab_ = 0;
+  inspector_back_ = {};
   input_.consume_held();
   invalidate_all();
 }
@@ -2407,7 +2489,11 @@ void App::handle_inspector() {
     return;
   }
   if (in.pressed(kX) || in.pressed(kB)) {
-    if (!in.pressed(kX) && view_ == View::Mixer && mixer_->insert_open()) mixer_->back_from_insert(session_locked());
+    if (!in.pressed(kX) && inspector_back_) {
+      auto back = std::move(inspector_back_);
+      back();
+      input_.consume_held();
+    } else if (!in.pressed(kX) && view_ == View::Mixer && mixer_->insert_open()) mixer_->back_from_insert(session_locked());
     else close_inspector();
     return;
   }
@@ -2428,9 +2514,11 @@ void App::handle_inspector() {
 void App::step_inspector(int dir) {
   pad_adjust_ = {};
   // Headings are passed over (a panel of nothing but headings would stop after one lap).
-  const int n = int(inspector_fields_.size());
+  const int n = inspector_page_size();
+  int local = inspector_local_row(inspector_sel_);
   for (int i = 0; i < n; ++i) {
-    inspector_sel_ = (inspector_sel_ + dir + n) % n;
+    local = (local + dir + n) % n;
+    inspector_sel_ = inspector_page_row(local);
     if (!inspector_fields_[size_t(inspector_sel_)].heading) break;
   }
   invalidate_all();
@@ -2496,6 +2584,18 @@ void App::handle_global() {
     return;
   }
   // L2 / R2: the previous / next view, in one press (Select + Left / Right does the same).
+  if (inspector_tab_count() > 1 && !name_edit_ && !notice_open() &&
+      !in.held(kSelect) && !in.held(kMenu) && in.pressed(kL2 | kR2)) {
+    if (in.raw() == kL2 || in.raw() == kR2) {
+      const int n = inspector_tab_count();
+      switch_inspector_tab((inspector_tab_ + (in.pressed(kR2) ? 1 : -1) + n) % n);
+    }
+    // The active menu consumes the shoulder edge, even if it is part of a chord.
+    // A modified shoulder must not retarget the view or act through its modal rows.
+    session_launch_press_ = {};
+    input_.consume_held();
+    return;
+  }
   const bool live_now = view_ == View::Session && !song_open_ && in.held(kR) && in.pressed(kR2) && !in.pressed(kL2);
   if (!name_edit_ && !live_now && (in.pressed(kL2) || in.pressed(kR2))) {
     if (session_roll() && in.pressed(kL2) && !in.pressed(kR2)) {
@@ -3474,7 +3574,8 @@ void App::draw_hint_bar(Canvas& c) {
     if (adjusts) hints.push_back({"Left/Right", "change"});
     if (presses) hints.push_back({"A", "do"});
     if (adjusts) hints.push_back({"R+", "bigger steps"});
-    hints.push_back({"X/B", "close"});
+    if (inspector_tab_count() > 1) hints.push_back({"L2/R2", "menu tabs"});
+    hints.push_back(inspector_back_ ? Hint{"B", "back"} : Hint{"X/B", "close"});
   } else if (view_ == View::Session && fill_edit_) {
     hints = {{"A", "new/edit"}, {"X", "arm/length"}, {"B", "Session"}};
   } else if (view_ == View::Session && song_open_) {
@@ -3603,16 +3704,33 @@ void App::draw_inspector(Canvas& c) {
 
   // Rows that don't fit scroll, keeping the selection in view. The last row shown may be cut off
   // at the bottom, which hints at more; arrows beside the title say which way there's more.
-  const int n = int(inspector_fields_.size());
+  if (!inspector_tabs_.empty()) {
+    inspector_tab_rects_.clear();
+    const int left = r.x + int(u(5)), width = r.w - int(u(10));
+    const int h = std::max(1, int(u(kPanelRowH)));
+    const int n = inspector_tab_count();
+    for (int i = 0; i < n; ++i) {
+      const Rect tab{left + width * i / n, y, width * (i + 1) / n - width * i / n - 1, h};
+      inspector_tab_rects_.push_back(tab);
+      const bool active = i == inspector_tab_;
+      if (active) c.fill(tab, theme_.chip_active);
+      const auto label = fit_text(key_f, inspector_tabs_[size_t(i)].label, tab.w - u(6));
+      c.text(key_f, tab.x + (tab.w - key_f.measure(label.c_str())) / 2, key_f.baseline_in(y, h),
+             label.c_str(), active ? theme_.chip_active_text : theme_.text_secondary);
+    }
+    y += h + int(u(3));
+  }
+  const int n = inspector_page_size();
   const Rect list{r.x, y, r.w, r.bottom() - int(u(4)) - y};
   inspector_list_ = list;
   inspector_row_h_ = std::max(1, row_h);
   const int visible = std::max(1, list.h / row_h);
   // A heading just above the selection comes into view with it.
-  int top = inspector_sel_;
-  if (top > 0 && inspector_fields_[size_t(top - 1)].heading) --top;
+  const int selected = std::max(0, inspector_local_row(inspector_sel_));
+  int top = selected;
+  if (top > 0 && inspector_fields_[size_t(inspector_page_row(top - 1))].heading) --top;
   if (top < inspector_scroll_) inspector_scroll_ = top;
-  if (inspector_sel_ >= inspector_scroll_ + visible) inspector_scroll_ = inspector_sel_ - visible + 1;
+  if (selected >= inspector_scroll_ + visible) inspector_scroll_ = selected - visible + 1;
   inspector_scroll_ = std::max(0, std::min(inspector_scroll_, n - visible));
   const bool more_above = inspector_scroll_ > 0, more_below = inspector_scroll_ + visible < n;
   const int ah = int(u(5));  // arrow height
@@ -3629,8 +3747,8 @@ void App::draw_inspector(Canvas& c) {
   const Rect saved = c.clip();
   c.set_clip(saved.intersect(list));
   for (int i = inspector_scroll_; i < n && y < list.bottom(); ++i) {
-    const InspectorField& field = inspector_fields_[size_t(i)];
-    const bool sel = i == inspector_sel_;
+    const InspectorField& field = inspector_fields_[size_t(inspector_page_row(i))];
+    const bool sel = i == selected;
     if (field.heading) {
       // A section title: bold spaced capitals with a rule running on to the right.
       const int base = value_f.baseline_in(y, row_h) + int(u(2));

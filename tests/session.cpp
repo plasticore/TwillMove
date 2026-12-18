@@ -842,7 +842,11 @@ void ui_launch_quantization() {
       tap(kX);
       for (int i = 0; app.inspector_open() && i < int(app.inspector_fields().size()); ++i) {
         const auto& field = app.inspector_fields()[size_t(app.inspector_selection())];
-        if (field.label == "Launch quantization") return &field;
+        if (field.label == "Launch & defaults") {
+          tap(kA);
+          CHECK(app.inspector_title() == "Launch & defaults");
+          return &app.inspector_fields().front();
+        }
         tap(kDown);
       }
       CHECK(false);  // the real Session menu must contain the preference while stopped and playing
@@ -856,6 +860,8 @@ void ui_launch_quantization() {
     tap(kRight);
     if (app.inspector_open()) CHECK(app.inspector_fields()[size_t(app.inspector_selection())].value() == "4 bars");
     tap(kB);
+    CHECK(app.inspector_fields()[size_t(app.inspector_selection())].label == "Launch & defaults");
+    tap(kB);
 
     frame(kL);
     const int start = ((samples + 11) / 12) * 12;
@@ -868,6 +874,8 @@ void ui_launch_quantization() {
     if (const auto* field = select_quantization()) CHECK(field->value() == "4 bars");
     tap(kLeft);  // next cues use two bars, the already armed cue must stay on its 4-bar sample
     if (app.inspector_open()) CHECK(app.inspector_fields()[size_t(app.inspector_selection())].value() == "2 bars");
+    tap(kB);
+    CHECK(app.inspector_open());
     tap(kB);
 
     const int bar = 96000;  // default 4/4, 120 BPM
@@ -1838,11 +1846,17 @@ void ui_create_session_clip_lengths() {
   std::array<ClipId,5> created{};
   for (size_t i = 0; i < bars.size(); ++i) {
     ui.tap(kX);
+    CHECK(ui.menu_row("Launch & defaults") >= 0);
+    ui.tap(kA);
+    CHECK(app.inspector_title() == "Launch & defaults" && app.inspector_tab_count() == 0);
     CHECK(ui.menu_row("New clip length") >= 0);
     if (i) ui.tap(kRight);
     CHECK(ui.menu_value("New clip length") == std::to_string(bars[i]) + (i ? " bars" : " bar"));
     if (i == 0 && ui.menu_row("Launch quantization") >= 0) ui.tap(kRight);
     ui.tap(kB);
+    CHECK(app.inspector_fields()[size_t(app.inspector_selection())].label == "Launch & defaults");
+    ui.tap(kB);
+    ui.focused(int(i), 0);
     CHECK(app.setting("session.launch_bars") == "2");
     const auto n = app.project().clips.size();
     ui.tap(kA);  // exactly one new Clip, on the same cell, no X menu necessary

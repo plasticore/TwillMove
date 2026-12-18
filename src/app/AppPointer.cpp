@@ -78,12 +78,14 @@ bool App::pointer_top_bar(const Gesture& g) {
 int App::inspector_row_at(int x, int y) const {
   if (!inspector_open() || !inspector_list_.contains(x, y)) return -1;
   const int row = inspector_scroll_ + (y - inspector_list_.y) / inspector_row_h_;
-  return row < int(inspector_fields_.size()) ? row : -1;
+  return row < inspector_page_size() ? inspector_page_row(row) : -1;
 }
 
 Rect App::inspector_row_rect(int row) const {
-  if (!inspector_open() || row < inspector_scroll_ || row >= int(inspector_fields_.size())) return Rect{};
-  const int y = inspector_list_.y + (row - inspector_scroll_) * inspector_row_h_;
+  if (!inspector_open() || row < 0 || row >= int(inspector_fields_.size())) return Rect{};
+  const int local = inspector_local_row(row);
+  if (local < inspector_scroll_) return Rect{};
+  const int y = inspector_list_.y + (local - inspector_scroll_) * inspector_row_h_;
   return Rect{inspector_list_.x, y, inspector_list_.w, inspector_row_h_}.intersect(inspector_list_);
 }
 
@@ -97,6 +99,12 @@ void App::pointer_inspector(const Gesture& g) {
         tap_acted_ = false;
         close_inspector();
         return;
+      }
+      for (int i = 0; i < int(inspector_tab_rects_.size()); ++i) {
+        if (inspector_tab_rects_[size_t(i)].contains(g.x, g.y)) {
+          switch_inspector_tab(i);
+          return;
+        }
       }
       const int row = inspector_row_at(g.x, g.y);
       if (row < 0 || inspector_fields_[size_t(row)].heading) return;
@@ -145,7 +153,7 @@ void App::pointer_inspector(const Gesture& g) {
     case Gesture::DragStart:
       // What a drag does is settled by its first move: across a row that changes, its value; up
       // and down, through the rows.
-      panel_drag_ = inspector_rect_.contains(g.start_x, g.start_y) ? PanelDrag::None : PanelDrag::Off;
+      panel_drag_ = !inspector_list_.empty() && inspector_rect_.contains(g.start_x, g.start_y) ? PanelDrag::None : PanelDrag::Off;
       panel_drag_row_ = inspector_row_at(g.start_x, g.start_y);
       panel_drag_acc_ = 0;
       drag_adjust_token_ = 0;
@@ -155,7 +163,7 @@ void App::pointer_inspector(const Gesture& g) {
       if (g.kind == Gesture::Drag && panel_drag_ == PanelDrag::None) {
         const int row = panel_drag_row_;
         const bool across = std::abs(g.x - g.start_x) > std::abs(g.y - g.start_y);
-        if (across && row >= 0 && row < int(inspector_fields_.size()) &&
+        if (across && row >= 0 && row < int(inspector_fields_.size()) && inspector_local_row(row) >= 0 &&
             !inspector_fields_[size_t(row)].heading && inspector_fields_[size_t(row)].adjust) {
           panel_drag_ = PanelDrag::Adjust;
           inspector_sel_ = row;
@@ -176,7 +184,8 @@ void App::pointer_inspector(const Gesture& g) {
           const int dir = panel_drag_acc_ > 0 ? 1 : -1;
           panel_drag_acc_ -= float(dir) * step;
           // The panel may have been replaced by the last step: only the row it started on.
-          if (!inspector_open() || !adjust_inspector(inspector_sel_, dir, false, AdjustSource::Drag)) return;
+          if (!inspector_open() || panel_drag_ != PanelDrag::Adjust || panel_drag_row_ != inspector_sel_ ||
+              inspector_local_row(panel_drag_row_) < 0 || !adjust_inspector(panel_drag_row_, dir, false, AdjustSource::Drag)) return;
         }
         return;
       }

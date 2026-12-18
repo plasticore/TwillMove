@@ -93,8 +93,9 @@ void ArrangementView::clamp_scroll(const Layout& l) {
   if (t >= top_track_ + visible_tracks) top_track_ = t - visible_tracks + 1;
 }
 
-void ArrangementView::open_track_settings(int track, int select_row) {
+void ArrangementView::open_track_settings(int track, int select_row, bool keep_back) {
   App& app = app_;
+  auto back = keep_back ? app.inspector_back_action() : std::function<void()>{};
   std::vector<InspectorField> fields;
   const InstrumentType instrument = app.project().tracks[size_t(track)].instrument;
   // Name: Left/Right step through part names, A spells one out.
@@ -105,7 +106,7 @@ void ArrangementView::open_track_settings(int track, int select_row) {
                     [this, &app, track, instrument](int step, bool) {
                       app.step_sound(track, step);
                       // Past the synth engines to the sampler (or back): its settings differ.
-                      if (app.project().tracks[size_t(track)].instrument != instrument) open_track_settings(track, 1);
+                      if (app.project().tracks[size_t(track)].instrument != instrument) open_track_settings(track, 1, true);
                     }});
   if (instrument != InstrumentType::Macro)
     fields.push_back({"Sound settings", [] { return std::string("press A"); }, nullptr, [&app] {
@@ -132,6 +133,8 @@ void ArrangementView::open_track_settings(int track, int select_row) {
                         app.history().set_track_param(track, id, v);
                       }});
   }
+  for (auto& f : fields)
+    f.menu_group = f.label == "Name" || f.label == "Engine" || f.label == "Sound settings" ? "Track" : "Synth";
   auto flags = [&app, track](bool mute, bool solo, int voices) {
     app.history().set_track_flags(track, mute, solo, voices);
   };
@@ -180,6 +183,7 @@ void ArrangementView::open_track_settings(int track, int select_row) {
                       const Track& t = app.project().tracks[size_t(track)];
                       flags(t.mute, !t.solo, t.voices);
                     }});
+  for (auto& f : fields) if (f.menu_group.empty()) f.menu_group = "Mixer";
   // Where the track sits. Left/Right moves it one place, R + Left/Right to the top or the end.
   // The panel reopens for the track at its new place, on this row.
   const int position_row = int(fields.size());
@@ -197,7 +201,7 @@ void ArrangementView::open_track_settings(int track, int select_row) {
                       }
                       app.history().move_track(track, to);
                       app.set_track(to);
-                      open_track_settings(to, position_row);  // last: this replaces the field
+                      open_track_settings(to, position_row, true);  // last: this replaces the field
                     }});
   fields.push_back({"Clear track", [] { return std::string("press A"); }, nullptr,
                     [this, &app, track] {
@@ -208,11 +212,13 @@ void ArrangementView::open_track_settings(int track, int select_row) {
                       }
                       const int row = app.inspector_selection();
                       app.history().clear_track(track);
-                      open_track_settings(track, row);  // new name and sound; last, as above
+                      open_track_settings(track, row, true);  // new name and sound; last, as above
                     }});
   // The way up to the main menu (Menu and Select + X open this panel in the sound view).
   fields.push_back({"Main menu", [] { return std::string("press A"); }, nullptr, [&app] { app.open_main_menu(); }});
+  for (auto& f : fields) if (f.menu_group.empty()) f.menu_group = "Track";
   app.open_inspector(app.project().tracks[size_t(track)].name, std::move(fields));
+  app.set_inspector_back(std::move(back));
   if (select_row > 0) app.select_inspector_row(select_row);
 }
 
@@ -1091,6 +1097,8 @@ void ArrangementView::open_clip_menu(int track, Tick start) {
                       app.close_inspector();
                       if (i >= 0) remove(track, i);
                     }});
+  fields.push_back({"Main menu", [] { return std::string("Project / settings"); }, nullptr,
+                    [&app] { app.open_main_menu(); }});
   const Clip* clip = app.project().find_clip(app.project().tracks[size_t(track)].arrangement[size_t(pi)].clip_id);
   app.open_inspector(clip && !clip->name.empty() ? clip->name : std::string("Clip"), std::move(fields));
 }

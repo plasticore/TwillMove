@@ -103,6 +103,7 @@ void MixerView::open_effects() {
   if (target.bus == InsertBus::Master)
     fields.push_back({"Capture music", [] { return std::string("pre-master"); }, nullptr, [&app] { app.open_music_capture(); }});
   fields.push_back({"Group routing", [] { return std::string("open"); }, nullptr, [this] { open_routing(); }});
+  for (auto& f : fields) f.menu_group = "Routing";
   for (const ParamInfo& info : effect_params()) {
     const ParamId id = info.id;
     fields.push_back({info.name, [&app, id] { return format_param(id, app.project().mix.get(id)); },
@@ -113,8 +114,15 @@ void MixerView::open_effects() {
                                                                        : span * (coarse ? 0.1f : 0.02f);
                         app.history().set_project_param(id, app.project().mix.get(id) + step * delta);
                       }});
+    fields.back().menu_group = id == kParamReverbSize || id == kParamReverbTone || id == kParamReverbLofi ||
+                               id == kParamDelayTime || id == kParamDelayFeedback || id == kParamDelayWidth ||
+                               id == kParamChorusRate || id == kParamChorusDepth ? "Sends FX" : "Output";
   }
-  app.add_output_boost_field(fields);  // the device's, not the song's: beside the limiter it drives
+  app.add_output_boost_field(fields);  // direct output shortcut; project settings expose the same control
+  fields.back().menu_group = "Output";
+  fields.push_back({"Main menu", [] { return std::string("Project / settings"); }, nullptr,
+                   [&app] { app.open_main_menu(); }});
+  fields.back().menu_group = "Routing"; // same near-top tab as insert controls and routing
   app.open_inspector("Effects", std::move(fields));
 }
 
@@ -395,6 +403,8 @@ void MixerView::open_insert(InsertTarget target, int keep_row) {
     }, nullptr});
   }
   fields.push_back({"Song format", [this] { return mix_song_format(app_.project()); }, nullptr});
+  fields.push_back({"Main menu", [] { return std::string("Project / settings"); }, nullptr,
+                    [this] { app_.open_main_menu(); }});
   app_.open_inspector(kInsertTitle, std::move(fields));
   app_.select_inspector_row(keep_row);
   mix_redraw_us_ = app_.platform().micros();

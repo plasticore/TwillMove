@@ -652,10 +652,35 @@ void App::open_session_cell_menu() {
         set_new_clip_bars(*this, std::clamp(new_clip_bars_index(*this) + step, 0, int(kNewClipBars.size()) - 1));
       },
       [this] { set_new_clip_bars(*this, (new_clip_bars_index(*this) + 1) % int(kNewClipBars.size())); }};
+  const InspectorField defaults{"Launch & defaults", [this, clip_length] {
+      return std::string(launch_quantization_text(*this)) + " / " + clip_length.value();
+    }, nullptr, [this, quantization, clip_length] {
+      open_inspector("Launch & defaults", {quantization, clip_length},
+                     "Clip length and launch grid are independent.");
+      session_route_panel_ = true;  // neither preference writes Session cells
+      set_inspector_back([this] {
+        open_session_cell_menu();
+        for (int i = 0; i < int(inspector_fields_.size()); ++i)
+          if (inspector_fields_[size_t(i)].label == "Launch & defaults") { select_inspector_row(i); break; }
+      });
+    }};
+  const InspectorField project_item{"Main menu", [] { return std::string("Project / settings"); }, nullptr,
+                                     [this] { open_main_menu(); }};
+  auto organize = [](std::vector<InspectorField>& fields) {
+    for (auto& f : fields) {
+      const auto& n = f.label;
+      if (n == "Edit track sound" || n == "Return track to Arrangement" || n == "Mute track (STOP)")
+        f.menu_group = "Track";
+      else if (n == "Export" || n == "Main menu") f.menu_group = "Project";
+      else if (n == "Song" || n == "Collect Scene" || n == "Edit Fill Scenes" || n == "Record Arrangement")
+        f.menu_group = "Scenes";
+      else f.menu_group = "Cell";  // includes performance shortcut on the selected cell
+    }
+  };
   const InspectorField fill_item{"Edit Fill Scenes", [] { return std::string("8 x 3"); }, nullptr,
                                   [this] { open_fill_scenes(); }};
   if (song_busy() || !slot) {
-    std::vector<InspectorField> items{quantization, clip_length, song_item, take_field()};
+    std::vector<InspectorField> items{defaults, song_item, take_field(), project_item};
     if (!engine_->playing() && !session_locked() && !song_busy()) items.push_back(fill_item);
     open_inspector("Session", std::move(items), "The launch grid and new clip length are independent.");
     session_route_panel_ = true;
@@ -688,19 +713,21 @@ void App::open_session_cell_menu() {
       items.push_back({"Duplicate to empty slot", [] { return std::string("Independent"); }, nullptr,
                        [this, key] { choose_session_variant(key); }});
     }
+    if (items.empty()) items.push_back(defaults);
     items.push_back({"Return track to Arrangement", [] { return std::string(); }, nullptr, back_to_arrangement});
     items.push_back({"Mute track (STOP)", [] { return std::string(); }, nullptr, [this, key] {
       if (focus_session_slot(key) && send_session(Engine::SessionAction::StopTrack)) close_inspector();
     }});
     add_session_output_fields(items, key);
     items.push_back(take_field());
-    items.push_back(quantization);
-    items.push_back(clip_length);
+    if (slot->clip && !slot->stop) items.push_back(defaults);
+    items.push_back(project_item);
     items.push_back(song_item);
     if (playing && engine_->session_mode())
       items.push_back({"Collect Scene", [] { return std::string("Playing cells"); }, nullptr,
                        [this] { collect_scene_menu(); }});
     add_keyboard();  // X, Up, A still wraps directly to the pads.
+    organize(items);
     open_inspector("Track " + std::to_string(session_column_ + 1) + " routing", std::move(items),
                    "Clips/scenes use the grid. Track STOP/return: next bar.");
     session_route_panel_ = true;
@@ -709,16 +736,26 @@ void App::open_session_cell_menu() {
   if (slot->clip) {
     items.push_back({"Edit clip", [] { return std::string("Piano Roll"); }, nullptr,
                      [this, key] { if (edit_session_cell_allowed()) open_session_editor(key); }});
+    items.push_back({"Copy clip", [] { return std::string("Clipboard"); }, nullptr, [this, key] {
+      if (!focus_session_slot(key)) return;
+      copy_clip(selected_clip_target(), true);
+      close_inspector();
+    }});
     items.push_back({"Duplicate", [] { return std::string("Next empty scene"); }, nullptr,
                      [this, key] { duplicate_session_clip(key, false); }});
     items.push_back({"Make independent", [] { return std::string("This cell"); }, nullptr,
                      [this, key] { duplicate_session_clip(key, true); }});
     add_bounce_field(items, slot->clip, session_grid_.track_index(project_, session_column_), key);
   } else {
-    items.push_back({"New clip", clip_length.value, nullptr, [this, key] {
+    items.push_back({slot->stop ? "Replace STOP with clip" : "New clip", clip_length.value, nullptr, [this, key] {
       if (!edit_session_cell_allowed()) return;
       if (history_.create_session_clip(key, new_session_clip_length())) open_session_editor(key);
       else message("Could not create the Session clip", 3);
+    }});
+  }
+  if (slot->clip) {
+    items.push_back({"Remove reference", [] { return std::string("Keep clip"); }, nullptr, [this, key] {
+      if (edit_session_cell_allowed() && history_.set_session_slot(key, {})) close_inspector();
     }});
   }
   items.push_back({"Reference existing clip", [] { return std::string("Shared"); }, nullptr,
@@ -727,18 +764,13 @@ void App::open_session_cell_menu() {
                    [this, key, stop = slot->stop] {
                      if (edit_session_cell_allowed() && history_.set_session_slot(key, {0, !stop})) close_inspector();
                    }});
-  if (slot->clip) {
-    items.push_back({"Remove reference", [] { return std::string("Keep clip"); }, nullptr, [this, key] {
-      if (edit_session_cell_allowed() && history_.set_session_slot(key, {})) close_inspector();
-    }});
-  }
   if (arp_.key.epoch && (arp_.listening || arp_.take))
     items.push_back({"Return to ARP clip", [this] { return arp_take_text(); }, nullptr,
                      [this] { return_to_arp_clip(); }});
   add_session_output_fields(items, key);
   items.push_back(take_field());
-  items.push_back(quantization);
-  items.push_back(clip_length);
+  items.insert(items.begin() + std::min<size_t>(items.size(), slot->clip ? 3 : 1), defaults);
+  items.push_back(project_item);
   items.push_back(song_item);
   items.push_back(fill_item);
   add_keyboard();  // last while on clean Arrangement routes
@@ -751,7 +783,8 @@ void App::open_session_cell_menu() {
                          show(View::Arrangement);
                      }});
   }
-  open_inspector("Session cell", std::move(items), "Stopped mid-grid: clock starts; launch waits for the next edge.");
+  organize(items);
+  open_inspector("Session cell", std::move(items));
 }
 
 void App::update_session_notice() {

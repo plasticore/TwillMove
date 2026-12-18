@@ -526,6 +526,12 @@ void PianoRollView::open_settings() {
                       }});
     char title[32];
     std::snprintf(title, sizeof title, ids.size() == 1 ? "1 note" : "%zu notes", ids.size());
+    for (auto& field : fields) {
+      if (field.label.rfind("Lock: ", 0) == 0 || field.label == "Clear locks") field.menu_group = "P-Locks";
+      else if (field.label == "Start" || field.label == "Length" || field.label == "Snap to grid")
+        field.menu_group = "Timing";
+      else field.menu_group = "Notes";
+    }
     app.open_inspector(title, std::move(fields));
     if (live) app.set_session_edit_panel();
     return;
@@ -640,8 +646,15 @@ void PianoRollView::open_clip_settings() {
                       [&app] { app.return_fill_scenes(); }});
   else if (app.session_roll())
     fields.push_back({"Back to Session", [] { return std::string("press A"); }, nullptr, [&app] { app.show(App::View::Session); }});
-  else
-    fields.push_back({"Main menu", [] { return std::string("press A"); }, nullptr, [&app] { app.open_main_menu(); }});
+  if (!app.fill_roll())
+    fields.push_back({"Main menu", [] { return std::string("Project / settings"); }, nullptr, [&app] { app.open_main_menu(); }});
+  for (auto& field : fields) {
+    const auto& label = field.label;
+    if (label == "Lane" || label == "Remove automation lane") field.menu_group = "Automation";
+    else if (label == "Paste at cursor" || label == "Select all" || label == "Snap all notes to grid")
+      field.menu_group = "Notes";
+    else field.menu_group = "Clip";
+  }
   app.open_inspector(app.fill_roll() ? "Fill clip" : app.session_roll() ? "Session clip" : "Clip", std::move(fields));
   if (live) app.set_session_edit_panel();
 }
@@ -1176,6 +1189,11 @@ void PianoRollView::open_step_settings() {
   }, [this](int dir, bool) { cycle_step_hit(dir); }});
   step_pin_field(fields);
   fields.push_back({"Note tools", [] { return std::string("Open note panel"); }, nullptr, [this] { open_settings(); }});
+  for (auto& field : fields) {
+    if (field.label.rfind("P-Lock", 0) == 0) field.menu_group = "P-Locks";
+    else if (field.label == "Micro-timing" || field.label == "Gate / length") field.menu_group = "Timing";
+    else field.menu_group = "Step";
+  }
   app_.open_inspector("Step details", std::move(fields),  // the Pitch row stays live when transposing
                       app_.fill_roll() ? "P-Locks and automation are not available in Fill clips."
                            : live ? "Existing locks are read-only while playing."

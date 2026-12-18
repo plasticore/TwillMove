@@ -831,9 +831,8 @@ void InstrumentView::handle_input() {
     else app_.open_voice_macros();
     return;
   }
-  // X: the track's settings, as on its header in the arrangement.
   if (in.pressed(kX)) {
-    app_.open_track_settings(app_.track());
+    open_sound_actions();
     return;
   }
   if (in.pressed_or_repeat(kUp)) sel_ = (sel_ + n - 1) % n, changed = true;
@@ -850,6 +849,44 @@ void InstrumentView::handle_input() {
   if (in.pressed(kB) && list[size_t(sel_)].reset) list[size_t(sel_)].reset(), changed = true;
   if (in.pressed(kY)) app_.audition(app_.track(), audition_note());
   if (changed || in.pressed(~0u)) app_.invalidate(app_.content_rect());
+}
+
+void InstrumentView::open_sound_actions() {
+  const int track = app_.track();
+  const auto& t = app_.project().tracks[size_t(track)];
+  std::vector<InspectorField> fields;
+  if (has_sound_preset(t)) {
+    const bool kit = t.instrument == InstrumentType::Sampler && t.sampler.mode == SamplerMode::Kit;
+    fields.push_back({kit ? "Change kit" : "Change sound", [] { return std::string("Presets"); }, nullptr,
+      [this, track] { app_.open_sound_presets(track); }});
+    fields.push_back({"Audition", [] { return std::string("Sound browser"); },
+      nullptr, [this] { app_.open_collection_browser(); }});
+    fields.push_back({"Edit sound", [] { return std::string("Sound controls"); }, nullptr, [this] {
+      app_.close_inspector(); // Jump to the first editable sound parameter in the existing editor.
+      const auto list = rows();
+      for (int i = 3; i < int(list.size()); ++i) {
+        if (list[size_t(i)].adjust) { sel_ = i; app_.invalidate(app_.content_rect()); break; }
+      }
+    }});
+    fields.push_back({"Mod Matrix", [] { return std::string("Modulation"); }, nullptr, [this] {
+      app_.close_inspector();
+      open_matrix();
+    }});
+    fields.push_back({"Save preset", [] { return std::string("Current sound"); }, nullptr,
+      [this, track] { app_.save_sound_preset(track); }});
+  }
+  fields.push_back({"Track settings", [] { return std::string("Engine / mixer"); }, nullptr,
+    [this, track] {
+      app_.open_track_settings(track);
+      app_.set_inspector_back([this] {
+        open_sound_actions();
+        for (int i = 0; i < int(app_.inspector_fields().size()); ++i)
+          if (app_.inspector_fields()[size_t(i)].label == "Track settings") { app_.select_inspector_row(i); break; }
+      });
+    }});
+  fields.push_back({"Main menu", [] { return std::string("Project / settings"); }, nullptr,
+    [this] { app_.open_main_menu(); }});
+  app_.open_inspector("Sound actions", std::move(fields));
 }
 
 std::vector<Hint> InstrumentView::hints() const {
@@ -876,7 +913,7 @@ std::vector<Hint> InstrumentView::hints() const {
             {"R+Up/Down", "by 10"}};
   if (app_.input().held(kL)) return {{"L1+A", "Matrix"}, {"L1+X", "Sounds"}, {"L1+Y", "Sound macros"}};
   return {{"L1+X", "Sounds"}, {"L1+Y", "Macros"}, {"A", "browse"}, {"B", "reset"}, {"Y", "listen"},
-          {"X", "track"}};
+          {"X", "sound menu"}};
 }
 
 void InstrumentView::tick() {

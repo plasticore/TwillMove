@@ -50,6 +50,7 @@ struct InspectorField {
   std::function<void()> press = nullptr;               // A; null if A does nothing
   bool heading = false;  // a section title: drawn as one, and the selection passes over it
   bool buttons = false;  // the label is a button combination ("Sel + X"), drawn as keycaps
+  std::string menu_group{};  // semantic category; empty for content browsers and ungrouped panels
 };
 
 struct Hint {
@@ -232,6 +233,10 @@ class App {
   const std::string& inspector_title() const { return inspector_title_; }
   int inspector_scroll() const { return inspector_scroll_; }  // first row shown
   void close_inspector();
+  int inspector_tab_count() const { return int(inspector_tabs_.size()); }
+  int inspector_tab() const { return inspector_tab_; }
+  void set_inspector_back(std::function<void()> back) { inspector_back_ = std::move(back); }
+  std::function<void()> inspector_back_action() const { return inspector_back_; }
   int inspector_selection() const { return inspector_sel_; }
   const std::vector<InspectorField>& inspector_fields() const { return inspector_fields_; }
   void select_inspector_row(int row);  // scrolls it into view
@@ -1008,6 +1013,7 @@ class App {
   void load_sound_preset(int track, const Track& sound, const std::string& name);
   bool write_sound_preset(int track, const std::string& name);  // false: not saved (asked first)
   std::string name_draft_;
+  std::function<void()> track_name_back_;
   int name_cursor_ = 0;
   // Discard confirmations.
   std::string confirm_what_;
@@ -1016,6 +1022,19 @@ class App {
   // Inspector.
   std::string inspector_title_, inspector_note_;
   std::vector<InspectorField> inspector_fields_;
+  struct InspectorTab {
+    std::string label;
+    std::vector<int> rows;
+    int selected = 0, scroll = 0;
+  };
+  std::vector<InspectorTab> inspector_tabs_;
+  std::vector<Rect> inspector_tab_rects_;
+  int inspector_tab_ = 0;
+  std::function<void()> inspector_back_;
+  int inspector_page_size() const;
+  int inspector_page_row(int row) const;
+  int inspector_local_row(int row) const;
+  void switch_inspector_tab(int next);
   // Notes from a MIDI keyboard passed on to a MIDI Out track: where each one went, for its note off.
   int inspector_sel_ = 0;
   uint32_t voices_stolen_seen_ = 0;

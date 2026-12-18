@@ -40,7 +40,7 @@ class ArrangementView {
   void paste();  // the shared clip clipboard at the cursor
   std::optional<Placement> placement_at_cursor(int track) const;
   void open_main_menu();  // see App::kMainMenuTitle; call App::open_main_menu()
-  void open_track_settings(int track, int select_row = 1);  // opens on Engine (row 1), under Name
+  void open_track_settings(int track, int select_row = 1, bool keep_back = false);  // opens on Engine (row 1), under Name
 
   // A global chord used L or R (L/R + Start): releasing it then does nothing here.
 

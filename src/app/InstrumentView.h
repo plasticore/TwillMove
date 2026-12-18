@@ -76,6 +76,7 @@ class InstrumentView {
   uint64_t matrix_draw_time_ = 0;
   bool matrix_open() const;
   void open_matrix();
+  void open_sound_actions();
   void matrix_key(uint32_t key, bool fine);
   void draw_matrix(Canvas& c);
   struct Row {

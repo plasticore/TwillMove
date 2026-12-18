@@ -2496,11 +2496,17 @@ struct UiDriverFor {
   }
   // Moves the open panel's selection down to the row called `label`; false if there's none.
   bool go_to_row(const char* label) {
-    for (int i = 0; i < 64; ++i) {
-      const auto& f = app.inspector_fields();
-      const int sel = app.inspector_selection();
-      if (sel >= 0 && sel < int(f.size()) && f[size_t(sel)].label == label) return true;
-      tap(twill::kDown);
+    const int tabs = app.inspector_tab_count();
+    for (int tab = 0; tab < std::max(1, tabs); ++tab) {
+      if (!app.inspector_open()) return false;
+      const int start = app.inspector_selection();
+      do {
+        const auto& f = app.inspector_fields();
+        const int sel = app.inspector_selection();
+        if (sel >= 0 && sel < int(f.size()) && f[size_t(sel)].label == label) return true;
+        tap(twill::kDown);
+      } while (app.inspector_open() && app.inspector_selection() != start);
+      if (tab + 1 < tabs) tap(twill::kR2);
     }
     return false;
   }
@@ -2617,11 +2623,17 @@ struct BounceRig {
   void tap(uint32_t buttons) { step(buttons); step(0); }
   // Moves the open panel's selection to the row called `label`; false if there's none.
   bool go_to_row(const char* label) {
-    for (int i = 0; i < 64; ++i) {
-      const auto& f = app.inspector_fields();
-      const int sel = app.inspector_selection();
-      if (sel >= 0 && sel < int(f.size()) && f[size_t(sel)].label == label) return true;
-      tap(twill::kDown);
+    const int tabs = app.inspector_tab_count();
+    for (int tab = 0; tab < std::max(1, tabs); ++tab) {
+      if (!app.inspector_open()) return false;
+      const int start = app.inspector_selection();
+      do {
+        const auto& f = app.inspector_fields();
+        const int sel = app.inspector_selection();
+        if (sel >= 0 && sel < int(f.size()) && f[size_t(sel)].label == label) return true;
+        tap(twill::kDown);
+      } while (app.inspector_open() && app.inspector_selection() != start);
+      if (tab + 1 < tabs) tap(twill::kR2);
     }
     return false;
   }
@@ -6939,15 +6951,79 @@ void test_ui_recorder_speakers() {
 
 void test_ui_inspector_scrolls() {
   UiDriver ui;
-  ui.tap(twill::kLeft);  // Kick's header
-  ui.tap(twill::kX);     // its settings: more fields than fit at 1024 x 768
-  CHECK(ui.app.inspector_open());
+  std::vector<twill::InspectorField> fields;
+  for (int i = 0; i < 30; ++i)
+    fields.push_back({"Preset " + std::to_string(i), [] { return std::string("press A"); }, nullptr});
+  ui.app.open_inspector("Library", std::move(fields)); // long asset lists should not gain synthetic tabs
+  ui.step(0);
+  CHECK(ui.app.inspector_tab_count() == 0);
   CHECK(ui.app.inspector_scroll() == 0);
-  ui.tap(twill::kUp);    // Name, the first field
-  ui.tap(twill::kUp);    // wraps to the last field, which scrolls into view
+  ui.tap(twill::kUp);  // wraps to the last row, which scrolls into view
   CHECK(ui.app.inspector_scroll() > 0);
-  ui.tap(twill::kDown);  // back to the first
+  ui.tap(twill::kDown);
   CHECK(ui.app.inspector_scroll() == 0);
+}
+
+void test_ui_menu_tabs() {
+  using namespace twill;
+  UiDriver ui;
+  auto show = [&](int n) {
+    InspectorField heading{"Basics", nullptr, nullptr};
+    heading.heading = true;
+    std::vector<InspectorField> fields{heading};
+    for (int i = 0; i < n; ++i) {
+      fields.push_back({"Option " + std::to_string(i), [] { return std::string(""); }, [](int, bool) {}});
+      fields.back().menu_group = i < 6 ? "Clip" : "Track";
+    }
+    ui.app.open_inspector("Test menu", std::move(fields));
+    ui.step(0);
+  };
+  show(10);
+  CHECK(ui.app.inspector_tab_count() == 0);  // ten actual rows, not eleven with the heading
+  ui.tap(kB);
+  show(11);
+  CHECK(ui.app.inspector_tab_count() == 2 && ui.app.inspector_tab() == 0);
+  ui.tap(kDown);
+  CHECK(ui.app.inspector_selection() == 2);
+  ui.tap(kR2);
+  CHECK(ui.app.inspector_tab() == 1 && ui.app.view() == App::View::Arrangement);
+  CHECK(ui.app.inspector_selection() == 7 && ui.app.inspector_row_rect(2).w == 0);
+  ui.tap(kDown);
+  CHECK(ui.app.inspector_selection() == 8);
+  ui.tap(kL2);
+  CHECK(ui.app.inspector_tab() == 0 && ui.app.inspector_selection() == 2);
+  ui.tap(kR2);
+  CHECK(ui.app.inspector_selection() == 8);
+  ui.tap(kB);
+  ui.tap(kR2);
+  CHECK(!ui.app.inspector_open() && ui.app.view() == App::View::PianoRoll);
+  ui.tap(kR2);
+  CHECK(ui.app.view() == App::View::Instrument);
+  ui.tap(kX);
+  CHECK(ui.app.inspector_title() == "Sound actions");
+  CHECK(ui.app.inspector_fields().size() >= 4 && ui.app.inspector_fields()[0].label == "Change sound");
+  CHECK(ui.go_to_row("Track settings"));
+  ui.tap(kA);
+  CHECK(ui.app.inspector_title() == ui.app.project().tracks[size_t(ui.app.track())].name);
+  CHECK(ui.go_to_row("Position"));
+  ui.tap(kRight);
+  CHECK(ui.app.track() == 1);
+  CHECK(ui.app.inspector_fields()[size_t(ui.app.inspector_selection())].label == "Position");
+  ui.tap(kB);
+  CHECK(ui.app.inspector_title() == "Sound actions");
+  CHECK(ui.app.inspector_fields()[size_t(ui.app.inspector_selection())].label == "Track settings");
+  ui.tap(kA);  // reopen from the same Sound action
+  CHECK(ui.go_to_row("Name"));
+  const auto track_name = ui.app.project().tracks[size_t(ui.app.track())].name;
+  ui.tap(kA);
+  CHECK(!ui.app.inspector_open());
+  ui.tap(kX); // change the name draft, then cancel
+  ui.tap(kB);
+  CHECK(ui.app.inspector_title() == track_name);
+  CHECK(ui.app.project().tracks[size_t(ui.app.track())].name == track_name);
+  ui.tap(kB);
+  CHECK(ui.app.inspector_title() == "Sound actions");
+  CHECK(ui.app.inspector_fields()[size_t(ui.app.inspector_selection())].label == "Track settings");
 }
 
 void test_bus_comp_dsp() {
@@ -7819,6 +7895,7 @@ int main(int argc, char** argv) {
       {"ui_keyboard_into_midi_out_track", test_ui_keyboard_into_midi_out_track},
       {"ui_midi_project_change_releases_old_route", test_ui_midi_project_change_releases_old_route},
       {"ui_inspector_scrolls", test_ui_inspector_scrolls},
+      {"ui_menu_tabs", test_ui_menu_tabs},
       {"ui_mixer", test_ui_mixer},
       {"bus_comp_dsp", test_bus_comp_dsp},
       {"bus_comp_model_ui", test_bus_comp_model_ui},
