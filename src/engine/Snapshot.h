@@ -50,7 +50,7 @@ struct SnapZone {
 };
 
 // SamplerSettings without its strings, so the audio thread can copy it freely.
-struct SnapSampler {
+struct SnapSamplerParams {
   SamplerMode mode = SamplerMode::Single;
   int root = 60;
   float fine = 0, start = 0, end = 1;
@@ -60,13 +60,17 @@ struct SnapSampler {
   int slices = 16;
   bool slice_transients = false;
   float grain_position = 0.35f, grain_size = 0.18f, grain_density = 0.34f;
+  void set(ParamId id, float value);  // for parameter locks
+};
+
+// Per-voice automation only copies the parameters. Kit slots are immutable at note onset.
+struct SnapSampler : SnapSamplerParams {
   struct Slot {
     float tune = 0, level = 1, pan = 0;
     int choke = 0;
     float decay = 1;
     float send_chorus = 0, send_delay = 0, send_reverb = 0;  // added to the track's
   } kit[kKitSlots];
-  void set(ParamId id, float value);  // for parameter locks
 };
 
 // A lane's value at a moment, as the engine applies it.
@@ -108,6 +112,8 @@ struct SnapTrack {
   float send_chorus = 0, send_delay = 0, send_reverb = 0;
   int timing_ms = 0;  // Track::timing_ms
   int swing = kSwingStraight;  // the track's own or the song's (Track::swing)
+  Matrix matrix;
+  unsigned matrix_mask = 0;
   Modulator mods[kModulators];
   int midi_channel = 0;
   int midi_cc[2] = {1, 74};

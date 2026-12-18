@@ -71,6 +71,13 @@ class InstrumentView {
   void leave();  // the view is left: the recorder closes
 
  private:
+  int matrix_track_ = -1, matrix_row_ = 0, matrix_page_ = 0, matrix_field_ = 0, matrix_col_ = 0, matrix_char_ = 0;
+  bool matrix_back_pending_ = false;
+  uint64_t matrix_draw_time_ = 0;
+  bool matrix_open() const;
+  void open_matrix();
+  void matrix_key(uint32_t key, bool fine);
+  void draw_matrix(Canvas& c);
   struct Row {
     std::string label;
     std::function<std::string()> value;

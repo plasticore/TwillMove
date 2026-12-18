@@ -4,6 +4,15 @@
 #include <chrono>
 #include <cmath>
 
+#if defined(__linux__) && !TWILL_PLUGINS
+#include <linux/futex.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#define TWILL_FUTEX_WAKE 1
+#else
+#define TWILL_FUTEX_WAKE 0
+#endif
+
 namespace twill {
 
 namespace {
@@ -18,7 +27,7 @@ constexpr float kAudibleTail = 0.03f;  // -30 dB
 // A track's settings with a note's parameter locks on top.
 struct Settings {
   MacroSettings macro;
-  SnapSampler sampler;
+  SnapSamplerParams sampler;
   ToneSettings tone;
 };
 Settings locked(const SnapTrack& t, const Note& n, const LaneValue* lanes = nullptr, int lane_count = 0) {
@@ -105,11 +114,16 @@ Engine::Engine(int max_voices, int max_synth_voices)
 
 Engine::~Engine() {
   if (!workers_.empty()) {
+#if TWILL_FUTEX_WAKE
+    quit_workers_.store(true);
+    wake_sleepers();
+#else
     {
       std::lock_guard<std::mutex> lock(wake_mutex_);
       quit_workers_.store(true);
     }
     wake_.notify_all();
+#endif
     for (std::thread& w : workers_) w.join();
   }
   music_capture_->shutdown(clock_);
@@ -500,6 +514,7 @@ void Engine::apply_command(const Command& c) {
         phase_anchor_ = tick_;
         phase_clock_ = clock_;
         // Free-running LFOs start from the top with playback, so a song plays the same each time.
+        for (auto& f : matrix_frames_) f = {};
         for (auto& t : track_lfo_phase_) std::fill(std::begin(t), std::end(t), 0.0f);
         for (auto& t : track_lfo_random_)
           for (float& r : t) {
@@ -854,7 +869,7 @@ Engine::Voice* Engine::any_voice(bool synth) {
   return last ? last : best ? best : voices_[0].get();
 }
 
-bool Engine::start_sampler(Voice& v, const SnapTrack& t, const SnapSampler& sm, const Note& n, int zone) {
+bool Engine::start_sampler(Voice& v, const SnapTrack& t, const SnapSamplerParams& sm, const Note& n, int zone) {
   v.xfade = 0;  // set for a multisample zone below
   v.grain_mode = sm.mode == SamplerMode::Grain;
   if (v.grain_mode) { v.grain.reset(); v.grain_fine_at_onset = sm.fine; }
@@ -917,14 +932,14 @@ bool Engine::start_sampler(Voice& v, const SnapTrack& t, const SnapSampler& sm, 
       const int i = n.pitch - kKitFirstNote;
       if (i < 0 || i >= kKitSlots) return false;
       smp = t.kit[i];
-      semitones = sm.kit[i].tune + sm.fine;
-      v.gain *= sm.kit[i].level;
-      v.pan = sm.kit[i].pan;
-      v.send_add[0] = sm.kit[i].send_chorus;
-      v.send_add[1] = sm.kit[i].send_delay;
-      v.send_add[2] = sm.kit[i].send_reverb;
-      v.choke = sm.kit[i].choke;
-      if (const float secs = kit_decay_seconds(sm.kit[i].decay); secs > 0)
+      semitones = t.sampler.kit[i].tune + sm.fine;
+      v.gain *= t.sampler.kit[i].level;
+      v.pan = t.sampler.kit[i].pan;
+      v.send_add[0] = t.sampler.kit[i].send_chorus;
+      v.send_add[1] = t.sampler.kit[i].send_delay;
+      v.send_add[2] = t.sampler.kit[i].send_reverb;
+      v.choke = t.sampler.kit[i].choke;
+      if (const float secs = kit_decay_seconds(t.sampler.kit[i].decay); secs > 0)
         v.fade_per_block = std::pow(0.001f, float(kSubBlock) / (secs * float(kSampleRate)));  // -60 dB in secs
       a = 0, b = 1, la = 0, lb = 1;
       loop = LoopMode::Off;
@@ -1003,7 +1018,8 @@ void Engine::start_voice(Voice& v, int track, const Note& n, int64_t gate, bool 
       v.mod_out[m] = 0;
     }
   }
-  if (!legato) update_modulators(v, t);  // a legato note's are already running
+  v.mx.trigger(t.matrix, legato, v.mod_random[0]);
+  if (!legato && !t.matrix_mask) update_modulators(v, t);  // a legato note's are already running
   // Resolve the trigger from its actual clip, including its first step after a switch/wrap.
   // A sampler captures its start/loop/tuning here; reading the previous block's lanes is too late.
   LaneValue onset[kMaxLanesPerClip];
@@ -1013,7 +1029,28 @@ void Engine::start_voice(Voice& v, int track, const Note& n, int64_t gate, bool 
       if (count == kMaxLanesPerClip) break;
       if (lane.param < kParamMidiCcA) onset[count++] = {lane.param, lane.value_at(n.start)};
     }
-  const Settings s = locked(t, n, onset, count);
+  Settings s = locked(t, n, onset, count);
+  // Window edits are latched at note onset. Never jump an active read head.
+  if (t.matrix_mask && t.instrument == InstrumentType::Sampler && s.sampler.mode == SamplerMode::Single) {
+    auto& sm = s.sampler;
+    v.mx.src[MVelocity] = n.velocity / 127.f;
+    v.mx.src[MKey] = std::clamp((n.pitch - 60) / 48.f, -1.f, 1.f);
+    for (int j = MWheel; j < MCount; j++) v.mx.src[j] = matrix_frames_[track].src[j];
+    for (int j = 0; j < 3; j++) {
+      auto& l = t.matrix.lfo[j];
+      const auto& o = l.retrigger ? v.mx.osc[j] : matrix_frames_[track].osc[j];
+      float x = l.retrigger ? matrix_wave(l, l.phase, v.mod_random[j], v.mod_random[j + 1]) : o.value;
+      v.mx.src[MLfo1 + j] = l.delay || l.fade ? 0.f : l.unipolar ? .5f + .5f * x : x;
+    }
+    for (const auto& a : t.matrix.routes)
+      if (!a.bypass) {
+        float delta = a.depth * v.mx.src[a.source];
+        if (a.dest == kParamSampleStart) sm.start = std::clamp(sm.start + delta, 0.f, 1.f);
+        if (a.dest == kParamSampleEnd) sm.end = std::clamp(sm.end + delta, 0.f, 1.f);
+        if (a.dest == kParamLoopStart) sm.loop_start = std::clamp(sm.loop_start + delta, 0.f, 1.f);
+        if (a.dest == kParamLoopEnd) sm.loop_end = std::clamp(sm.loop_end + delta, 0.f, 1.f);
+      }
+  }
   if (t.instrument == InstrumentType::Sampler) {
     v.tone.reset();
     v.env.reset();
@@ -1038,7 +1075,10 @@ void Engine::start_voice(Voice& v, int track, const Note& n, int64_t gate, bool 
     v.pitch_target = note;  // a gliding note slews from the current pitch; others go straight there
     if (!n.glide) v.glide_note = note;
     v.synth->legato_on();    // reopens the gate without a new edge if the last note just ended
-    v.env.resume();
+    if (t.matrix.amp_restart)
+      v.env.retrigger();
+    else
+      v.env.resume();
   } else {
     v.glide_note = v.pitch_target = note;
     v.synth->note_on();
@@ -1464,6 +1504,21 @@ float Engine::lfo_hz_now(const Modulator& m) const {
 void Engine::update_track_lfos(bool playing) {
   for (int ti = 0; ti < int(snap_->tracks.size()) && ti < kMaxTracks; ++ti) {
     const SnapTrack& t = snap_->tracks[size_t(ti)];
+    if (t.matrix_mask && clock_ % 48 == 0) {
+      auto& frame = matrix_frames_[ti];
+      frame.controls(t.matrix, performance_[ti].values);
+      for (int j = 0; j < 3; j++) {
+        const auto& l = t.matrix.lfo[j];
+        if (!(t.matrix_mask & (1u << (MLfo1 + j)))) continue;
+        const float beats = matrix_beats(l.sync, snap_->bar_beats);
+        const float scale = j ? 1 : frame.rate;
+        const float hz = l.sync ? float(tempo() / 60) / beats : l.hz;
+        frame.hz[j] = hz * scale;
+        if (l.retrigger) continue;
+        frame.osc[j].advance(l, 4.f * kSubBlock / kSampleRate, hz * scale, 17 + 12347 * j,
+                             l.sync && playing && scale == 1 ? tick_ / (beats * kTicksPerQuarter) : -1);
+      }
+    }
     for (int i = 0; i < kModulators; ++i) {
       const Modulator& m = t.mods[i];
       if (m.type != ModType::Lfo || m.retrigger) continue;
@@ -1487,6 +1542,12 @@ void Engine::update_track_lfos(bool playing) {
 void Engine::update_modulators(Voice& v, const SnapTrack& t) {
   const float sr = float(kSampleRate);
   const float elapsed = float(clock_ - v.mod_started) / sr;
+  if (t.matrix_mask) {
+    v.mx.step(t.matrix, t.matrix_mask, matrix_frames_[v.track], kSubBlock / sr, elapsed,
+              v.gate > 0 ? -1.f : float(clock_ - v.released) / sr,
+              matrix_curve(v.env.level(), t.matrix.amp_curve), v.note.velocity / 127.f,
+              std::clamp((v.note.pitch - 60) / 48.f, -1.f, 1.f));
+  }
   for (int i = 0; i < kModulators; ++i) {
     const Modulator& m = t.mods[i];
     float out = 0;
@@ -1555,9 +1616,11 @@ void Engine::render_voice(Voice& v, int n, bool grid_start, bool grid_end, float
   send_d = std::min(1.0f, send_d + v.send_add[1]);
   send_r = std::min(1.0f, send_r + v.send_add[2]);
   float pitch_offset = current ? performance_[tl].pitch : 0.f;
+  unsigned routed_macros = t.matrix_mask & ((1u << MMacro1) | (1u << MMacro2));
   if (current && have_performance_) {
     const auto& axis = performance_[tl].values;
     for (int j = 0; j < 2; ++j) {
+      if (routed_macros & (1u << (MMacro1 + j))) continue;
       const float amount = axis[2 + j];
       if (amount == 0) continue;
       const ParamId param = performance_macro_param(t.instrument,
@@ -1577,6 +1640,44 @@ void Engine::render_voice(Voice& v, int n, bool grid_start, bool grid_end, float
       set_param(set, mod.dest, get_param(set, mod.dest) + amount * (info->max - info->min));
     }
   }
+  float blend = set.macro.output == MacroOutput::Main ? 0.f : set.macro.output == MacroOutput::Aux ? 1.f : .5f;
+  float spray = 0, scatter = 0, spread = 0;
+  if (t.matrix_mask)
+    for (const auto& r : t.matrix.routes) {
+      if (!r.source || r.bypass) continue;
+      const float x = r.depth * v.mx.src[r.source];
+      switch (r.dest) {
+        case kParamPitch:
+          pitch_offset += 24 * x;
+          break;
+        case kParamFineTune:
+          pitch_offset += x;
+          break;
+        case kParamLevel:
+          track_level *= std::clamp(1 + x, 0.f, 2.f);
+          break;
+        case kParamPan:
+          track_pan = std::clamp(track_pan + x, -1.f, 1.f);
+          break;
+        case MXMix:
+          blend = std::clamp(blend + x, 0.f, 1.f);
+          break;
+        case MXSpray:
+          spray += x;
+          break;
+        case MXScatter:
+          scatter += x;
+          break;
+        case MXSpread:
+          spread += x;
+          break;
+        default:
+          if (r.dest < 20 || (r.dest >= 31 && r.dest <= 49)) {
+            auto id = ParamId(r.dest);
+            set_param(set, id, std::clamp(get_param(set, id) + x, 0.f, 1.f));
+          }
+      }
+    }
   if (grid_start) {
     v.tone.set(set.tone, float(kSampleRate));
     if (v.session_run && observer_) {
@@ -1591,6 +1692,10 @@ void Engine::render_voice(Voice& v, int n, bool grid_start, bool grid_end, float
     env_to = v.env.level();
   } else if (use_adsr) {
     env_from = env_to = v.env.level();
+  }
+  if (t.matrix.amp_curve != 0) {
+    env_from = matrix_curve(env_from, t.matrix.amp_curve);
+    env_to = matrix_curve(env_to, t.matrix.amp_curve);
   }
   if (v.fade_per_block < 1) {  // a kit slot's decay, on top of the envelope
     env_from *= v.fade;
@@ -1611,9 +1716,10 @@ void Engine::render_voice(Voice& v, int n, bool grid_start, bool grid_end, float
     v.params = p;
     v.synth->render(p, main, aux, n);
     for (int i = 0; i < n; ++i) {
-      const float x = set.macro.output == MacroOutput::Main ? main[i]
-                      : set.macro.output == MacroOutput::Aux ? aux[i]
-                                                             : 0.5f * (main[i] + aux[i]);
+      const float x = blend == 0     ? main[i]
+                      : blend == 1   ? aux[i]
+                      : blend == .5f ? .5f * (main[i] + aux[i])
+                                     : (1 - blend) * main[i] + blend * aux[i];
       const float e = use_adsr ? env_from + (env_to - env_from) * float(i + 1) / float(n) : 1.0f;
       vl[i] = vr[i] = x * e;
     }
@@ -1622,10 +1728,9 @@ void Engine::render_voice(Voice& v, int n, bool grid_start, bool grid_end, float
     if (v.grain_mode) {
       const auto& sm = set.sampler;
       const float fine = sm.fine - v.grain_fine_at_onset;
-      v.grain.render(*v.sample, v.begin, v.end, v.dir < 0,
-                     v.inc * (fine != 0 ? std::exp2(fine / 12.0) : 1.0),
-                     sm.grain_position, sm.grain_size, sm.grain_density,
-                     v.gate > 0 && v.cut_left == 0, vl, vr, n);
+      v.grain.render(*v.sample, v.begin, v.end, v.dir < 0, v.inc * (fine != 0 ? std::exp2(fine / 12.0) : 1.0),
+                     sm.grain_position, sm.grain_size, sm.grain_density, v.gate > 0 && v.cut_left == 0, vl, vr, n,
+                     spray, scatter, spread);
     } else render_sampler(v, vl, vr, n);
     // The envelope, ramped across the block.
     if (env_from == env_to) {
@@ -1639,7 +1744,7 @@ void Engine::render_voice(Voice& v, int n, bool grid_start, bool grid_end, float
       }
     }
   }
-  v.tone.process(vl, vr, n);
+  v.tone.process(vl, vr, n, v.instrument == InstrumentType::Macro);
   bool cut_done = false;
   if (v.cut_left > 0) {  // cut off for a new note: a straight fade to silence
     for (int i = 0; i < n; ++i) {
@@ -1655,8 +1760,13 @@ void Engine::render_voice(Voice& v, int n, bool grid_start, bool grid_end, float
   // the kit slot's own pan.
   float gl, gr;
   if (v.instrument == InstrumentType::Macro) {
-    gl = std::cos((track_pan + 1) * 0.785398f);
-    gr = std::sin((track_pan + 1) * 0.785398f);
+    if (track_pan != v.cached_pan) {
+      v.cached_pan = track_pan;
+      v.pan_l = std::cos((track_pan + 1) * 0.785398f);
+      v.pan_r = std::sin((track_pan + 1) * 0.785398f);
+    }
+    gl = v.pan_l;
+    gr = v.pan_r;
   } else {
     const float pan = std::max(-1.0f, std::min(1.0f, track_pan + v.pan));
     gl = pan > 0 ? 1 - pan : 1;
@@ -1727,11 +1837,25 @@ void Engine::worker_main(void (*set_priority)(bool), const std::atomic<bool>* fo
       set_priority(want);
       real_time = want;
     }
+#if TWILL_FUTEX_WAKE
+    // Wait for an actual batch, not every callback (silence and light loads stay serial).
+    // Register before checking the predicate. A racing post either becomes visible here
+    // or changes the epoch, in which case FUTEX_WAIT cannot miss the wakeup.
+    if (!work_waiting()) {
+      sleepers_.fetch_add(1, std::memory_order_seq_cst);
+      const uint32_t epoch = wake_epoch_.load();
+      if (!quit_workers_.load() && !work_waiting())
+        syscall(SYS_futex, &wake_epoch_, FUTEX_WAIT_PRIVATE, epoch, nullptr, nullptr, 0);
+      sleepers_.fetch_sub(1, std::memory_order_seq_cst);
+      continue;
+    }
+#else
     if (!in_callback_.load(std::memory_order_acquire)) {
       std::unique_lock<std::mutex> lock(wake_mutex_);
       wake_.wait(lock, [this] { return quit_workers_.load() || in_callback_.load(); });
       continue;
     }
+#endif
 #if TWILL_PLUGINS
     if (plugin_task_state_.load(std::memory_order_acquire) == 1) {
       int posted = 1;
@@ -1754,6 +1878,7 @@ void Engine::worker_main(void (*set_priority)(bool), const std::atomic<bool>* fo
       if (std::chrono::steady_clock::now() >= until) break;
       cpu_relax();
     }
+#if !TWILL_FUTEX_WAKE
     if (work || !in_callback_.load(std::memory_order_acquire)) continue;
     sleepers_.fetch_add(1, std::memory_order_seq_cst);
     {
@@ -1761,6 +1886,7 @@ void Engine::worker_main(void (*set_priority)(bool), const std::atomic<bool>* fo
       wake_.wait(lock, [this] { return quit_workers_.load() || work_waiting(); });
     }
     sleepers_.fetch_sub(1, std::memory_order_seq_cst);
+#endif
   }
 }
 
@@ -1780,8 +1906,14 @@ bool Engine::work_waiting() const {
 void Engine::wake_sleepers() {
   std::atomic_thread_fence(std::memory_order_seq_cst);
   if (sleepers_.load(std::memory_order_seq_cst) == 0) return;
+#if TWILL_FUTEX_WAKE
+  static_assert(sizeof(wake_epoch_) == 4 && std::atomic<uint32_t>::is_always_lock_free);
+  wake_epoch_.fetch_add(1);
+  syscall(SYS_futex, &wake_epoch_, FUTEX_WAKE_PRIVATE, 7, nullptr, nullptr, 0);
+#else
   { std::lock_guard<std::mutex> lock(wake_mutex_); }
   wake_.notify_all();
+#endif
 }
 
 // Takes the current grid block's voices until none are left, rendering each.
@@ -1821,11 +1953,15 @@ void Engine::render(float* out, int frames) {
   // Timed as a whole, so the load counts everything the callback does.
   const auto t0 = std::chrono::steady_clock::now();
   if (!workers_.empty()) {
+#if TWILL_FUTEX_WAKE
+    in_callback_.store(true, std::memory_order_release);
+#else
     {
       std::lock_guard<std::mutex> lock(wake_mutex_);
       in_callback_.store(true, std::memory_order_release);
     }
     wake_.notify_all();
+#endif
   }
   render_block(out, frames);
   if (!workers_.empty()) in_callback_.store(false, std::memory_order_release);
@@ -1881,6 +2017,7 @@ void Engine::reconcile_mix_sources(const Snapshot& next, const MixTrackMatches& 
   struct TrackState {
     LaneValue lanes[kMaxLanesPerClip];
     int lane_count;
+    MatrixFrame matrix;
     float lfo_phase[kModulators], lfo_random[kModulators];
     int seq_turn[kSeqGroups], seq_last[kSeqGroups];
     int16_t cc[2];
@@ -1889,6 +2026,7 @@ void Engine::reconcile_mix_sources(const Snapshot& next, const MixTrackMatches& 
   std::array<TrackState, kMaxTracks> cached;
   for (int i = 0; i < old_count; ++i) {
     auto& a = cached[i];
+    a.matrix = matrix_frames_[i];
     a.lane_count = lane_counts_[i];
     std::copy_n(lane_values_[i], a.lane_count, a.lanes);
     std::copy_n(track_lfo_phase_[i], kModulators, a.lfo_phase);
@@ -1902,6 +2040,7 @@ void Engine::reconcile_mix_sources(const Snapshot& next, const MixTrackMatches& 
     const int from = matched.old_for_new[i];
     if (from == i) continue;
     const auto* a = from >= 0 ? &cached[from] : nullptr;
+    matrix_frames_[i] = a ? a->matrix : MatrixFrame{};
     lane_counts_[i] = a ? a->lane_count : 0;
     if (a) {
       std::copy_n(a->lanes, a->lane_count, lane_values_[i]);
@@ -2490,6 +2629,8 @@ void Engine::render_block(float* out, int frames) {
     if (tape_solo_source) std::fill_n(tape_solo, 2 * n, 0.0f);
     // The voices that sound in this grid block, in order. Their modulators are updated here, one
     // after another: the random LFOs share one generator.
+    const int focus = grid_start && clock_ % 768 == 0 ? matrix_focus_.load(std::memory_order_relaxed) : -1;
+    const Voice* meter_voice = nullptr;
     n_jobs_ = 0;
     for (size_t vi = 0; vi < voices_.size(); ++vi) {
       Voice& v = *voices_[vi];
@@ -2508,11 +2649,24 @@ void Engine::render_block(float* out, int frames) {
       // Track settings can change while a note sounds; the note keeps its pitch and locks.
       // Modulators go on top.
       if (grid_start) update_modulators(v, t);
+      if (v.track == focus && (!meter_voice || v.started >= meter_voice->started)) meter_voice = &v;
       jobs_[n_jobs_++] = int(vi);
+    }
+    if (focus >= 0 && focus < kMaxTracks) {
+      for (int j = 1; j < MCount + 3; j++) {
+        float value = 0;
+        if (meter_voice) {
+          const auto& mx = meter_voice->mx;
+          value = j == MAmp ? meter_voice->env.level() : j < MCount ? mx.src[j] : mx.phase[j - MCount];
+        }
+        matrix_meter_[focus][j].store(int(value * 32767), std::memory_order_relaxed);
+      }
     }
     // Each renders on its own (render_voice), then they're added up in voice order, so the sum is
     // the same however the work was shared out.
-    if (!workers_.empty() && n_jobs_ > 1) {
+    // Trace callbacks must remain ordered and confined to the audio thread.
+    constexpr int parallel_min = TWILL_FUTEX_WAKE ? 5 : 2;
+    if (!workers_.empty() && !observer_ && n_jobs_ >= parallel_min) {
       job_n_.store(n, std::memory_order_relaxed);
       job_grid_start_.store(grid_start, std::memory_order_relaxed);
       job_grid_end_.store(grid_end, std::memory_order_relaxed);

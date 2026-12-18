@@ -204,7 +204,8 @@ class App {
   // the rest, in the data folder's kits/ and sounds/. Loading replaces the track's whole sound
   // (copy_sound()) as one undoable edit and plays a note; the list stays open to try the next.
   // A kit's list starts with the factory kit.
-  void open_sound_presets(int track);
+  void open_sound_presets(int track, std::string bank = {});
+  std::vector<std::string> atlas_banks(bool kit);
   void open_collection_browser();
   void open_voice_macros();
   void save_sound_preset(int track);  // asks for a name, starting from the track's
@@ -463,11 +464,13 @@ class App {
   struct VoiceChoice {
     int id = -1;
     std::string key, name, path;
+    int bank = -1;
   };
   struct VoiceBrowser {
     int track = -1, filter = 0, cursor = 0;
     uint64_t epoch = 0, revision = 0, identity = 0, reset = 0;
     std::vector<VoiceChoice> choices;
+    std::vector<std::string> banks;
     std::vector<int> visible;
     std::optional<Track> projection;
     std::map<std::string, std::string> pending_assets;
@@ -998,6 +1001,10 @@ class App {
   int name_track_ = -1;  // the track being named; -1: the song
   bool name_portable_ = false, name_portable_export_ = false;
   bool name_sound_ = false;  // naming a sound preset (or kit) of name_track_'s, to save it
+  // A newly selected Multi may still be decoding when the Load button returns.
+  int multi_preview_track_ = -1;
+  uint64_t multi_preview_revision_ = 0;
+  void update_multi_preview();
   void load_sound_preset(int track, const Track& sound, const std::string& name);
   bool write_sound_preset(int track, const std::string& name);  // false: not saved (asked first)
   std::string name_draft_;

@@ -4392,6 +4392,111 @@ void test_sound_preset_file() {
   CHECK(!twill::load_sound(junk.data(), junk.size(), got, err) && !err.empty());
 }
 
+// Matrix files are optional. Old tracks must keep both their modulation and byte representation.
+void test_mod_matrix() {
+  using namespace twill;
+  Track old;
+  old.mods[2].type = ModType::Lfo;
+  old.mods[2].dest = kParamMorph;
+  auto legacy = save_sound(old, "Old");
+  Track t;
+  std::string why;
+  CHECK(load_sound(legacy.data(), legacy.size(), t, why));
+  CHECK(t.matrix == Matrix{} && t.mods[2] == old.mods[2] && save_sound(t, "Old") == legacy);
+  auto& m = t.matrix;
+  for (int i = 0; i < 8; i++) m.routes[i] = {uint8_t(MEnv1 + i), kParamCutoff, float(i - 4) / 5, i == 3};
+  m.env[0].mode = 2;
+  m.env[1].curve = -.61f;
+  m.lfo[1].shape = 7;
+  m.lfo[1].sync = 12;
+  m.lfo[2].fade = 1.4f;
+  m.macro[0] = -.35f;
+  m.names[1] = "Drift";
+  auto bytes = save_sound(t, "Matrix");
+  Track got;
+  CHECK(load_sound(bytes.data(), bytes.size(), got, why));
+  CHECK(got.matrix == m && got.mods[2] == old.mods[2]);
+  CHECK(save_sound(got, "Matrix") == bytes);
+  const auto saved = got;
+  bytes.pop_back();
+  CHECK(!load_sound(bytes.data(), bytes.size(), got, why) && got == saved);
+  m.routes[0].dest = MXRate;
+  CHECK(save_sound(t, "Invalid feedback").empty());
+  m = Matrix{};
+  m.lfo[0].sync = 16;
+  CHECK(save_sound(t, "Bad clock").empty());
+  m = Matrix{};
+  m.routes[0] = {MEnv1, kParamCutoff, .3f, false};
+  m.routes[1] = {MEnv1, kParamPan, -.6f, false};
+  CHECK(m.mask() == (1u << MEnv1));
+  MatrixVoice voice;
+  MatrixFrame shared;
+  m.env[0] = {.01f, .02f, .45f, .1f, 0, 0, true};
+  for (int i = 0; i < 50; ++i) voice.step(m, m.mask(), shared, .001f, i * .001f, -1, 1, 1, 0);
+  CHECK(std::abs(voice.src[MEnv1] - .45f) < .001f);
+  voice.step(m, m.mask(), shared, .001f, .05f, .05f, 1, 1, 0);
+  CHECK(std::abs(voice.src[MEnv1] - .225f) < .001f);
+  for (int shape = 0; shape < 8; shape++) {
+    m.lfo[0].shape = uint8_t(shape);
+    for (int j = 0; j < 128; j++) CHECK(std::abs(matrix_wave(m.lfo[0], j / 128.f, .2f, -.7f)) <= 1);
+  }
+  UiDriver ui;
+  ui.audio = true;
+  ui.app.show(App::View::Instrument);
+  ui.app.set_track(1);
+  ui.step(0);
+  ui.app.history().change_track(1, t);
+  ui.step(0);
+  CHECK(ui.app.instrument().find_row("Mod Matrix") >= 0);
+  ui.tap(kA, kL);
+  ui.tap(kX);
+  CHECK(ui.app.project().tracks[1].matrix.routes[0].bypass);
+  ui.tap(kB, kSelect);
+  CHECK(!ui.app.project().tracks[1].matrix.routes[0].bypass);
+  ui.tap(kL, 0, 4);
+  ui.tap(kRight);
+  CHECK(ui.app.project().tracks[1].matrix.lfo[0].shape == 0);
+  ui.tap(kDown);
+  ui.tap(kA);
+  CHECK(ui.app.project().tracks[1].matrix.lfo[0].sync == 6);
+  ui.tap(kB);
+  ui.tap(kB);
+}
+
+void test_atlas_banks() {
+  UiDriver ui;
+  ui.audio = true;
+  ui.tap(twill::kLeft, twill::kSelect);
+  ui.tap(twill::kLeft, twill::kSelect);
+  ui.app.set_track(1);
+  ui.step(0);
+  twill::Track t = ui.app.project().tracks[1];
+  t.macro.engine = 13;
+  for (int i = 0; i < 150; ++i)
+    ui.platform.files["sounds/User" + std::to_string(i) + ".twillsound"] = twill::save_sound(t, "User");
+  for (int i = 0; i < 30; ++i) {
+    t.macro.timbre = i / 30.f;
+    ui.platform.files["sounds/Atlas/13 Table/" + std::to_string(10+i) + ".twillsound"] =
+        twill::save_sound(t, "Table");
+  }
+  ui.tap(twill::kDown);
+  ui.tap(twill::kA);
+  CHECK(ui.app.inspector_fields().front().label == "Atlas 13 Table");
+  ui.tap(twill::kA);
+  CHECK(ui.app.inspector_fields().size() == 30);
+  ui.tap(twill::kA);
+  CHECK(ui.app.project().tracks[1].macro.engine == 13);
+  ui.tap(twill::kB);
+  ui.tap(twill::kX, twill::kL);
+  for (int j = 0; j < 12 && ui.app.inspector_fields().front().value() != "13 Table"; ++j)
+    ui.tap(twill::kDown);
+  CHECK(ui.app.inspector_fields().front().value() == "13 Table");
+  ui.tap(twill::kLeft);
+  CHECK(ui.app.inspector_fields()[1].value() == "39");
+  ui.tap(twill::kA);
+  CHECK(ui.app.project().tracks[1].macro.timbre == t.macro.timbre);
+}
+
 // Saving a sound from the sound view and loading it back, with the buttons.
 void test_ui_sound_presets() {
   UiDriver ui;
@@ -7635,6 +7740,8 @@ int main(int argc, char** argv) {
       {"low_high_pass_filter", test_low_high_pass_filter},
       {"cut_notes_fade", test_cut_notes_fade},
       {"sound_preset_file", test_sound_preset_file},
+      {"mod_matrix", test_mod_matrix},
+      {"atlas_banks", test_atlas_banks},
       {"ui_sound_presets", test_ui_sound_presets},
       {"file_skips_unknown_data", test_file_skips_unknown_data},
       {"file_rejects_damage", test_file_rejects_damage},

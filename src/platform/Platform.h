@@ -244,6 +244,8 @@ class Platform {
   // sets its own priority: real-time just below the audio thread while that is real-time, as any
   // thread when it isn't (a helper waiting for work must never keep the audio thread off its core).
   // audio_real_time() says which the audio thread is now. None by default.
+  // Opt in only on native hosts with a realtime-safe Session wake path.
+  virtual bool session_voice_workers() const { return false; }
   virtual int audio_helper_threads() const { return 0; }
   using HelperPriority = void (*)(bool real_time);
   virtual HelperPriority audio_helper_priority() const { return nullptr; }

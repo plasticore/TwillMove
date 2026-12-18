@@ -21,10 +21,13 @@
 
 namespace {
 #ifdef TWILL_NATIVE_SESSION_OPTION
-// Session uses serial rendering. Both native desktop and production Linux handhelds keep their
+// Both native desktop and production Linux handhelds keep their
 // normal SDL audio, real MIDI and capture backends; the separate Live Test Pak remains isolated.
 class NativeSessionPlatform final : public twill::Sdl2Platform {
  public:
+#if defined(__linux__) && defined(TWILL_HANDHELD) && !TWILL_PLUGINS
+  bool session_voice_workers() const override { return true; }
+#endif
   explicit NativeSessionPlatform(bool enabled) : enabled_(enabled) {}
   bool allows_serial_session() const override { return enabled_ || Sdl2Platform::allows_serial_session(); }
  private:

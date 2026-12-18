@@ -53,6 +53,23 @@ class Adsr {
   float advance(const ToneSettings& t, int n, float sample_rate) {
     const float start = level_;
     const float dt = n / sample_rate;
+    // Cache only the coefficient, never the envelope level. Locks and modulation
+    // can change times at every grid boundary, including during a forced release.
+    if (stage_ >= kAttack) {
+      const float time = stage_ == kAttack ? t.attack : stage_ == kDecay ? t.decay : t.release;
+      if (stage_ != cached_stage_ || time != time_ || dt != dt_ || force_release_ != forced_) {
+        cached_stage_ = stage_;
+        time_ = time;
+        dt_ = dt;
+        forced_ = force_release_;
+        if (stage_ == kAttack) {
+          coefficient_ = dt / std::max(1e-4f, env_seconds(time));
+        } else {
+          const float seconds = stage_ == kRelease && forced_ > 0 ? forced_ : env_seconds(time);
+          coefficient_ = std::exp(-4.6f * dt / seconds);
+        }
+      }
+    }
     switch (stage_) {
       case kIdle:
         break;
@@ -64,7 +81,7 @@ class Adsr {
         }
         break;
       case kAttack: {
-        level_ += dt / std::max(1e-4f, env_seconds(t.attack));
+        level_ += coefficient_;
         if (level_ >= 1) {
           level_ = 1;
           stage_ = kDecay;
@@ -73,13 +90,12 @@ class Adsr {
       }
       case kDecay: {
         // Towards the sustain level, about 99% of the way in the decay time.
-        const float k = std::exp(-4.6f * dt / env_seconds(t.decay));
+        const float k = coefficient_;
         level_ = t.sustain + (level_ - t.sustain) * k;
         break;
       }
       case kRelease: {
-        const float seconds = force_release_ > 0 ? force_release_ : env_seconds(t.release);
-        level_ *= std::exp(-4.6f * dt / seconds);
+        level_ *= coefficient_;
         if (level_ < 1e-4f) {
           level_ = 0;
           stage_ = kIdle;
@@ -92,7 +108,8 @@ class Adsr {
   }
 
  private:
-  Stage stage_ = kIdle;
+  Stage stage_ = kIdle, cached_stage_ = kIdle;
+  float time_ = 0, dt_ = 0, forced_ = 0, coefficient_ = 0;
   float level_ = 0;
   float force_release_ = 0;
 };
@@ -114,10 +131,27 @@ class ToneStage {
   void reset() {
     for (auto& f : svf_) f.Init();
     for (auto& f : hp_) f.Init();
+    rate_ = 0;
+    mono_history_ = true;
   }
   void set(const ToneSettings& t, float sample_rate) {
+    if (drive_ != t.drive) {
+      drive_ = t.drive;
+      if (drive_ > 0.001f) {
+        gain_ = 1 + drive_ * 9;
+        makeup_ = 1.0f / std::tanh(gain_);
+      }
+    }
+    if (type_ == t.filter && rate_ == sample_rate && cutoff_ == t.cutoff &&
+        hp_cutoff_ == t.hp_cutoff && resonance_ == t.resonance) return;
+    if (resonance_ != t.resonance) {
+      resonance_ = t.resonance;
+      q_ = 0.5f * std::pow(40.0f, t.resonance);
+    }
+    rate_ = sample_rate;
+    cutoff_ = t.cutoff;
+    hp_cutoff_ = t.hp_cutoff;
     type_ = t.filter;
-    drive_ = t.drive;
     if (type_ == FilterType::Off) return;
     const float f = std::min(0.45f, cutoff_hz(t.cutoff) / sample_rate);
     if (type_ == FilterType::LowHighPass) {
@@ -126,46 +160,47 @@ class ToneStage {
       for (auto& s : hp_) s.set_f_q<stmlib::FREQUENCY_FAST>(hf, 0.7071f);
       return;
     }
-    const float q = 0.5f * std::pow(40.0f, t.resonance);  // 0.5 to 20
+    const float q = q_;  // 0.5 to 20
     for (auto& s : svf_) s.set_f_q<stmlib::FREQUENCY_FAST>(f, q);
   }
-  void process(float* l, float* r, int n) {
-    if (type_ != FilterType::Off) {
-      for (int i = 0; i < n; ++i) {
-        switch (type_) {
-          case FilterType::LowPass:
-            l[i] = svf_[0].Process<stmlib::FILTER_MODE_LOW_PASS>(l[i]);
-            r[i] = svf_[1].Process<stmlib::FILTER_MODE_LOW_PASS>(r[i]);
-            break;
-          case FilterType::BandPass:
-            l[i] = svf_[0].Process<stmlib::FILTER_MODE_BAND_PASS_NORMALIZED>(l[i]);
-            r[i] = svf_[1].Process<stmlib::FILTER_MODE_BAND_PASS_NORMALIZED>(r[i]);
-            break;
-          case FilterType::HighPass:
-            l[i] = svf_[0].Process<stmlib::FILTER_MODE_HIGH_PASS>(l[i]);
-            r[i] = svf_[1].Process<stmlib::FILTER_MODE_HIGH_PASS>(r[i]);
-            break;
-          case FilterType::LowHighPass:
-            l[i] = hp_[0].Process<stmlib::FILTER_MODE_HIGH_PASS>(svf_[0].Process<stmlib::FILTER_MODE_LOW_PASS>(l[i]));
-            r[i] = hp_[1].Process<stmlib::FILTER_MODE_HIGH_PASS>(svf_[1].Process<stmlib::FILTER_MODE_LOW_PASS>(r[i]));
-            break;
-          case FilterType::Off:
-            break;
-        }
-      }
-    }
-    if (drive_ > 0.001f) {
-      // Soft clipping, gain-compensated so the level stays about the same as drive goes up.
-      const float g = 1 + drive_ * 9;
-      const float makeup = 1.0f / std::tanh(g);
-      for (int i = 0; i < n; ++i) {
-        l[i] = fast_tanh(l[i] * g) * makeup;
-        r[i] = fast_tanh(r[i] * g) * makeup;
-      }
-    }
+  // Engine resets the filters before starting any stereo sampler. A synth
+  // reusing a sampler voice can still have unequal tails, so keep both channels
+  // in that case until the next reset.
+  void process(float* l, float* r, int n, bool synth = false) {
+    mono_history_ &= synth;
+    if (type_ == FilterType::Off && drive_ <= 0.001f) return;
+    channel(l, n, 0);
+    if (mono_history_) std::copy_n(l, n, r);
+    else channel(r, n, 1);
   }
 
  private:
+  void channel(float* x, int n, int c) {
+    auto& s = svf_[c];
+    switch (type_) {
+      case FilterType::LowPass:
+        for (int i = 0; i < n; ++i) x[i] = s.Process<stmlib::FILTER_MODE_LOW_PASS>(x[i]);
+        break;
+      case FilterType::BandPass:
+        for (int i = 0; i < n; ++i) x[i] = s.Process<stmlib::FILTER_MODE_BAND_PASS_NORMALIZED>(x[i]);
+        break;
+      case FilterType::HighPass:
+        for (int i = 0; i < n; ++i) x[i] = s.Process<stmlib::FILTER_MODE_HIGH_PASS>(x[i]);
+        break;
+      case FilterType::LowHighPass:
+        for (int i = 0; i < n; ++i)
+          x[i] = hp_[c].Process<stmlib::FILTER_MODE_HIGH_PASS>(s.Process<stmlib::FILTER_MODE_LOW_PASS>(x[i]));
+        break;
+      case FilterType::Off:
+        break;
+    }
+    if (drive_ > 0.001f)
+      for (int i = 0; i < n; ++i) x[i] = fast_tanh(x[i] * gain_) * makeup_;
+  }
+
+  bool mono_history_ = true;
+  float gain_ = 1, makeup_ = 1, q_ = 0.5f;
+  float rate_ = 0, cutoff_ = 0, hp_cutoff_ = 0, resonance_ = 0;
   stmlib::Svf svf_[2];
   stmlib::Svf hp_[2];  // low + high-pass: the high-pass half
   FilterType type_ = FilterType::Off;

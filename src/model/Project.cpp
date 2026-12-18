@@ -734,6 +734,7 @@ void MacroSettings::set(ParamId id, float v) {
 void copy_sound(const Track& from, Track& to) {
   to.instrument = from.instrument;
   to.voices = from.voices;
+  to.matrix = from.matrix;
   to.macro = from.macro;
   to.sampler = from.sampler;
   to.tone = from.tone;
@@ -856,7 +857,7 @@ bool Track::operator==(const Track& o) const {
          macro == o.macro && sampler == o.sampler && tone == o.tone && level == o.level && pan == o.pan &&
          send_chorus == o.send_chorus && send_delay == o.send_delay && send_reverb == o.send_reverb &&
          timing_ms == o.timing_ms && swing == o.swing && performance_arp == o.performance_arp &&
-         mix_group == o.mix_group && insert_fx == o.insert_fx &&
+         mix_group == o.mix_group && insert_fx == o.insert_fx && matrix == o.matrix &&
          std::equal(std::begin(mods), std::end(mods), std::begin(o.mods)) && midi_channel == o.midi_channel &&
          midi_cc[0] == o.midi_cc[0] && midi_cc[1] == o.midi_cc[1] &&
 #if TWILL_PLUGINS

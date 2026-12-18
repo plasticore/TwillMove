@@ -13,7 +13,7 @@
 namespace twill {
 namespace {
 constexpr int kRecent = kFactoryRoleCount, kStars = kRecent + 1, kLocal = kStars + 1;
-constexpr int kFilters = kLocal + 1;
+constexpr int kFirstBank = kLocal + 1;
 constexpr char kFavorites[] = "voices.favorites", kRecently[] = "voices.recent";
 
 std::string filter_name(int f) {
@@ -138,7 +138,8 @@ void App::open_collection_browser() {
   };
   auto blank = [] { return std::string(); };
   std::vector<InspectorField> f;
-  f.push_back({"Group", [this] { return filter_name(voices_.filter); },
+  f.push_back({"Group", [this] { return voices_.filter >= kFirstBank
+        ? voices_.banks[size_t(voices_.filter - kFirstBank)] : filter_name(voices_.filter); },
     [this](int dir, bool) { filter_voices(dir); }});
   f.push_back({"Try", [this, choice] {
     auto* q = choice();
@@ -147,7 +148,7 @@ void App::open_collection_browser() {
     return (std::find(stars.begin(), stars.end(), q->key) == stars.end() ? "" : "* ") + q->name;
   }, [this](int dir, bool) { preview_voice(dir); }, [this] { accept_voice(); }});
   f.push_back({"Set", [choice] {
-    auto* q = choice(); return std::string(!q ? "-" : q->id < 0 ? "User" : factory_collection_name(q->id / kFactoryRoleCount));
+    auto* q = choice(); return std::string(!q ? "-" : q->bank >= 0 ? "Atlas" : q->id < 0 ? "User" : factory_collection_name(q->id / kFactoryRoleCount));
   }, nullptr});
   // The Session cursor and the edited track intentionally need not follow one another.
   const auto route = [this] {
@@ -178,7 +179,7 @@ void App::open_collection_browser() {
     if (state.active < 0 && project_.tracks[size_t(track_)].arrangement.empty()) return std::string("Stop for Y note");
     return std::string("Live preview");
   }, nullptr});
-  f.push_back({"Up / Down: role", blank, nullptr});
+  f.push_back({"Up / Down: group", blank, nullptr});
   f.push_back({"Left / Right: sound", blank, nullptr});
   f.push_back({"X: favorite    Y: note when stopped", blank, nullptr, [this] { toggle_voice_favorite(); }});
   f.push_back({"A: keep    B: cancel", blank, nullptr, [this] { accept_voice(); }});
@@ -207,6 +208,24 @@ void App::open_collection_browser() {
     const auto path = dir + "/" + n;
     v.choices.push_back({-1, "user:" + path, n.substr(0, n.size()-ext.size()), path});
   }
+  // Keep expansion banks separate from the capped user list. Multi requires
+  // asynchronous loading, so it remains in the regular instrument menu.
+  for (const auto& group : atlas_banks(is_kit(t))) {
+    if (group == "27 Multi") continue;
+    const auto folder = dir + "/Atlas/" + group;
+    files.clear();
+    if (!p_.list_dir(folder.c_str(), files)) continue;
+    const int bank = int(v.banks.size());
+    const auto before = v.choices.size();
+    for (const auto& file : files) {
+      const auto& n = file.name;
+      if (file.is_dir || n.size() <= ext.size() || n.compare(n.size()-ext.size(), ext.size(), ext) ||
+          n.find_first_of("|/\\\r\n") != std::string::npos) continue;
+      const auto path = folder + "/" + n;
+      v.choices.push_back({-1, "user:" + path, n.substr(0, n.size()-ext.size()), path, bank});
+    }
+    if (v.choices.size() > before) v.banks.push_back(group);
+  }
   filter_voices(0);
   input_.consume_held();
 }
@@ -215,7 +234,8 @@ void App::filter_voices(int dir) {
   auto& v = voices_;
   if (!voice_current()) { close_inspector(); return; }
   do {
-    v.filter = (v.filter + kFilters + dir) % kFilters;
+    const int count = kFirstBank + int(v.banks.size());
+    v.filter = (v.filter + count + dir) % count;
   } while (dir && v.filter < kFactoryRoleCount && (v.filter == 0) != is_kit(project_.tracks[size_t(track_)]));
   v.visible.clear(); v.cursor = 0;
   if (v.filter == kStars || v.filter == kRecent) {
@@ -225,7 +245,9 @@ void App::filter_voices(int dir) {
   } else {
     for (int i = 0; i < int(v.choices.size()); ++i) {
       const int id = v.choices[size_t(i)].id;
-      if (id < 0 ? v.filter == kLocal : id % kFactoryRoleCount == v.filter) v.visible.push_back(i);
+      const int bank = v.choices[size_t(i)].bank;
+      const int group = bank >= 0 ? kFirstBank + bank : id < 0 ? kLocal : id % kFactoryRoleCount;
+      if (group == v.filter) v.visible.push_back(i);
     }
   }
   preview_voice(0);
@@ -356,6 +378,9 @@ void App::update_voice_browser() {
     auto it = std::find_if(clip.notes.begin(), clip.notes.end(), [](const Note& n) { return n.enabled && n.velocity; });
     if (it != clip.notes.end()) { pitch = it->pitch; break; }
   }
+  if (is_kit(next) && (pitch < kKitFirstNote || pitch >= kKitFirstNote + kKitSlots)) pitch = kKitFirstNote;
+  if (next.instrument == InstrumentType::Sampler && next.sampler.mode == SamplerMode::Slice &&
+      (pitch < next.sampler.root || pitch >= next.sampler.root + next.sampler.slices)) pitch = next.sampler.root;
   engine_->audition(track_, uint8_t(std::clamp(pitch, 0, 127)), .36f, mix);
 }
 
@@ -382,6 +407,30 @@ void App::open_voice_macros() {
   const int index = track_;
   std::vector<InspectorField> fields;
   for (int i = 0; i < 2; ++i) {
+    if (t.matrix.mask() & (1u << (MMacro1 + i))) {
+      auto set = [this, index, identity, i](int dir, bool coarse) {
+        if (track_ != index || index >= int(project_.tracks.size()) ||
+            project_.tracks[index].mix_track_id != identity) {
+          close_inspector();
+          return;
+        }
+        auto tr = project_.tracks[index];
+        auto& v = tr.matrix.macro[i];
+        v = dir ? std::clamp(v + dir * (coarse ? .2f : .05f), -1.f, 1.f) : 0;
+        history_.change_track(index, tr);
+        if (!engine_->playing()) {
+          sync_engine();
+          listen(index);
+        }
+      };
+      fields.push_back({"M" + std::to_string(i + 1) + " " + t.matrix.names[i],
+                        [this, index, i] {
+                          return std::to_string(int(std::round(project_.tracks[index].matrix.macro[i] * 100))) +
+                                 "%";
+                        },
+                        set, [set] { set(0, false); }});
+      continue;
+    }
     const auto target = i ? PerformanceTarget::Macro2 : PerformanceTarget::Macro1;
     const auto param = performance_macro_param(t.instrument, target);
     const std::string label = voice ? (i ? voice->macro2 : voice->macro1) : param_name(t, param);

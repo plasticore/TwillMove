@@ -135,6 +135,91 @@ bool grain_clip_data(const Project& p) {
   return false;
 }
 
+bool valid_matrix(const Matrix& m) {
+  auto range = [](float v, float lo, float hi) { return v >= lo && v <= hi; };
+  if (!range(m.amp_curve, -1, 1)) return false;
+  for (int i = 0; i < 2; i++) {
+    if (m.names[i].empty() || m.names[i].size() > 14 || !range(m.macro[i], -1, 1)) return false;
+    for (unsigned char ch : m.names[i])
+      if (ch < 32 || ch > 126) return false;
+    const auto& e = m.env[i];
+    if (e.mode > 2 || !range(e.attack, .001f, 10) || !range(e.decay, .001f, 10) || !range(e.sustain, 0, 1) ||
+        !range(e.release, .001f, 10) || !range(e.curve, -1, 1))
+      return false;
+  }
+  for (const auto& l : m.lfo)
+    if (l.shape > 7 || l.sync > 15 || !range(l.hz, .05f, 20) || !range(l.phase, 0, 1) || !range(l.delay, 0, 10) ||
+        !range(l.fade, 0, 10) || !range(l.width, .01f, .99f) || !range(l.smooth, 0, 1))
+      return false;
+  for (const auto& r : m.routes) {
+    if (r.source >= MCount || !range(r.depth, -1, 1)) return false;
+    const auto d = r.dest;
+    if (!((d >= 2 && d <= 6) || d == 10 || (d >= 20 && d <= 24) || (d >= 31 && d <= 33) || (d >= 41 && d <= 43) ||
+          d == 49 || d == 100 || d == 101 || (d >= MXMix && d <= MXDepth)))
+      return false;
+    if ((d == MXRate || d == MXDepth) && r.source != MMacro1 && r.source != MMacro2) return false;
+  }
+  return true;
+}
+
+void write_matrix(Writer& w, const Matrix& m) {
+  w.f32(m.amp_curve);
+  w.u8(m.amp_restart);
+  for (int i = 0; i < 2; i++) {
+    w.str(m.names[i]);
+    w.f32(m.macro[i]);
+    const auto& e = m.env[i];
+    for (float x : {e.attack, e.decay, e.sustain, e.release, e.curve}) w.f32(x);
+    w.u8(e.mode);
+    w.u8(e.retrigger);
+  }
+  for (const auto& l : m.lfo) {
+    for (float x : {l.hz, l.phase, l.delay, l.fade, l.width, l.smooth}) w.f32(x);
+    w.u8(l.shape);
+    w.u8(l.sync);
+    w.u8(l.retrigger);
+    w.u8(l.unipolar);
+  }
+  for (const auto& a : m.routes) {
+    w.u8(a.source);
+    w.u16(a.dest);
+    w.f32(a.depth);
+    w.u8(a.bypass);
+  }
+}
+
+bool read_matrix(Reader& r, Matrix& m) {
+  bool valid = true;
+  auto flag = [&]() {
+    auto n = r.u8();
+    valid &= n <= 1;
+    return n != 0;
+  };
+  m.amp_curve = r.f32();
+  m.amp_restart = flag();
+  for (int i = 0; i < 2; i++) {
+    m.names[i] = r.str(14);
+    m.macro[i] = r.f32();
+    auto& e = m.env[i];
+    for (auto x : {&e.attack, &e.decay, &e.sustain, &e.release, &e.curve}) *x = r.f32();
+    e.mode = r.u8();
+    e.retrigger = flag();
+  }
+  for (auto& l : m.lfo) {
+    for (auto x : {&l.hz, &l.phase, &l.delay, &l.fade, &l.width, &l.smooth}) *x = r.f32();
+    l.shape = r.u8();
+    l.sync = r.u8();
+    l.retrigger = flag();
+    l.unipolar = flag();
+  }
+  for (auto& a : m.routes) {
+    a.source = r.u8();
+    a.dest = r.u16();
+    a.depth = r.f32();
+    a.bypass = flag();
+  }
+  return valid && r.ok() && r.at_end() && valid_matrix(m);
+}
 }  // namespace
 
 std::vector<uint8_t> save_project(const Project& p) {
@@ -301,6 +386,17 @@ std::vector<uint8_t> save_project(const Project& p, const SessionFileLayout* ses
   }
 #endif
 
+  // Optional, file-order track index. Omit for legacy tracks, keeping their bytes unchanged.
+  for (size_t i = 0; i < p.tracks.size(); ++i) {
+    const auto& m = p.tracks[i].matrix;
+    if (m == Matrix{}) continue;
+    if (i >= kMaxTracks || !valid_matrix(m)) return {};
+    c = w.begin_chunk("MMTX");
+    w.u16(1);
+    w.u16(uint16_t(i));
+    write_matrix(w, m);
+    w.end_chunk(c);
+  }
   for (const Clip& cl : p.clips) {
     // One payload per Clip ID. An old reader skips SCLP but sees shared Arrangement clips as usual.
     const bool standalone = cl.session_only && std::none_of(p.tracks.begin(), p.tracks.end(), [&](const Track& track) {
@@ -502,6 +598,7 @@ bool load_project(const uint8_t* data, size_t size, Project& out, std::string& e
   bool have_standalone = false;
   bool have_song = false;
   int action_features = -1;
+  bool matrix_seen[kMaxTracks]{};
   bool have_grain_tail = false;
   int grain_features = -1;
   int fill_tracks = -1;
@@ -766,6 +863,14 @@ bool load_project(const uint8_t* data, size_t size, Project& out, std::string& e
         have_grain_tail = true;
       }
       if (r.ok() && p.tracks.size() < size_t(kMaxTracks)) p.tracks.push_back(std::move(t));
+    } else if (std::memcmp(tag, "MMTX", 4) == 0) {
+      auto version = r.u16(), index = r.u16();
+      if (version != 1 || index >= p.tracks.size() || index >= kMaxTracks || matrix_seen[index] ||
+          !read_matrix(r, p.tracks[index].matrix)) {
+        error = "Invalid modulation matrix";
+        return false;
+      }
+      matrix_seen[index] = true;
     } else if (std::memcmp(tag, "CLIP", 4) == 0 || (session && std::memcmp(tag, "SCLP", 4) == 0)) {
       Clip cl;
       cl.session_only = std::memcmp(tag, "SCLP", 4) == 0;

@@ -123,6 +123,7 @@ add_library(twill_core STATIC
   src/app/FactoryCollections.cpp
   src/app/AppCollections.cpp
   src/app/InstrumentView.cpp
+  src/app/MatrixView.cpp
   src/app/MixerView.cpp
   src/app/DrumQuick.cpp
   src/app/PianoRollView.cpp

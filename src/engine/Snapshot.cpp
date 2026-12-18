@@ -8,7 +8,7 @@
 
 namespace twill {
 
-void SnapSampler::set(ParamId id, float v) {
+void SnapSamplerParams::set(ParamId id, float v) {
   // A real-time overlay, not an edit to the instrument. Never construct a string-owning kit here.
   // Keep start/end overrides independent of insertion order; start_sampler bounds the final frames.
   const ParamInfo* info = param_info(id);
@@ -193,6 +193,8 @@ std::unique_ptr<Snapshot> build_snapshot(const Project& p, int max_tracks, uint6
     st.send_reverb = t.send_reverb;
     st.timing_ms = t.timing_ms;
     st.swing = t.swing == kSwingSong ? p.swing : t.swing;
+    st.matrix = t.matrix;
+    st.matrix_mask = t.matrix.mask();
     for (int m = 0; m < kModulators; ++m) st.mods[m] = t.mods[m];
     st.midi_channel = t.midi_channel;
     st.midi_cc[0] = t.midi_cc[0];

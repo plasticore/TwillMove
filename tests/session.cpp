@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <fcntl.h>
 #include <filesystem>
 #include <new>
@@ -897,6 +898,56 @@ void ui_launch_quantization() {
   CHECK(reopened.start());
   CHECK(reopened.setting("session.launch_bars") == "2" && !reopened.engine().playing());
   reopened.stop();
+}
+
+// The production handheld opts in. Exercise both the App gate and the same voice
+// workload with and without helpers, including partial 12-sample grids.
+void session_voice_parallelism() {
+  struct Host : NullPlatform {
+    int audio_helper_threads() const override { return 3; }
+    bool session_voice_workers() const override { return true; }
+  } host;
+  {
+    App app(host, true);
+    CHECK(app.start());
+    CHECK(app.engine().workers() == 3);
+    app.stop();
+  }
+
+  Project p;
+  for (int model : {0, 8, 12, 13}) {
+    auto& t = p.tracks.emplace_back();
+    t.voices = 4;
+    t.macro.engine = model;
+    t.tone.amp_mode = 1;
+    t.tone.release = .8f;
+    t.tone.filter = FilterType::LowPass;
+    t.tone.drive = .3f;
+  }
+  auto serial = std::make_unique<Engine>(32, 16);
+  auto parallel = std::make_unique<Engine>(32, 16);
+  parallel->start_workers(3);
+  for (auto* e : {serial.get(), parallel.get()}) CHECK(e->submit(build_snapshot(p, 8, 1)));
+  for (int k = 0; k < 64; ++k) {
+    if (k % 8 == 1) {
+      for (int i = 0; i < 4; ++i) for (int j : {0, 7}) {
+        const int note = 48 + i * 3 + j + k / 8;
+        for (auto* e : {serial.get(), parallel.get()}) {
+          if (k > 1) e->live_note(i, note - 1, 0);
+          e->live_note(i, note, 90);
+        }
+      }
+    }
+    const int frames = k % 3 == 0 ? 257 : 2048;
+    float a[4096], b[4096];
+    serial->render(a, frames);
+    parallel->render(b, frames);
+    CHECK(std::memcmp(a, b, sizeof(float) * 2 * frames) == 0);
+    CHECK(serial->active_voices() == parallel->active_voices());
+    // The second chord overlaps eight tails. Later steals also render short
+    // fades from the reserve pool, which are included in active_voices().
+    if (k == 10) CHECK(parallel->active_voices() == 16);
+  }
 }
 
 void ui_and_pressure() {
@@ -2852,6 +2903,7 @@ int main() {
   ui_copy_section_with_trailing_rest();
   overdub_content();
   ui_launch_quantization();
+  session_voice_parallelism();
   ui_and_pressure();
   ui_performance_brick_keys();
   ui_recall();

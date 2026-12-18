@@ -529,6 +529,18 @@ std::vector<InstrumentView::Row> InstrumentView::rows() {
   out.push_back(timing);
   out.push_back(swing);
 
+  if (has_sound_preset(t)) {
+    Row matrix;
+    matrix.label = "Mod Matrix";
+    matrix.value = [&app, track] {
+      int n = 0;
+      for (const auto& r : app.project().tracks[size_t(track)].matrix.routes) n += r.source != 0;
+      return std::to_string(n) + " / 8    L1+A";
+    };
+    matrix.press = [this] { open_matrix(); };
+    out.push_back(matrix);
+  }
+  // Legacy slots still belong to imported tracks and can be edited independently.
   // Modulators.
   const std::vector<ParamId> dests = mod_destinations(t.instrument, t.sampler.mode == SamplerMode::Grain);
   for (int i = 0; i < kModulators; ++i) {
@@ -782,6 +794,23 @@ void InstrumentView::browser_input() {
 // --- Input ------------------------------------------------------------------------------------
 
 void InstrumentView::handle_input() {
+  if (matrix_open()) {
+    const auto& in = app_.input();
+    if (in.pressed(kR)) matrix_back_pending_ = true;
+    if (in.pressed(kUp | kDown | kLeft | kRight | kA | kB | kX | kY | kL)) matrix_back_pending_ = false;
+    if (in.released(kR) && matrix_back_pending_) {
+      matrix_back_pending_ = false;
+      matrix_key(kL, true);
+      return;
+    }
+    for (auto k : {kUp, kDown, kLeft, kRight, kA, kB, kX, kY, kL})
+      if ((k == kUp || k == kDown || k == kLeft || k == kRight) ? in.pressed_or_repeat(k) : in.pressed(k)) {
+        matrix_key(k, in.held(kR));
+        break;
+      }
+    return;
+  }
+  matrix_track_ = -1;
   if (browser_open_) return browser_input();
   if (recorder_open_) return recorder_input();
 #if TWILL_PLUGINS
@@ -793,6 +822,10 @@ void InstrumentView::handle_input() {
   sel_ = std::max(0, std::min(sel_, n - 1));
   bool changed = false;
 
+  if (in.held(kL) && in.pressed(kA)) {
+    open_matrix();
+    return;
+  }
   if (in.held(kL) && in.pressed(kX | kY)) {
     if (in.pressed(kX)) app_.open_collection_browser();
     else app_.open_voice_macros();
@@ -820,6 +853,9 @@ void InstrumentView::handle_input() {
 }
 
 std::vector<Hint> InstrumentView::hints() const {
+  if (matrix_open())
+    return {{"L/R", "page"}, {"R+arrows", "fine"}, {"A", "edit"}, {"X", matrix_page_ ? "reset" : "bypass"},
+            {"Y", "listen"}, {"B", "back"}};
 #if TWILL_PLUGINS
   if (plugins_open_) return {{"Up/Down", "move"}, {"R+Up/Down", "by 10"}, {"A", "pick"}, {"B", "cancel"}};
 #endif
@@ -838,12 +874,20 @@ std::vector<Hint> InstrumentView::hints() const {
   if (browser_open_)
     return {{"A", "open/pick"}, {"Y", "listen"}, {"B", "up a folder"}, {"X", "cancel"}, {"Left/Right", "top/end"},
             {"R+Up/Down", "by 10"}};
-  if (app_.input().held(kL)) return {{"L1+X", "Sounds"}, {"L1+Y", "Sound macros"}};
+  if (app_.input().held(kL)) return {{"L1+A", "Matrix"}, {"L1+X", "Sounds"}, {"L1+Y", "Sound macros"}};
   return {{"L1+X", "Sounds"}, {"L1+Y", "Macros"}, {"A", "browse"}, {"B", "reset"}, {"Y", "listen"},
           {"X", "track"}};
 }
 
 void InstrumentView::tick() {
+  if (matrix_open()) {
+    auto now = app_.platform().micros();
+    if (now - matrix_draw_time_ >= 33333) {
+      matrix_draw_time_ = now;
+      app_.invalidate(app_.content_rect());
+    }
+    return;
+  }
   if (recorder_open_ && recorder_) {
     // The track it records into is gone or another is shown: put away.
     const int shown_track = app_.track();
@@ -896,6 +940,7 @@ void InstrumentView::tick() {
 // --- Drawing ----------------------------------------------------------------------------------
 
 void InstrumentView::draw(Canvas& c) {
+  if (matrix_open()) return draw_matrix(c);
   const Theme& th = app_.theme();
   const Rect content = app_.content_rect();
   if (browser_open_) return draw_browser(c, content);
@@ -1782,6 +1827,32 @@ void InstrumentView::set_from_bar(const Row& row, const Rect& bar, int x) {
 }
 
 void InstrumentView::pointer(const Gesture& g) {
+  if (matrix_open()) {
+    auto r = app_.content_rect();
+    if (g.kind == Gesture::Wheel) matrix_key(g.wheel_y > 0 ? kLeft : kRight, g.shift);
+    if (g.kind != Gesture::Tap) return;
+    if (g.button == 2) {
+      matrix_key(kB, false);
+      return;
+    }
+    int y = (g.y - r.y) * 13 / r.h;
+    if (y == 0) {
+      matrix_page_ = std::clamp((g.x - r.x) * 8 / r.w, 0, 7);
+      matrix_field_ = matrix_col_ = 0;
+    } else if (y >= 2 && y <= 9) {
+      if (matrix_page_) {
+        matrix_field_ = y - 2;
+        matrix_key(g.x < r.x + r.w / 2 ? kLeft : kRight, g.shift);
+      } else {
+        matrix_row_ = y - 2;
+        matrix_col_ = (g.x - r.x) * 100 / r.w < 29 ? 1 : (g.x - r.x) * 100 / r.w < 63 ? 2 : 0;
+        if (g.taps > 1) matrix_key(kRight, g.shift);
+      }
+    } else
+      matrix_key(kY, false);
+    app_.invalidate(r);
+    return;
+  }
   if (browser_open_) return pointer_browser(g);
 #if TWILL_PLUGINS
   if (plugins_open_) return pointer_browser(g);
@@ -2203,7 +2274,11 @@ void InstrumentView::close_recorder() {
   app_.invalidate_all();
 }
 
-void InstrumentView::leave() { close_recorder(); }
+void InstrumentView::leave() {
+  if (matrix_track_ >= 0) app_.engine().matrix_focus(-1);
+  matrix_track_ = -1;
+  close_recorder();
+}
 
 std::vector<InstrumentView::Row> InstrumentView::recorder_rows() {
   App& app = app_;

@@ -91,7 +91,8 @@ bool App::start() {
   validate_open_clips();
 
   engine_ = std::make_unique<Engine>(p_.max_voices(), p_.max_synth_voices());
-  if (const int helpers = p_.audio_helper_threads(); helpers > 0 && !session_prototype_) {
+  if (const int helpers = p_.audio_helper_threads();
+      helpers > 0 && (!session_prototype_ || p_.session_voice_workers())) {
     engine_->start_workers(helpers, p_.audio_helper_priority(), p_.audio_real_time());
     p_.log("voices render on %d threads", engine_->workers() + 1);
   }
@@ -644,21 +645,42 @@ bool default_track_name(const std::string& name) {
 }
 }  // namespace
 
-void App::open_sound_presets(int track) {
+std::vector<std::string> App::atlas_banks(bool kit) {
+  std::vector<std::string> names;
+  std::vector<Platform::DirEntry> entries;
+  const auto root = std::string(kit ? kKitsFolder : kSoundsFolder) + "/Atlas";
+  p_.list_dir(root.c_str(), entries);
+  for (const auto& e : entries) {
+    if (e.is_dir && e.name.size() > 3 && e.name.size() <= 24 &&
+        e.name.find_first_not_of("0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ -") == std::string::npos)
+      names.push_back(e.name);
+  }
+  std::sort(names.begin(), names.end());
+  return names;
+}
+
+void App::open_sound_presets(int track, std::string bank) {
   if (track < 0 || track >= int(project_.tracks.size())) return;
   const bool kit = is_kit(project_.tracks[size_t(track)]);
-  const char* folder = kit ? kKitsFolder : kSoundsFolder;
+  std::string folder = kit ? kKitsFolder : kSoundsFolder;
+  if (!bank.empty()) folder += "/Atlas/" + bank;
   const std::string ext = kit ? ".twillkit" : ".twillsound";
   std::vector<InspectorField> list;
   auto none = [] { return std::string(""); };
-  if (kit) {
+  if (kit && bank.empty()) {
     list.push_back({"Factory kit", none, nullptr, [this, track] {
                       Track t = factory_kit_track();
                       load_sound_preset(track, t, "Factory kit");
                     }});
   }
   std::vector<Platform::DirEntry> entries;
-  p_.list_dir(folder, entries);
+  if (bank.empty()) {
+    for (const auto& group : atlas_banks(kit))
+      list.push_back({"Atlas " + group, none, nullptr, [this, track, group] {
+                        open_sound_presets(track, group);
+                      }});
+  }
+  p_.list_dir(folder.c_str(), entries);
   for (const auto& e : entries) {
     if (e.is_dir || e.name.size() <= ext.size() || e.name.compare(e.name.size() - ext.size(), ext.size(), ext) != 0) continue;
     const std::string name = e.name.substr(0, e.name.size() - ext.size());
@@ -677,7 +699,7 @@ void App::open_sound_presets(int track) {
   }
   if (list.empty())
     list.push_back({kit ? "No saved kits yet" : "No saved sound presets yet", none, nullptr});
-  open_inspector(kit ? "Load a kit" : "Load a sound preset", std::move(list));
+  open_inspector(bank.empty() ? (kit ? "Load a kit" : "Load a sound preset") : bank, std::move(list));
 }
 
 void App::load_sound_preset(int track, const Track& sound, const std::string& name) {
@@ -706,7 +728,31 @@ void App::load_sound_preset(int track, const Track& sound, const std::string& na
   if (default_track_name(t.name)) t.name = name;  // a name chosen for the track stays
   if (!(t == project_.tracks[size_t(track)])) history_.change_track(track, t);
   message("Loaded \"" + name + "\"");
-  listen(track);
+  multi_preview_track_ = -1;
+  if (t.instrument == InstrumentType::Sampler && t.sampler.mode == SamplerMode::Multi) {
+    if (audio_ok_ && !engine_->playing() && !engine_->play_start_pending()) {
+      multi_preview_track_ = track;
+      multi_preview_revision_ = history_.revision();
+    }
+  } else {
+    listen(track);
+  }
+}
+
+void App::update_multi_preview() {
+  const int index = multi_preview_track_;
+  if (index < 0) return;
+  if (!audio_ok_ || !inspector_open() || index != track_ || index >= int(project_.tracks.size()) ||
+      engine_->playing() || engine_->play_start_pending() || history_.revision() != multi_preview_revision_) {
+    multi_preview_track_ = -1;
+    return;
+  }
+  const auto& path = project_.tracks[size_t(index)].sampler.preset;
+  if (multisample_loading(path) || synced_loads_ != loads_done_ || synced_revision_ != multi_preview_revision_ ||
+      engine_->playing_revision() < snapshot_counter_) return;
+  multi_preview_track_ = -1;
+  if (multisamples_.count(path)) listen(index);
+  else message("Could not load multisample", 3);
 }
 
 void App::save_sound_preset(int track) {
@@ -2288,6 +2334,7 @@ void App::step_sound(int track, int step) {
 // --- Inspector ------------------------------------------------------------------------------
 
 void App::open_inspector(std::string title, std::vector<InspectorField> fields, std::string note) {
+  multi_preview_track_ = -1;
   if (voices_.track >= 0) cancel_voice();
   if (draft_preview_) { stop_capture_preview(); draft_preview_ = false; }
   if (music_capture_panel() && title != inspector_title_) stop_capture_preview();
@@ -2315,6 +2362,7 @@ void App::select_inspector_row(int row) {
 }
 
 void App::close_inspector() {
+  multi_preview_track_ = -1;
   if (voices_.track >= 0) cancel_voice();
   if (draft_preview_) { stop_capture_preview(); draft_preview_ = false; }
   if (music_capture_panel()) stop_capture_preview();
@@ -2937,6 +2985,7 @@ bool App::frame(const InputState& state, Canvas& canvas) {
   }
   sync_engine();
   update_voice_browser();
+  update_multi_preview();
   engine_->collect_garbage();
   free_unused_samples();
 #if TWILL_PLUGINS

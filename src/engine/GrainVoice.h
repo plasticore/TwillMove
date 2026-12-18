@@ -16,8 +16,9 @@ struct GrainVoice {
   static constexpr int kMaxGrains = 4;
   void reset() noexcept { *this = {}; }
 
-  void render(const SampleData& sample, int begin, int end, bool reverse, double rate,
-              float position, float size, float density, bool emit, float* left, float* right, int n) noexcept {
+  void render(const SampleData& sample, int begin, int end, bool reverse, double rate, float position, float size,
+              float density, bool emit, float* left, float* right, int n, float spray = 0, float scatter = 0,
+              float spread = 0) noexcept {
     constexpr int sample_rate = 48000;
     const int interval = int(sample_rate / (2.f + 78.f * std::clamp(density, 0.f, 1.f)));
     // Bound pitch excursions; clamp grain duration so every interpolated read stays in the region.
@@ -32,12 +33,23 @@ struct GrainVoice {
         if (duration >= 3) {
           for (auto& g : grains_) {
             if (g.left) continue;
-            const double travel = (duration - 1) * inc;
-            const double centre = begin + double(std::clamp(position, 0.f, 1.f)) * (end - begin - 1);
+            const auto noise = [this]() {
+              seed_ = seed_ * 1664525u + 1013904223u;
+              return float(seed_ >> 8) / 8388608.f - 1;
+            };
+            const double speed =
+                scatter == 0 ? inc
+                             : std::clamp(inc * std::exp2(std::clamp(scatter, -1.f, 1.f) * noise()), .0625, 8.);
+            const float pan = spread == 0 ? 0 : std::clamp(spread, -1.f, 1.f) * noise();
+            g.left_gain = 1 - std::max(pan, 0.f);
+            g.right_gain = 1 + std::min(pan, 0.f);
+            const double travel = std::min(double(end - begin - 1), (duration - 1) * speed);
+            const float centre_pos = position + (spray == 0 ? 0 : noise() * spray);
+            const double centre = begin + double(std::clamp(centre_pos, 0.f, 1.f)) * (end - begin - 1);
             const double first = std::clamp(centre - travel * .5, double(begin),
                                            std::max(double(begin), double(end - 1) - travel));
             g.pos = first + (reverse ? travel : 0);
-            g.step = reverse ? -inc : inc;
+            g.step = (reverse ? -1 : 1) * std::min(speed, travel / (duration - 1));
             g.left = duration;
             g.win = 0;
             g.win_step = 64.f / (duration - 1);
@@ -58,8 +70,8 @@ struct GrainVoice {
             (window_[w] + (window_[w + 1] - window_[w]) * (g.win - w)) * (1.f / 32767.f);
         const float gain = hann * g.gain;
         const float a_l = sample.left(a), a_r = sample.right(a);
-        l += gain * (a_l + (sample.left(b) - a_l) * frac);
-        r += gain * (a_r + (sample.right(b) - a_r) * frac);
+        l += gain * g.left_gain * (a_l + (sample.left(b) - a_l) * frac);
+        r += gain * g.right_gain * (a_r + (sample.right(b) - a_r) * frac);
         g.pos += g.step;
         g.win += g.win_step;
         --g.left;
@@ -70,7 +82,13 @@ struct GrainVoice {
   }
 
  private:
-  struct Grain { double pos = 0, step = 0; int left = 0; float win = 0, win_step = 0, gain = 0; };
+  uint32_t seed_ = 0x92d68ca2u;
+  struct Grain {
+    float left_gain = 1, right_gain = 1;
+    double pos = 0, step = 0;
+    int left = 0;
+    float win = 0, win_step = 0, gain = 0;
+  };
   std::array<Grain, kMaxGrains> grains_{};
   int countdown_ = 0;
   static constexpr int16_t window_[65] = {

@@ -26,6 +26,7 @@
 #include "engine/Sample.h"
 #include "engine/Snapshot.h"
 #include "engine/VoiceDsp.h"
+#include "engine/MatrixDsp.h"
 #include "engine/PerformanceMacro.h"
 #include "model/PerformanceArp.h"
 #include "model/SessionTake.h"
@@ -194,6 +195,12 @@ class Engine {
   float load_highest() const { return load_max_.load(std::memory_order_relaxed); }
   uint32_t late_blocks() const { return late_.load(std::memory_order_relaxed); }
   // Plays a note on a track now, whether or not the transport is running.
+  void matrix_focus(int t) { matrix_focus_.store(t, std::memory_order_relaxed); }
+  float matrix_meter(int t, int source) const {
+    return t >= 0 && t < kMaxTracks && source >= 0 && source < MCount + 3
+               ? matrix_meter_[t][source].load(std::memory_order_relaxed) / 32767.f
+               : 0;
+  }
   void audition(int track, uint8_t pitch, float seconds, MixInputTarget mix = {});
   // Plays a sample as it is (the sample browser). The caller keeps it alive until it has finished
   // or preview(nullptr) has been called and a callback has passed.
@@ -320,8 +327,10 @@ class Engine {
     uint64_t released = 0;     // sample clock at note off, to tell a note that ends where the next begins
     Adsr env;
     ToneStage tone;
+    float cached_pan = -2, pan_l = 0, pan_r = 0;
     // Modulators. A legato note carries them on from the note before.
     uint64_t mod_started = 0;  // sample clock the modulator envelopes run from
+    MatrixVoice mx;
     float mod_phase[kModulators] = {};
     float mod_random[kModulators] = {};
     float mod_out[kModulators] = {};
@@ -374,7 +383,7 @@ class Engine {
   void start_voice(Voice& v, int track, const Note& n, int64_t gate, bool legato, int zone = -1,
                    const SnapClip* source = nullptr, bool arp_generated = false, bool audition = false,
                    uint64_t fill_owner = 0);
-  bool start_sampler(Voice& v, const SnapTrack& t, const SnapSampler& sampler, const Note& n, int zone);
+  bool start_sampler(Voice& v, const SnapTrack& t, const SnapSamplerParams& sampler, const Note& n, int zone);
   // A multisample's note: a voice for each zone it plays (layers, a round robin's turn), the track's
   // polyphony counted in notes. True if it's a multisample track (whether or not anything played).
   bool start_multi(int track, const SnapTrack& t, const Note& n, int64_t gate, int live_owner, uint64_t run = 0,
@@ -418,6 +427,7 @@ class Engine {
   alignas(64) std::atomic<int> job_done_{0};
   alignas(64) std::atomic<bool> in_callback_{false};
   std::atomic<bool> quit_workers_{false};
+  std::atomic<uint32_t> wake_epoch_{0};
   std::mutex wake_mutex_;
   std::condition_variable wake_;
   // LFOs that don't restart with each note: one phase per track, a grid block at a time.
@@ -772,6 +782,9 @@ class Engine {
 
   // Audio thread.
   Snapshot* snap_ = nullptr;
+  MatrixFrame matrix_frames_[kMaxTracks]{};
+  std::atomic<int> matrix_meter_[kMaxTracks][MCount + 3]{};
+  std::atomic<int> matrix_focus_{-1};
   float track_lfo_phase_[kMaxTracks][kModulators] = {};
   float track_lfo_random_[kMaxTracks][kModulators] = {};
   std::vector<std::unique_ptr<Voice>> voices_;

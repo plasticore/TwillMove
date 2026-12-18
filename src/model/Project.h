@@ -2,6 +2,7 @@
 // Plain data; the UI edits it through Edit commands (model/Edit.h) and the engine plays immutable
 // snapshots built from it (engine/Snapshot.h).
 #pragma once
+#include "model/Matrix.h"
 #include <array>
 #include <cstdint>
 #include <string>
@@ -404,6 +405,7 @@ struct Track {
   // Its own swing (see swing_tick()), or kSwingSong to follow the song's. Part of the music, not the
   // sound, so sound presets don't keep it (track chunk version 14).
   int swing = -1;
+  Matrix matrix;
   Modulator mods[kModulators];
   int midi_channel = 0;  // MIDI Out tracks: 0-15 (track chunk version 4)
   int midi_cc[2] = {1, 74};  // MIDI Out tracks: the controllers kParamMidiCcA/B send (version 5)
