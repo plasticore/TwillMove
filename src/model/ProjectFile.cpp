@@ -2,6 +2,7 @@
 #include "model/Session.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 
 namespace twill {
@@ -9,7 +10,7 @@ namespace twill {
 namespace {
 
 constexpr uint16_t kProjVersion = 10, kProjVersionWithScaleLock = 11, kProjVersionWithPerformanceMapping = 12;
-constexpr uint16_t kTrakVersion = 14, kTrakVersionWithPerformanceArp = 15;
+constexpr uint16_t kTrakVersion = 14, kTrakVersionWithPerformanceArp = 15, kTrakVersionWithGrain = 16;
 constexpr uint16_t kClipVersion = 2, kClipVersionWithMutedNotes = 3;
 constexpr uint16_t kSongVersion = 1;
 constexpr size_t kInsertFxFileBytes = 2 + 5 * 4;
@@ -121,6 +122,19 @@ bool read_insert_fx(Reader& r, InsertFxSettings& fx) {
   return r.ok() && bypass <= 1 && insert_fx_valid(fx);
 }
 
+bool grain_param(ParamId id) {
+  return id == kParamGrainPosition || id == kParamGrainSize || id == kParamGrainDensity;
+}
+
+bool grain_clip_data(const Project& p) {
+  for (const auto& clip : p.clips) {
+    for (const auto& lane : clip.lanes) if (grain_param(lane.param)) return true;
+    for (const auto& note : clip.notes)
+      for (int i = 0; i < note.num_locks; ++i) if (grain_param(note.locks[i].id)) return true;
+  }
+  return false;
+}
+
 }  // namespace
 
 std::vector<uint8_t> save_project(const Project& p) {
@@ -133,10 +147,24 @@ std::vector<uint8_t> save_project(const Project& p, const SessionFileLayout* ses
   const bool fill_layout = session && session->has_fill();
   const bool inserts = has_insert_fx_settings(p);
   const bool mix_layout = inserts || has_mix_routing(p);
+  auto grain_tail = [](const Track& t) {
+    const auto& sm = t.sampler;
+    const SamplerSettings defaults;
+    for (const auto& mod : t.mods) if (grain_param(mod.dest)) return true;
+    return sm.mode == SamplerMode::Grain || sm.grain_position != defaults.grain_position ||
+        sm.grain_size != defaults.grain_size || sm.grain_density != defaults.grain_density;
+  };
+  const bool has_grain = grain_clip_data(p) || std::any_of(p.tracks.begin(), p.tracks.end(), grain_tail);
   Writer w;
   w.tag("TWIL");
-  w.u32(!p.actions.empty() ? kProjectFormatActions : fill_layout ? kProjectFormatFill : mix_layout ? kProjectFormatRouting : kProjectFormatLegacy);
+  w.u32(has_grain ? kProjectFormatGrain : !p.actions.empty() ? kProjectFormatActions : fill_layout ? kProjectFormatFill : mix_layout ? kProjectFormatRouting : kProjectFormatLegacy);
 
+  if (has_grain) {
+    const size_t g = w.begin_chunk("GRNE");
+    w.u16(1);
+    w.u8((fill_layout ? 1 : 0) | (mix_layout ? 2 : 0) | (!p.actions.empty() ? 4 : 0));
+    w.end_chunk(g);
+  }
   size_t c = w.begin_chunk("PROJ");
   // Opt in only to tails the song actually needs. Legacy files and sound presets keep their
   // old bytes until the project uses a new setting.
@@ -175,8 +203,11 @@ std::vector<uint8_t> save_project(const Project& p, const SessionFileLayout* ses
   for (const Track& t : p.tracks) {
     if (!perf_arp_valid(t.performance_arp)) return {};  // never publish a truncated/invalid enum as a default
     const bool custom_arp = t.performance_arp != PerfArpSettings{};
+    const bool custom_grain = grain_tail(t);
+    if (custom_grain) for (float v : {t.sampler.grain_position, t.sampler.grain_size, t.sampler.grain_density})
+      if (!std::isfinite(v) || v < 0 || v > 1) return {};
     c = w.begin_chunk("TRAK");
-    w.u16(custom_arp ? kTrakVersionWithPerformanceArp : kTrakVersion);
+    w.u16(custom_grain ? kTrakVersionWithGrain : custom_arp ? kTrakVersionWithPerformanceArp : kTrakVersion);
     w.str(t.name);
     w.u32(t.colour);
     w.u8(uint8_t(t.instrument));
@@ -240,7 +271,7 @@ std::vector<uint8_t> save_project(const Project& p, const SessionFileLayout* ses
       for (float v : {k.send_chorus, k.send_delay, k.send_reverb}) w.f32(v);
     w.i32(t.timing_ms);                                      // version 13
     w.u8(t.swing == kSwingSong ? 255 : uint8_t(t.swing));  // version 14: 255 the song's
-    if (custom_arp) {
+    if (custom_arp || custom_grain) {
       // Version 15: only the five authored defaults. No play state, latch, owners or receipts.
       const auto& a = t.performance_arp;
       w.u8(uint8_t(a.mode));
@@ -249,6 +280,7 @@ std::vector<uint8_t> save_project(const Project& p, const SessionFileLayout* ses
       w.u8(uint8_t(a.pattern));
       w.u8(uint8_t(a.chord));
     }
+    if (custom_grain) for (float v : {sm.grain_position, sm.grain_size, sm.grain_density}) w.f32(v);
     w.end_chunk(c);
   }
 #if TWILL_PLUGINS
@@ -444,7 +476,7 @@ bool load_project(const uint8_t* data, size_t size, Project& out, std::string& e
   }
   const uint32_t format = r.u32();
   if (!r.ok() || (format != kProjectFormatLegacy &&
-      ((format != kProjectFormatRouting && format != kProjectFormatFill && format != kProjectFormatActions) ||
+      ((format != kProjectFormatRouting && format != kProjectFormatFill && format != kProjectFormatActions && format != kProjectFormatGrain) ||
        std::memcmp(tag, "TWIL", 4) != 0))) {
     error = "project file is from a newer version of the app";
     return false;
@@ -470,6 +502,8 @@ bool load_project(const uint8_t* data, size_t size, Project& out, std::string& e
   bool have_standalone = false;
   bool have_song = false;
   int action_features = -1;
+  bool have_grain_tail = false;
+  int grain_features = -1;
   int fill_tracks = -1;
   int route_tracks = -1;  // ROUT need not follow TRAK; bind its file-order IDs only after all tracks exist.
   std::array<uint8_t, kMaxTracks> routes{};
@@ -490,7 +524,13 @@ bool load_project(const uint8_t* data, size_t size, Project& out, std::string& e
     const size_t stop = start + len;
     r.set_end(stop);  // fields past a chunk's end read as failures, not as the next chunk
 
-    if (std::memcmp(tag, "PROJ", 4) == 0) {
+    if (std::memcmp(tag, "GRNE", 4) == 0) {
+      if (format != kProjectFormatGrain || grain_features >= 0 || len != 3 || r.u16() != 1) {
+        error = "invalid grain project requirements";
+        return false;
+      }
+      grain_features = r.u8();
+    } else if (std::memcmp(tag, "PROJ", 4) == 0) {
       const uint16_t version = r.u16();  // each version appends fields to the previous one
       proj_version = version;
       p.name = r.str();
@@ -544,7 +584,7 @@ bool load_project(const uint8_t* data, size_t size, Project& out, std::string& e
       const auto version = r.u16();
       const int count = r.u16();
       const int features = r.u8();
-      if (!r.ok() || format != kProjectFormatActions || action_features >= 0 || version != 1 ||
+      if (!r.ok() || (format != kProjectFormatActions && format != kProjectFormatGrain) || action_features >= 0 || version != 1 ||
           count < 1 || count > kMaxActions || (features & ~3) || len != size_t(5 + count * 11)) {
         error = "invalid or unsupported Arrangement actions";
         return false;
@@ -642,7 +682,13 @@ bool load_project(const uint8_t* data, size_t size, Project& out, std::string& e
       }
       if (version >= 2) {
         SamplerSettings& sm = t.sampler;
-        sm.mode = SamplerMode(std::min<uint8_t>(r.u8(), 3));
+        const uint8_t sampler_mode = r.u8();
+        if (format == kProjectFormatGrain && (sampler_mode > 4 ||
+            (sampler_mode == 4 && version != kTrakVersionWithGrain))) {
+          error = "invalid grain sampler mode";
+          return false;
+        }
+        sm.mode = SamplerMode(std::min<uint8_t>(sampler_mode, format == kProjectFormatGrain ? 4 : 3));
         sm.sample = r.str();
         sm.root = r.u8() & 127;
         for (float* v : {&sm.fine, &sm.start, &sm.end, &sm.loop_start, &sm.loop_end}) *v = r.f32();
@@ -706,6 +752,18 @@ bool load_project(const uint8_t* data, size_t size, Project& out, std::string& e
           error = "invalid or truncated track arpeggiator settings";
           return false;  // leave caller's existing project untouched
         }
+      }
+      if (format == kProjectFormatGrain && (version < 14 || version > kTrakVersionWithGrain)) {
+        error = "unsupported grain track version";
+        return false;
+      }
+      if (version == kTrakVersionWithGrain) {
+        if (format != kProjectFormatGrain) { error = "missing grain project format"; return false; }
+        for (float* v : {&t.sampler.grain_position, &t.sampler.grain_size, &t.sampler.grain_density}) {
+          *v = r.f32();
+          if (!r.ok() || !std::isfinite(*v) || *v < 0 || *v > 1) { error = "invalid grain settings"; return false; }
+        }
+        have_grain_tail = true;
       }
       if (r.ok() && p.tracks.size() < size_t(kMaxTracks)) p.tracks.push_back(std::move(t));
     } else if (std::memcmp(tag, "CLIP", 4) == 0 || (session && std::memcmp(tag, "SCLP", 4) == 0)) {
@@ -860,7 +918,13 @@ bool load_project(const uint8_t* data, size_t size, Project& out, std::string& e
     error = "project file has no project settings";
     return false;
   }
-  if (format == kProjectFormatActions &&
+  if (format == kProjectFormatGrain && ((!have_grain_tail && !grain_clip_data(p)) ||
+      grain_features != ((fill_tracks >= 0 ? 1 : 0) | (route_tracks >= 0 ? 2 : 0) |
+                         (action_features >= 0 ? 4 : 0)))) {
+    error = "missing grain settings or required project features";
+    return false;
+  }
+  if ((format == kProjectFormatActions || (format == kProjectFormatGrain && action_features >= 0)) &&
       action_features != ((fill_tracks >= 0 ? 1 : 0) | (route_tracks >= 0 ? 2 : 0))) {
     error = "missing Arrangement actions or required project features";
     return false;

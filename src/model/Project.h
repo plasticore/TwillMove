@@ -46,6 +46,9 @@ enum ParamId : uint16_t {
   kParamLoopMode = 27,
   kParamReverse = 28,
   kParamSamplerMode = 29,
+  kParamGrainPosition = 31,
+  kParamGrainSize = 32,
+  kParamGrainDensity = 33,
   kParamSliceMode = 30,  // 0: equal slices, 1: at transients
   // Every instrument: filter, drive, amp envelope.
   kParamFilterType = 40,
@@ -206,7 +209,7 @@ constexpr int kMaxLanesPerClip = 8;
 // Parameters a lane can automate on an instrument (and the mixer's), in menu order. Every track's
 // lanes can also automate the effects and master (mix_automatable_params()); a lane for one of
 // those on any playing clip sets it for the whole mix.
-std::vector<ParamId> automatable_params(InstrumentType t);
+std::vector<ParamId> automatable_params(InstrumentType t, bool grain = false);
 // Instrument parameters which a trigger can actually change (not track/master controls).
 std::vector<ParamId> lockable_params(const Track& track);
 const std::vector<ParamId>& mix_automatable_params();
@@ -273,12 +276,13 @@ struct MacroSettings {
 };
 
 // Multi: a multisample, its zones read from a sample library's preset (model/Multisample.h).
-enum class SamplerMode : uint8_t { Single = 0, Slice = 1, Kit = 2, Multi = 3 };
+enum class SamplerMode : uint8_t { Single = 0, Slice = 1, Kit = 2, Multi = 3, Grain = 4 };
 enum class LoopMode : uint8_t { Off = 0, Forward = 1, PingPong = 2 };
 // LowHighPass: a low-pass into a high-pass, no resonance; cutoff is the low-pass's, hp_cutoff the
 // high-pass's.
 enum class FilterType : uint8_t { Off = 0, LowPass = 1, BandPass = 2, HighPass = 3, LowHighPass = 4 };
 
+constexpr int kGrainHeldVoices = 3;
 constexpr int kKitSlots = 16;  // kit slot i plays on note kKitFirstNote + i
 constexpr int kKitFirstNote = 36;
 
@@ -310,6 +314,7 @@ struct SamplerSettings {
   int slices = 16;              // equal: how many; at transients: the most there can be
   bool slice_transients = false;  // track chunk version 6
   KitSlot kit[kKitSlots];
+  float grain_position = 0.35f, grain_size = 0.18f, grain_density = 0.34f;
   std::string preset;  // Multi: the preset file, as `sample` is named (track chunk version 10)
   bool operator==(const SamplerSettings& o) const;
   float get(ParamId id) const;
@@ -344,7 +349,7 @@ float lfo_hz(float rate);                  // free-running rate
 float lfo_sync_beats(float rate, float bar_beats = 4);
 std::string lfo_rate_text(const Modulator& m);
 // Parameters a modulator can drive on an instrument, in menu order.
-std::vector<ParamId> mod_destinations(InstrumentType t);
+std::vector<ParamId> mod_destinations(InstrumentType t, bool grain = false);
 
 // The part every instrument shares after its sound source (design §6).
 struct ToneSettings {

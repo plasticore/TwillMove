@@ -590,7 +590,8 @@ void PianoRollView::open_clip_settings() {
                     [this, &app, live](int step, bool) {
                       // Off, Velocity, then each automatable setting.
                       std::vector<int> options = {-1, 0};
-                      if (!live && !app.fill_roll()) for (ParamId pid : automatable_params(app.project().tracks[size_t(app.track())].instrument))
+                      if (!live && !app.fill_roll()) for (ParamId pid : automatable_params(app.project().tracks[size_t(app.track())].instrument,
+                                              app.project().tracks[size_t(app.track())].sampler.mode == SamplerMode::Grain))
                           options.push_back(int(pid));
                       auto it = std::find(options.begin(), options.end(), lane_);
                       int idx = it == options.end() ? 1 : int(it - options.begin());

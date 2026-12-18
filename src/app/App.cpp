@@ -2212,13 +2212,13 @@ void App::set_dark_mode(bool on) {
 // then MIDI out and, where the platform hosts any, Plugin.
 namespace {
 constexpr int kFirstSampler = PlaitsVoice::kNumEngines;
-constexpr int kMidiOutSound = kFirstSampler + 4;
+constexpr int kMidiOutSound = kFirstSampler + 5;
 }  // namespace
 
 int App::sound_index(const Track& t) {
   switch (t.instrument) {
     case InstrumentType::Macro: return t.macro.engine;
-    case InstrumentType::Sampler: return kFirstSampler + std::min(3, int(t.sampler.mode));
+    case InstrumentType::Sampler: return kFirstSampler + std::min(4, int(t.sampler.mode));
     case InstrumentType::MidiOut: return kMidiOutSound;
 #if TWILL_PLUGINS
     case InstrumentType::Plugin: return kMidiOutSound + 1;
@@ -2236,6 +2236,7 @@ const char* App::sound_name(const Track& t) {
         case SamplerMode::Slice: return "Slicer";
         case SamplerMode::Kit: return "Drum kit";
         case SamplerMode::Multi: return "Multisampler";
+        case SamplerMode::Grain: return "Grain sampler";
       }
       return "Sampler";
     case InstrumentType::MidiOut: return "MIDI out";

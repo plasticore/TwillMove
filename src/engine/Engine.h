@@ -19,6 +19,7 @@
 #include "audio/MusicCapture.h"
 #include "audio/SpscQueue.h"
 #include "audio/TapeDeck.h"
+#include "engine/GrainVoice.h"
 #include "engine/Effects.h"
 #include "engine/GroupMixer.h"
 #include "engine/PlaitsVoice.h"
@@ -334,6 +335,9 @@ class Engine {
     float last_peak = 0;       // the loudest sample in the last whole grid block
     // Sampler.
     const SampleData* sample = nullptr;
+    bool grain_mode = false;
+    float grain_fine_at_onset = 0;
+    GrainVoice grain;
     double pos = 0, inc = 1, base_inc = 1;
     int dir = 1;
     int begin = 0, end = 0, loop_a = 0, loop_b = 0;

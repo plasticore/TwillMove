@@ -138,10 +138,17 @@ void ArrangementView::open_track_settings(int track, int select_row) {
   const Track& tr = app.project().tracks[size_t(track)];
   const bool kit = tr.instrument == InstrumentType::Sampler && tr.sampler.mode == SamplerMode::Kit;
   fields.push_back({kit ? "Voices per drum" : "Voices",
-                    [&app, track] { return voices_label(app.project().tracks[size_t(track)].voices); },
+                    [&app, track] {
+                      const Track& t = app.project().tracks[size_t(track)];
+                      const bool grain = t.instrument == InstrumentType::Sampler && t.sampler.mode == SamplerMode::Grain;
+                      return voices_label(grain ? std::clamp(t.voices, 1, kGrainHeldVoices) : t.voices);
+                    },
                     [&app, track, flags](int step, bool) {
                       const Track& t = app.project().tracks[size_t(track)];
-                      flags(t.mute, t.solo, t.voices + step);
+                      const bool grain = t.instrument == InstrumentType::Sampler && t.sampler.mode == SamplerMode::Grain;
+                      const int voices = grain ? std::clamp(std::clamp(t.voices, 1, kGrainHeldVoices) + step, 1, kGrainHeldVoices)
+                                               : t.voices + step;
+                      flags(t.mute, t.solo, voices);
                     }});
   fields.push_back({"Level",
                     [&app, track] {

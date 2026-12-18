@@ -363,9 +363,12 @@ std::vector<InstrumentView::Row> InstrumentView::rows() {
       tape.value = [] { return std::string("Resampler"); };
       tape.press = [&app] { app.open_tape(); };
       out.push_back(tape);
-      for (ParamId id : {kParamRootNote, kParamFineTune, kParamSampleStart, kParamSampleEnd, kParamLoopMode})
+      for (ParamId id : {kParamRootNote, kParamFineTune, kParamSampleStart, kParamSampleEnd})
         out.push_back(param_row(id));
-      if (t.sampler.loop != LoopMode::Off) {
+      if (t.sampler.mode == SamplerMode::Grain) {
+        for (ParamId id : {kParamGrainPosition, kParamGrainSize, kParamGrainDensity}) out.push_back(param_row(id));
+      } else out.push_back(param_row(kParamLoopMode));
+      if (t.sampler.mode != SamplerMode::Grain && t.sampler.loop != LoopMode::Off) {
         out.push_back(param_row(kParamLoopStart));
         out.push_back(param_row(kParamLoopEnd));
       }
@@ -510,17 +513,24 @@ std::vector<InstrumentView::Row> InstrumentView::rows() {
   out.push_back(param_row(kParamDrive));
   Row voices;
   voices.label = t.instrument == InstrumentType::Sampler && t.sampler.mode == SamplerMode::Kit ? "Voices per drum" : "Voices";
-  voices.value = [&app, track] { return voices_label(app.project().tracks[size_t(track)].voices); };
+  voices.value = [&app, track] {
+    const Track& tr = app.project().tracks[size_t(track)];
+    const bool grain = tr.instrument == InstrumentType::Sampler && tr.sampler.mode == SamplerMode::Grain;
+    return voices_label(grain ? std::clamp(tr.voices, 1, kGrainHeldVoices) : tr.voices);
+  };
   voices.adjust = [&app, track](int step, bool) {
     const Track& tr = app.project().tracks[size_t(track)];
-    app.history().set_track_flags(track, tr.mute, tr.solo, tr.voices + step);
+    const bool grain = tr.instrument == InstrumentType::Sampler && tr.sampler.mode == SamplerMode::Grain;
+    const int voices = grain ? std::clamp(std::clamp(tr.voices, 1, kGrainHeldVoices) + step, 1, kGrainHeldVoices)
+                             : tr.voices + step;
+    app.history().set_track_flags(track, tr.mute, tr.solo, voices);
   };
   out.push_back(voices);
   out.push_back(timing);
   out.push_back(swing);
 
   // Modulators.
-  const std::vector<ParamId> dests = mod_destinations(t.instrument);
+  const std::vector<ParamId> dests = mod_destinations(t.instrument, t.sampler.mode == SamplerMode::Grain);
   for (int i = 0; i < kModulators; ++i) {
     const Modulator& m = t.mods[i];
     auto mod_change = [change, i](const std::function<void(Modulator&)>& f) { change([&](Track& tr) { f(tr.mods[i]); }); };

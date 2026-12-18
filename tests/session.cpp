@@ -1,5 +1,6 @@
 #include "app/App.h"
 #include "model/ProjectFile.h"
+#include "model/PortableProject.h"
 #include "platform/PortableStore.h"
 #include "platform/null/NullPlatform.h"
 
@@ -2695,9 +2696,145 @@ void ui_fill_author_and_trigger() {
   app.stop();
 }
 
+void grain_sampler() {
+  SampleData sample;
+  std::vector<float> input(2 * 24000);
+  for (size_t i = 0; i < input.size() / 2; ++i) {
+    input[2 * i] = float(std::sin(i * .043) * (.15 + .25 * i / 24000));
+    input[2 * i + 1] = float(std::sin(i * .039) * (.25 - .15 * i / 24000));
+  }
+  sample.set_from_float(input, 2);
+  Project p;
+  p.mix.limiter = false;
+  p.tracks.resize(1);
+  Track& t = p.tracks[0];
+  t.instrument = InstrumentType::Sampler;
+  t.sampler.mode = SamplerMode::Grain;
+  t.sampler.sample = "Samples/Example.wav";
+  t.sampler.grain_position = .3f;
+  t.sampler.grain_size = 1.f;
+  t.sampler.grain_density = 1.f;
+  t.voices = 3;
+  auto& clip = p.add_clip(0, 4 * Q);
+  t.arrangement.push_back({0, clip.id, 0, 4 * Q});
+  for (int i = 0; i < 3; ++i) clip.notes.push_back(note(0, uint8_t(58 + i * 3), Q));
+  clip.notes[0].set_lock(kParamGrainPosition, .8f);
+  clip.lanes = {{kParamGrainPosition, {{0, .12f}, {Q / 2, .85f}}}};
+  t.mods[0].type = ModType::Velocity;
+  t.mods[0].dest = kParamGrainSize;
+  t.mods[0].depth = -.5f;
+  auto make_snapshot = [&](const Project& source, uint64_t rev) {
+    return build_snapshot(source, 8, rev, [&](const std::string& name) -> const SampleData* {
+      return name == t.sampler.sample ? &sample : nullptr;
+    });
+  };
+  const auto file = save_project(p);
+  CHECK(file.size() > 8 && file[4] == kProjectFormatGrain);
+  Project loaded;
+  std::string error;
+  CHECK(load_project(file.data(), file.size(), loaded, error));
+  CHECK(loaded.tracks.size() == 1);
+  CHECK(loaded.tracks[0].sampler == t.sampler && save_project(loaded) == file);
+  CHECK(portable_source_supported(file, error));
+  const auto sound = save_sound(t, "Texture");
+  Track decoded;
+  CHECK(load_sound(sound.data(), sound.size(), decoded, error));
+  CHECK(decoded.sampler == t.sampler);
+  auto tampered = file;
+  tampered[4] = kProjectFormatActions;
+  CHECK(!load_project(tampered.data(), tampered.size(), loaded, error));
+  // Mixed-format file requires every audio feature it declared (GRNE, ROUT and ACTN).
+  Project combined = p;
+  combined.tracks[0].mix_group = 1;
+  combined.actions.push_back({kTicksPerQuarter, 2 * kTicksPerQuarter, PerformanceFilter::HighPass, 0, false});
+  auto combined_bytes = save_project(combined);
+  Project round;
+  CHECK(portable_source_supported(combined_bytes, error));
+  CHECK(load_project(combined_bytes.data(), combined_bytes.size(), round, error));
+  CHECK(round.tracks[0].mix_group == 1 && round.actions.size() == 1);
+  auto mixed_tampered = combined_bytes;
+  const std::array<uint8_t, 4> actn = {'A','C','T','N'};
+  auto marker = std::search(mixed_tampered.begin() + 8, mixed_tampered.end(), actn.begin(), actn.end());
+  CHECK(marker != mixed_tampered.end());
+  if (marker != mixed_tampered.end()) *marker = 'X';
+  CHECK(!load_project(mixed_tampered.data(), mixed_tampered.size(), round, error));
+
+  auto render = [&](Project source, int block, bool live_session, bool churn) {
+    Engine e(16);
+    const int frames = 30000;
+    std::vector<float> out(2 * frames);
+    SessionGrid grid;
+    auto make = [&](uint64_t ver) {
+      auto s = make_snapshot(source, ver);
+      if (live_session) project_session(*s, source, grid);
+      return s;
+    };
+    if (live_session) {
+      grid.install(source); grid.refresh(source, 8);
+      CHECK(grid.bind(source, 0, 0, source.clips[0].id));
+    }
+    CHECK(e.submit(make(1)));
+    // Apply snapshots and Session entry while stopped. No grain state can be armed here.
+    std::array<float, 24> priming{};
+    if (live_session) {
+      e.render(priming.data(), 12);
+      CHECK(e.request_session({Action::Enter, grid.epoch, 1, grid.generation, 0, 0, false, false,
+                               Quantization::OneBar}) != 0);
+      e.render(priming.data(), 12);
+      CHECK(e.request_session({Action::LaunchSlot, grid.epoch, 1, grid.generation,
+                               grid.columns[0].track, grid.scenes[0], true, false,
+                               Quantization::OneBar}) != 0);
+    } else e.play();
+    for (int off = 0; off < frames;) {
+      if (churn && off == 12000) CHECK(e.submit(make(2)));
+      const int n = std::min({block, frames - off, off < 12000 ? 12000 - off : frames});
+      HeapCalls heap;
+      callback_heap = &heap;
+      e.render(out.data() + 2 * off, n);
+      callback_heap = nullptr;
+      CHECK(heap.allocated == 0 && heap.freed == 0);
+      off += n;
+    }
+    e.stop();
+    e.render(priming.data(), 12);
+    CHECK(!e.playing());
+    return out;
+  };
+
+  const auto a = render(p, 256, false, false);
+  const auto reopened = render(loaded, 256, false, true);
+  CHECK(a == reopened); // an unchanged snapshot or save/reopen cannot restart grains
+  CHECK(std::any_of(a.begin(), a.end(), [](float x) {return std::abs(x) > .02f;}));
+  CHECK(std::all_of(a.begin(), a.end(), [](float x) {return std::isfinite(x) && std::abs(x) <= 1.f;}));
+  const auto wav = encode_wav16(a.data(), int(a.size() / 2), 48000);
+  CHECK(wav.size() == 44 + 2 * a.size());
+  CHECK(wav == encode_wav16(reopened.data(), int(reopened.size() / 2), 48000));
+  const auto session = render(p, 257, true, true);
+  CHECK(std::any_of(session.begin(), session.end(), [](float x) {return std::abs(x) > .02f;}));
+  Project without = p;
+  without.clips[0].notes[0].num_locks = 0;
+  CHECK(render(without, 256, false, false) != a);
+  without = p;
+  without.clips[0].lanes.clear();
+  CHECK(render(without, 256, false, false) != a);
+  without = p;
+  without.tracks[0].mods[0] = {};
+  CHECK(render(without, 256, false, false) != a);
+  // Dormant extensions still reject legacy readers even after moving out of Grain mode.
+  without.tracks[0].sampler = {};
+  without.tracks[0].sampler.sample = t.sampler.sample;
+  const auto parked = save_project(without);
+  CHECK(parked.size() > 8 && parked[4] == kProjectFormatGrain);
+  CHECK(load_project(parked.data(), parked.size(), round, error));
+  CHECK(round.tracks[0].sampler.mode == SamplerMode::Single &&
+        round.clips[0].notes[0].lock(kParamGrainPosition) &&
+        round.clips[0].lanes[0].param == kParamGrainPosition);
+}
+
 }
 
 int main() {
+  grain_sampler();
   quantization(256, 120, 4, 4);
   quantization(700, 120, 4, 4);
   quantization(256, 123, 7, 8);

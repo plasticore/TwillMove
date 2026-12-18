@@ -8,6 +8,8 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 L="$1"
 mkdir -p "$L"
 cp "$ROOT/LICENSE" "$L/LICENSE.twillstudio.txt"  # GPL-3.0
+cp "$ROOT/tools/NOTICE.sloop-grain.txt" "$L/NOTICE.sloop-grain.txt"
+
 cp "$ROOT/assets/factory/LICENSE" "$L/LICENSE.factory-kit.txt"  # CC0
 cp "$ROOT/third_party/eurorack/LICENSE" "$L/LICENSE.eurorack.txt"
 cp "$ROOT/third_party/eurorack/stmlib/LICENSE" "$L/LICENSE.stmlib.txt"

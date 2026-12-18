@@ -59,6 +59,7 @@ struct SnapSampler {
   bool reverse = false;
   int slices = 16;
   bool slice_transients = false;
+  float grain_position = 0.35f, grain_size = 0.18f, grain_density = 0.34f;
   struct Slot {
     float tune = 0, level = 1, pan = 0;
     int choke = 0;

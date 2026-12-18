@@ -45,6 +45,9 @@ float get_param(const Settings& s, ParamId id) {
   if (id >= 20 && id < 40) {
     switch (id) {  // SnapSampler has no getter; these are the modulatable ones
       case kParamSampleStart: return s.sampler.start;
+      case kParamGrainPosition: return s.sampler.grain_position;
+      case kParamGrainSize: return s.sampler.grain_size;
+      case kParamGrainDensity: return s.sampler.grain_density;
       case kParamFineTune: return s.sampler.fine;
       default: return 0;
     }
@@ -853,6 +856,8 @@ Engine::Voice* Engine::any_voice(bool synth) {
 
 bool Engine::start_sampler(Voice& v, const SnapTrack& t, const SnapSampler& sm, const Note& n, int zone) {
   v.xfade = 0;  // set for a multisample zone below
+  v.grain_mode = sm.mode == SamplerMode::Grain;
+  if (v.grain_mode) { v.grain.reset(); v.grain_fine_at_onset = sm.fine; }
   v.pan = 0;
   v.send_add[0] = v.send_add[1] = v.send_add[2] = 0;
   v.choke = 0;
@@ -885,6 +890,7 @@ bool Engine::start_sampler(Voice& v, const SnapTrack& t, const SnapSampler& sm, 
       reverse = false;
       break;
     }
+    case SamplerMode::Grain:
     case SamplerMode::Single:
       smp = t.sample;
       semitones = n.pitch - sm.root + sm.fine;
@@ -1613,7 +1619,14 @@ void Engine::render_voice(Voice& v, int n, bool grid_start, bool grid_end, float
     }
   } else {
     v.inc = v.base_inc * (pitch_offset != 0 ? std::exp2(pitch_offset / 12.0) : 1.0);
-    render_sampler(v, vl, vr, n);
+    if (v.grain_mode) {
+      const auto& sm = set.sampler;
+      const float fine = sm.fine - v.grain_fine_at_onset;
+      v.grain.render(*v.sample, v.begin, v.end, v.dir < 0,
+                     v.inc * (fine != 0 ? std::exp2(fine / 12.0) : 1.0),
+                     sm.grain_position, sm.grain_size, sm.grain_density,
+                     v.gate > 0 && v.cut_left == 0, vl, vr, n);
+    } else render_sampler(v, vl, vr, n);
     // The envelope, ramped across the block.
     if (env_from == env_to) {
       for (int i = 0; i < n; ++i) vl[i] *= env_to, vr[i] *= env_to;

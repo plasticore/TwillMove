@@ -16,6 +16,9 @@ void SnapSampler::set(ParamId id, float v) {
   v = std::min(info->max, std::max(info->min, v));
   switch (id) {
     case kParamFineTune: fine = v; break;
+    case kParamGrainPosition: grain_position = v; break;
+    case kParamGrainSize: grain_size = v; break;
+    case kParamGrainDensity: grain_density = v; break;
     case kParamSampleStart: start = v; break;
     case kParamSampleEnd: end = v; break;
     case kParamLoopStart: loop_start = v; break;
@@ -115,6 +118,10 @@ std::unique_ptr<Snapshot> build_snapshot(const Project& p, int max_tracks, uint6
     st.instrument = t.instrument;
     st.voices = std::max(1, std::min(t.voices, kMaxVoicesPerTrack));
     st.legato = t.voices == 0;
+    if (t.instrument == InstrumentType::Sampler && t.sampler.mode == SamplerMode::Grain) {
+      st.voices = std::min(st.voices, kGrainHeldVoices);
+      st.legato = false;
+    }
     st.macro = t.macro;
     st.tone = t.tone;
     const SamplerSettings& sm = t.sampler;
@@ -129,6 +136,9 @@ std::unique_ptr<Snapshot> build_snapshot(const Project& p, int max_tracks, uint6
     st.sampler.reverse = sm.reverse;
     st.sampler.slices = sm.slices;
     st.sampler.slice_transients = sm.slice_transients;
+    st.sampler.grain_position = sm.grain_position;
+    st.sampler.grain_size = sm.grain_size;
+    st.sampler.grain_density = sm.grain_density;
     for (int k = 0; k < kKitSlots; ++k)
       st.sampler.kit[k] = SnapSampler::Slot{sm.kit[k].tune,        sm.kit[k].level,      sm.kit[k].pan,
                                            sm.kit[k].choke,       sm.kit[k].decay,      sm.kit[k].send_chorus,

@@ -47,7 +47,7 @@ std::string update_list(const std::string& previous, const std::string& key, boo
 }
 
 std::string conflict(const Project& p, int index, const Track& to) {
-  const auto params = automatable_params(to.instrument);
+  const auto params = automatable_params(to.instrument, to.sampler.mode == SamplerMode::Grain);
   const auto locks = lockable_params(to);
   const auto& mix = mix_automatable_params();
   auto has = [](const auto& v, ParamId id) { return std::find(v.begin(), v.end(), id) != v.end(); };

@@ -499,6 +499,8 @@ void real_session_outputs() {
   p.tracks[0].send_reverb = .45f;
   p.tracks[1].instrument = InstrumentType::Sampler;
   p.tracks[1].sampler.sample = "samples/Beat.wav";
+  p.tracks[1].sampler.mode = SamplerMode::Grain;
+  p.tracks[1].sampler.grain_position = .78f;
   const auto id = p.add_clip(0, Q).id;
   auto* clip = p.find_clip(id);
   auto n = note(0, kMarker);
@@ -615,6 +617,8 @@ void real_session_outputs() {
   CHECK(app.portable_project_name() == "Live Circle Copy" && !app.has_unsaved_changes() &&
         app.project().tracks[0].level == .62f &&
         app.project().tracks[1].sampler.sample.rfind("assets/", 0) == 0 &&
+        app.project().tracks[1].sampler.mode == SamplerMode::Grain &&
+        app.project().tracks[1].sampler.grain_position == .78f &&
         app.project().find_clip(id));
   app.stop();
   std::printf("PASS Session X > Export, exact WAV, cancel, detached portable with asset reopen\n");

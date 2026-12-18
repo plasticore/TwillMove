@@ -209,10 +209,10 @@ bool portable_source_supported(const Bytes& b,std::string& error) {
   if (b.size()<8 || b.size()>kPortableMaxSongBytes) return fail(error,"Legacy source is outside the portable size limit");
   const auto format=le32(b.data()+4);
   if ((!tag(b.data(),"TWIL") && !(format==kProjectFormatLegacy && tag(b.data(),"FLUO"))) ||
-      (format!=kProjectFormatLegacy && format!=kProjectFormatRouting && format!=kProjectFormatFill && format!=kProjectFormatActions))
+      (format!=kProjectFormatLegacy && format!=kProjectFormatRouting && format!=kProjectFormatFill && format!=kProjectFormatActions && format!=kProjectFormatGrain))
     return fail(error,"Unsupported project source for portable conversion");
   size_t tracks=0, clips=0, chunks=0;
-  bool project=false, routing=false, fill=false, actions=false;
+  bool project=false, routing=false, fill=false, actions=false, grain=false;
   for (size_t off=8;off<b.size();) {
     if (++chunks>1100 || b.size()-off<10) return fail(error,"Invalid or excessive legacy source chunks");
     const auto* type=b.data()+off;
@@ -222,10 +222,14 @@ bool portable_source_supported(const Bytes& b,std::string& error) {
     if (tag(type,"PLUG"))
       return fail(error,n<3?"Legacy source contains a plugin":"Track "+std::to_string(size_t(data[2])+1)+": external plugin source");
     if (tag(type,"TRAK")) {
-      if (++tracks>kMaxTracks || n<9 || !version || version>15) return fail(error,"Unsupported legacy track for portable conversion");
+      if (++tracks>kMaxTracks || n<9 || !version || version>(format==kProjectFormatGrain ? 16 : 15)) return fail(error,"Unsupported legacy track for portable conversion");
       const size_t name=le16(data+2);
       if (name>n-9) return fail(error,"Truncated legacy track header");
       if (data[8+name]>2) return fail(error,"Track "+std::to_string(tracks)+": external plugin or unknown instrument");
+    } else if (tag(type,"GRNE")) {
+      if (format!=kProjectFormatGrain || grain || n!=3 || version!=1)
+        return fail(error,"Unsupported grain data for portable conversion");
+      grain=true;
     } else if (tag(type,"PROJ")) {
       if (project || !version || version>12) return fail(error,"Unsupported legacy project version for portable conversion");
       project=true;
@@ -242,7 +246,7 @@ bool portable_source_supported(const Bytes& b,std::string& error) {
         return fail(error,"Unsupported Fill data for portable conversion");
       fill=true;
     } else if (tag(type,"ACTN")) {
-      if (format!=kProjectFormatActions || actions || version!=1)
+      if ((format!=kProjectFormatActions && format!=kProjectFormatGrain) || actions || version!=1)
         return fail(error,"Unsupported Arrangement actions for portable conversion");
       actions=true;
     } else return fail(error,"Unknown source chunk cannot be included in a portable project");
@@ -324,9 +328,9 @@ namespace {
 bool portable_envelope(const Bytes& b,std::string& error) {
   if (b.size()<8 || !tag(b.data(),"TWIL")) return fail(error,"Unsupported portable song header");
   const auto format=le32(b.data()+4);
-  if (format!=kProjectFormatLegacy && format!=kProjectFormatRouting && format!=kProjectFormatFill && format!=kProjectFormatActions)
+  if (format!=kProjectFormatLegacy && format!=kProjectFormatRouting && format!=kProjectFormatFill && format!=kProjectFormatActions && format!=kProjectFormatGrain)
     return fail(error,"Unsupported portable song format");
-  size_t tracks=0, clips=0, projects=0, layouts=0, chains=0, routings=0, fills=0, actions=0;
+  size_t tracks=0, clips=0, projects=0, layouts=0, chains=0, routings=0, fills=0, actions=0, grains=0;
   for (size_t off=8; off<b.size();) {
     if (b.size()-off<10) return fail(error,"Truncated portable song chunk");
     const auto* type=b.data()+off;
@@ -337,10 +341,13 @@ bool portable_envelope(const Bytes& b,std::string& error) {
       return fail(error,n>=3 ? "Track "+std::to_string(size_t(payload[2])+1)+": plugin chunk is not portable"
                              : "External plugin chunk is not portable");
     } else if (tag(type,"TRAK")) {
-      if (++tracks>kMaxTracks || (ver!=14 && ver!=15) || n<9) return fail(error,"Unsupported portable track");
+      if (++tracks>kMaxTracks || (ver!=14 && ver!=15 && !(ver==16 && format==kProjectFormatGrain)) || n<9) return fail(error,"Unsupported portable track");
       const size_t name_size=le16(payload+2);
       if (name_size>n-9) return fail(error,"Truncated portable track header");
       if (payload[8+name_size]>2) return fail(error,"Track "+std::to_string(tracks)+": external plugin or unknown instrument");
+    } else if (tag(type,"GRNE")) {
+      if (format!=kProjectFormatGrain || ++grains!=1 || n!=3 || ver!=1)
+        return fail(error,"Unsupported portable grain data");
     } else if (tag(type,"PROJ")) {
       if (++projects!=1 || ver<10 || ver>12) return fail(error,"Unsupported portable project header");
     } else if (tag(type,"CLIP") || tag(type,"SCLP")) {
@@ -355,7 +362,7 @@ bool portable_envelope(const Bytes& b,std::string& error) {
     } else if (tag(type,"FILL")) {
       if (format<kProjectFormatFill || ++fills!=1 || ver!=1) return fail(error,"Unsupported portable Fill layout");
     } else if (tag(type,"ACTN")) {
-      if (format!=kProjectFormatActions || ++actions!=1 || ver!=1)
+      if ((format!=kProjectFormatActions && format!=kProjectFormatGrain) || ++actions!=1 || ver!=1)
         return fail(error,"Unsupported portable Arrangement actions");
     } else {
       return fail(error,"Unknown portable song chunk");

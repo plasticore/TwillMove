@@ -1,0 +1,12 @@
+RIFFTUCK / Twill Move GRAIN sampler
+
+The fixed grain pool, interpolated Hann window and overlap normalization
+follow the Felucca GRAIN engine included in SLOOP FM-1 v2.8.5:
+https://github.com/isod89/sloop-fm1/blob/v2.8.5/firmware/src/eng_grain.c
+Copyright (C) 2026 Leo Kuroshita (@kurogedelic), Hügelton Instruments
+SPDX-License-Identifier: GPL-3.0-only; see LICENSE.twillstudio.txt.
+
+The RIFFTUCK adapter uses its own 48-kHz PCM and voice scheduler.
+This package contains no FM-1 firmware, hardware-specific drivers, or
+SLOOP sample assets. Corresponding RIFFTUCK source includes
+src/engine/GrainVoice.h and Docs/GRAIN_SAMPLER.md.

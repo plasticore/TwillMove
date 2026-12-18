@@ -106,6 +106,7 @@ const char* App::bounce_render_problem(const Snapshot& snapshot, int source) {
   for (const Note& note : clip->notes) {
     if (!bounce_note_playable(note)) continue;
     switch (t.sampler.mode) {
+      case SamplerMode::Grain:
       case SamplerMode::Single:
         if (loaded(t.sample)) return nullptr;
         break;

@@ -22,7 +22,7 @@ const std::vector<ParamInfo> kMacroParams = {
     {kParamPitch, "Pitch", -24, 24, 0, false},
 };
 const std::vector<ParamInfo> kSamplerParams = {
-    {kParamSamplerMode, "Mode", 0, 3, 0, true},
+    {kParamSamplerMode, "Mode", 0, 4, 0, true},
     {kParamRootNote, "Root note", 0, 127, 60, true},
     {kParamFineTune, "Fine tune", -1, 1, 0, false},
     {kParamSampleStart, "Start", 0, 1, 0, false},
@@ -33,6 +33,9 @@ const std::vector<ParamInfo> kSamplerParams = {
     {kParamReverse, "Reverse", 0, 1, 0, true},
     {kParamSliceMode, "Slice", 0, 1, 0, true},
     {kParamSlices, "Slices", 2, 64, 16, true},
+    {kParamGrainPosition, "Position", 0, 1, 0.35f, false},
+    {kParamGrainSize, "Grain size", 0, 1, 0.18f, false},
+    {kParamGrainDensity, "Density", 0, 1, 0.34f, false},
 };
 const std::vector<ParamInfo> kToneParams = {
     {kParamFilterType, "Filter", 0, 4, 0, true},
@@ -180,15 +183,18 @@ std::string lfo_rate_text(const Modulator& m) {
   return b;
 }
 
-std::vector<ParamId> mod_destinations(InstrumentType t) {
+std::vector<ParamId> mod_destinations(InstrumentType t, bool grain) {
 #if TWILL_PLUGINS
   if (t == InstrumentType::Plugin) return {};  // a plugin's sound is its own
 #endif
   std::vector<ParamId> d = {kParamPitch};
   if (t == InstrumentType::Macro)
     for (ParamId id : {kParamHarmonics, kParamTimbre, kParamMorph, kParamDecay, kParamLpgColour}) d.push_back(id);
+  else if (grain && t == InstrumentType::Sampler) d.push_back(kParamFineTune);
   else
     for (ParamId id : {kParamSampleStart, kParamFineTune}) d.push_back(id);
+  if (grain && t == InstrumentType::Sampler)
+    for (ParamId id : {kParamGrainPosition, kParamGrainSize, kParamGrainDensity}) d.push_back(id);
   for (ParamId id : {kParamCutoff, kParamResonance, kParamHpCutoff, kParamDrive}) d.push_back(id);
   return d;
 }
@@ -307,7 +313,10 @@ std::string format_param(ParamId id, float v) {
     case kParamCompRelease:
       time(comp_release_seconds(v));
       return b;
-    case kParamSamplerMode: return v < 0.5f ? "Single" : v < 1.5f ? "Slices" : v < 2.5f ? "Kit" : "Multi";
+    case kParamSamplerMode: return v < 0.5f ? "Single" : v < 1.5f ? "Slices" : v < 2.5f ? "Kit" : v < 3.5f ? "Multi" : "Grain";
+    case kParamGrainSize: std::snprintf(b, sizeof b, "%.0f ms", 10 + 380 * v); return b;
+    case kParamGrainDensity: std::snprintf(b, sizeof b, "%.0f/s", 2 + 78 * v); return b;
+    case kParamGrainPosition: std::snprintf(b, sizeof b, "%.0f%%", 100 * v); return b;
     case kParamSliceMode: return v > 0.5f ? "At transients" : "Equal";
     case kParamLoopMode: return v < 0.5f ? "Off" : v < 1.5f ? "Forward" : "Ping-pong";
     case kParamReverse: case kParamLimiter: return v > 0.5f ? "On" : "Off";
@@ -342,7 +351,8 @@ std::string format_param(ParamId id, float v) {
 bool SamplerSettings::operator==(const SamplerSettings& o) const {
   if (mode != o.mode || sample != o.sample || root != o.root || fine != o.fine || start != o.start ||
       end != o.end || loop != o.loop || loop_start != o.loop_start || loop_end != o.loop_end ||
-      reverse != o.reverse || slices != o.slices || slice_transients != o.slice_transients || preset != o.preset)
+      reverse != o.reverse || slices != o.slices || slice_transients != o.slice_transients || preset != o.preset ||
+      grain_position != o.grain_position || grain_size != o.grain_size || grain_density != o.grain_density)
     return false;
   for (int i = 0; i < kKitSlots; ++i)
     if (!(kit[i] == o.kit[i])) return false;
@@ -354,6 +364,9 @@ float SamplerSettings::get(ParamId id) const {
     case kParamSamplerMode: return float(mode);
     case kParamRootNote: return float(root);
     case kParamFineTune: return fine;
+    case kParamGrainPosition: return grain_position;
+    case kParamGrainSize: return grain_size;
+    case kParamGrainDensity: return grain_density;
     case kParamSampleStart: return start;
     case kParamSampleEnd: return end;
     case kParamLoopMode: return float(loop);
@@ -372,6 +385,9 @@ void SamplerSettings::set(ParamId id, float v) {
     case kParamSamplerMode: mode = SamplerMode(int(v + 0.5f)); break;
     case kParamRootNote: root = int(v + 0.5f); break;
     case kParamFineTune: fine = v; break;
+    case kParamGrainPosition: grain_position = v; break;
+    case kParamGrainSize: grain_size = v; break;
+    case kParamGrainDensity: grain_density = v; break;
     case kParamSampleStart: start = std::min(v, end); break;
     case kParamSampleEnd: end = std::max(v, start); break;
     case kParamLoopMode: loop = LoopMode(int(v + 0.5f)); break;
@@ -596,7 +612,7 @@ std::string param_name(const Track& t, ParamId id) {
   return info ? info->name : "?";
 }
 
-std::vector<ParamId> automatable_params(InstrumentType t) {
+std::vector<ParamId> automatable_params(InstrumentType t, bool grain) {
   std::vector<ParamId> v;
   auto append_performance = [&] {
     for (const ParamInfo& param : kPerformanceParams)
@@ -617,8 +633,11 @@ std::vector<ParamId> automatable_params(InstrumentType t) {
   }
   if (t == InstrumentType::Macro)
     for (ParamId id : {kParamHarmonics, kParamTimbre, kParamMorph, kParamDecay, kParamLpgColour}) v.push_back(id);
+  else if (grain && t == InstrumentType::Sampler) v.push_back(kParamFineTune);
   else
     for (ParamId id : {kParamFineTune, kParamSampleStart}) v.push_back(id);
+  if (grain && t == InstrumentType::Sampler)
+    for (ParamId id : {kParamGrainPosition, kParamGrainSize, kParamGrainDensity}) v.push_back(id);
   for (ParamId id : {kParamCutoff, kParamResonance, kParamHpCutoff, kParamDrive, kParamLevel, kParamPan,
                      kParamSendChorus, kParamSendDelay, kParamSendReverb})
     v.push_back(id);
@@ -637,6 +656,8 @@ std::vector<ParamId> lockable_params(const Track& track) {
               kParamFmAmount, kParamTimbreAmount, kParamMorphAmount, kParamAmpMode};
   } else {
     result = {kParamFineTune};
+    if (track.sampler.mode == SamplerMode::Grain)
+      for (ParamId id : {kParamGrainPosition, kParamGrainSize, kParamGrainDensity, kParamReverse}) result.push_back(id);
     if (track.sampler.mode == SamplerMode::Single || track.sampler.mode == SamplerMode::Slice) {
       result.push_back(kParamRootNote);
       if (track.sampler.mode == SamplerMode::Single || !track.sampler.slice_transients) {
