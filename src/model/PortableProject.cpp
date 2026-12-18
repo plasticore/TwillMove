@@ -277,7 +277,8 @@ bool portable_references(const Project& p,std::vector<PortableReference>& out,st
     if (!t.plugin.id.empty() || !t.plugin.path.empty() || !t.plugin.name.empty() || t.plugin.slot || !t.plugin.state.empty())
       return fail(error,track_where(p,i)+": external plugin state is not portable");
 #endif
-    if (t.sampler.mode != SamplerMode::Single && t.sampler.mode != SamplerMode::Slice && t.sampler.mode != SamplerMode::Kit)
+    if (t.sampler.mode != SamplerMode::Single && t.sampler.mode != SamplerMode::Slice && t.sampler.mode != SamplerMode::Kit &&
+        t.sampler.mode != SamplerMode::Grain)
       return fail(error,track_where(p,i)+": Multi or unknown sampler mode is not portable");
     if (!t.sampler.preset.empty()) return fail(error,track_where(p,i)+": a multisample preset is not portable");
     for (int slot=-1; slot<kKitSlots; ++slot) {
