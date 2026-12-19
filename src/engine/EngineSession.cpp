@@ -234,7 +234,7 @@ void Engine::reply_session(uint64_t sequence, SessionResult result) {
 
 void Engine::apply_session(const SessionRequest& request, uint64_t sequence) {
   const bool start = request.action == SessionAction::StartSong;
-  if (!snap_ || !snap_->session.epoch || !workers_.empty()) {
+  if (!snap_ || !snap_->session.epoch) {
     if (start && !song_sequence_) publish_song(SessionResult::Unavailable);
     reply_session(sequence, SessionResult::Unavailable);
     return;

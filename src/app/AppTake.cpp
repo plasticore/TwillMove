@@ -343,7 +343,7 @@ void App::open_session_take() {
       close_inspector();
       if (const auto* why = save_exit_blocker()) { message(why, 4); return; }
       sync_engine();
-      if (!audio_ok_ || project_.midi_clock == MidiClock::Follow || engine_->workers() ||
+      if (!audio_ok_ || project_.midi_clock == MidiClock::Follow ||
           recording_ || sampling_ || tape_main_ || arp_.listening || arp_.take || song_busy() ||
           music_capture_claimed() || (engine_->playing() && !engine_->session_mode()) ||
           engine_->performance_macro_busy()) {

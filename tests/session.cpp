@@ -916,9 +916,36 @@ void session_voice_parallelism() {
     bool session_voice_workers() const override { return true; }
   } host;
   {
+    host.write_file(App::kAutosaveName, save_project(project()));
     App app(host, true);
+    Canvas canvas;
+    canvas.resize(1024, 768);
     CHECK(app.start());
     CHECK(app.engine().workers() == 3);
+    auto step = [&](uint32_t held) {
+      host.set_held(held);
+      host.advance_ms(16);
+      InputState in;
+      host.poll_input(in);
+      app.frame(in, canvas);
+      std::array<float, 512> scratch{};
+      host.audio_cb(host.audio_user, scratch.data(), 256);
+    };
+    step(0);
+    step(kR2);
+    step(0);
+    CHECK(app.view() == App::View::Session);
+    step(kStart);
+    step(0);
+    for (int i = 0; i < 8; ++i) step(0);
+    CHECK(app.engine().session_mode());
+    CHECK(app.engine().playing());
+    CHECK(app.engine().session_state(0).active == 0);
+    CHECK(app.engine().reply_sequence(app.engine().session_reply()) > 0);
+    CHECK(Engine::reply_result(app.engine().session_reply()) != Engine::SessionResult::Unavailable);
+    step(kR | kStart);
+    step(0);
+    CHECK(!app.engine().playing());
     app.stop();
   }
 
@@ -1053,10 +1080,18 @@ void ui_and_pressure() {
   CHECK(!reopened.engine().playing() && !reopened.engine().session_mode());
   reopened.stop();
 
-  Rig blocked(false, 256, 1);
-  blocked.send(Action::Enter);
-  blocked.render(12);
-  CHECK(blocked.result() == Result::Unavailable && !blocked.engine.session_mode());
+  // Session control runs solely on the audio thread after voice worker jobs join,
+  // so parallel voice rendering must support Session entry, launch, playback and stop.
+  Rig parallel_session(false, 256, 3);
+  parallel_session.send(Action::Enter);
+  parallel_session.render(12);
+  CHECK(parallel_session.result() == Result::Applied && parallel_session.engine.session_mode());
+  parallel_session.send(Action::LaunchScene);
+  parallel_session.render(48);
+  CHECK(parallel_session.engine.playing() && parallel_session.engine.session_state(0).active == 0);
+  parallel_session.engine.stop();
+  parallel_session.render(12);
+  CHECK(!parallel_session.engine.playing());
 
   Rig pressure;
   pressure.enter();
