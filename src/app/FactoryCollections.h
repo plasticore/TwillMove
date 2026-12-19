@@ -5,7 +5,7 @@
 namespace twill {
 
 // IDs are persistent browser keys; role order is also the track order in every starter.
-constexpr int kFactoryCollectionCount = 3;
+constexpr int kFactoryCollectionCount = 5;
 constexpr int kFactoryRoleCount = 8;
 struct FactoryVoice {
   const char* id;

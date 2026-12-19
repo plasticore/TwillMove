@@ -878,6 +878,13 @@ bool Engine::start_sampler(Voice& v, const SnapTrack& t, const SnapSamplerParams
   v.choke = 0;
   v.fade = 1;
   v.fade_per_block = 1;
+  v.kit_filter = 0;
+  v.kit_drive = 0;
+  v.kit_filter_a = 0;
+  v.kit_filter_hp = false;
+  v.kit_drive_g = 1;
+  v.kit_drive_mk = 1;
+  v.kit_lp[0] = v.kit_lp[1] = 0.f;
   v.done = false;
   v.dir = 1;
   const SampleData* smp = nullptr;
@@ -941,13 +948,27 @@ bool Engine::start_sampler(Voice& v, const SnapTrack& t, const SnapSamplerParams
       v.choke = t.sampler.kit[i].choke;
       if (const float secs = kit_decay_seconds(t.sampler.kit[i].decay); secs > 0)
         v.fade_per_block = std::pow(0.001f, float(kSubBlock) / (secs * float(kSampleRate)));  // -60 dB in secs
-      a = 0, b = 1, la = 0, lb = 1;
+      v.kit_filter = std::clamp(t.sampler.kit[i].filter, -1.f, 1.f);
+      v.kit_drive = std::clamp(t.sampler.kit[i].drive, 0.f, 1.f);
+      if (std::abs(v.kit_filter) > 0.005f) {
+        v.kit_filter_hp = v.kit_filter > 0.f;
+        const float hz = v.kit_filter_hp ? 20.f * std::pow(400.f, v.kit_filter)
+                                         : 20000.f * std::pow(120.f / 20000.f, -v.kit_filter);
+        v.kit_filter_a = 1.f - std::exp(-6.2831853f * hz / float(kSampleRate));
+      }
+      if (v.kit_drive > 0.005f) {
+        v.kit_drive_g = 1.f + v.kit_drive * 8.f;
+        v.kit_drive_mk = 1.f / fast_tanh(v.kit_drive_g);
+      }
+      v.kit_lp[0] = v.kit_lp[1] = 0.f;
+      a = std::clamp(t.sampler.kit[i].start, 0.f, 0.9f), b = 1, la = 0, lb = 1;
       loop = LoopMode::Off;
       reverse = false;
       break;
     }
   }
   if (!smp || smp->frames < 2) return false;
+  if (sm.mode == SamplerMode::Kit && n.pitch == kKitFirstNote) kick_triggered_ = true;
   const int frames = smp->frames;
   v.sample = smp;
   v.begin = std::max(0, std::min(frames - 1, int(a * frames)));
@@ -962,6 +983,15 @@ bool Engine::start_sampler(Voice& v, const SnapTrack& t, const SnapSamplerParams
   }
   v.loop = loop;
   v.inc = v.base_inc = std::pow(2.0, semitones / 12.0);
+  if ((sm.mode == SamplerMode::Single || sm.mode == SamplerMode::Slice) && sm.fit_bars > 0 && v.end > v.begin) {
+    const double target_bars = (sm.fit_bars == 1 ? 0.5 : double(1 << (sm.fit_bars - 2)));
+    const double bpm = std::max(1.0, double(snap_->tempo));
+    const double bar_beats = std::max(0.25, double(snap_->bar_beats));
+    const double target_frames = target_bars * bar_beats * (60.0 / bpm) * double(kSampleRate);
+    const double ratio = std::clamp(double(v.end - v.begin) / std::max(1.0, target_frames), 0.25, 4.0);
+    v.base_inc *= ratio;
+    v.inc = v.base_inc;
+  }
   if (reverse) {
     v.pos = v.end - 1;
     v.dir = -1;
@@ -1080,6 +1110,15 @@ void Engine::start_voice(Voice& v, int track, const Note& n, int64_t gate, bool 
     else
       v.env.resume();
   } else {
+    std::fill_n(v.wide_buf, Voice::kWideDelay, 0.f);
+    v.wide_pos = 0;
+    v.kit_filter = 0;
+    v.kit_drive = 0;
+    v.kit_filter_a = 0;
+    v.kit_filter_hp = false;
+    v.kit_drive_g = 1;
+    v.kit_drive_mk = 1;
+    v.kit_lp[0] = v.kit_lp[1] = 0.f;
     v.glide_note = v.pitch_target = note;
     v.synth->note_on();
     v.env.retrigger();
@@ -1616,7 +1655,7 @@ void Engine::render_voice(Voice& v, int n, bool grid_start, bool grid_end, float
   send_d = std::min(1.0f, send_d + v.send_add[1]);
   send_r = std::min(1.0f, send_r + v.send_add[2]);
   float pitch_offset = current ? performance_[tl].pitch : 0.f;
-  unsigned routed_macros = t.matrix_mask & ((1u << MMacro1) | (1u << MMacro2));
+  unsigned routed_macros = t.matrix_mask & ((1u << MMacro1) | (1u << MMacro2) | (1u << MMacro3) | (1u << MMacro4));
   if (current && have_performance_) {
     const auto& axis = performance_[tl].values;
     for (int j = 0; j < 2; ++j) {
@@ -1640,8 +1679,13 @@ void Engine::render_voice(Voice& v, int n, bool grid_start, bool grid_end, float
       set_param(set, mod.dest, get_param(set, mod.dest) + amount * (info->max - info->min));
     }
   }
+  const bool stereo_out = set.macro.output == MacroOutput::Stereo;
+  const bool wide_out = set.macro.output == MacroOutput::Wide;
+  const bool stereo_synth = stereo_out || wide_out;
   float blend = set.macro.output == MacroOutput::Main ? 0.f : set.macro.output == MacroOutput::Aux ? 1.f : .5f;
-  float spray = 0, scatter = 0, spread = 0;
+  float spray = std::clamp(set.sampler.grain_spray, 0.f, 1.f);
+  float scatter = std::clamp(set.sampler.grain_scatter, 0.f, 1.f);
+  float spread = std::clamp(set.sampler.grain_spread, 0.f, 1.f);
   if (t.matrix_mask)
     for (const auto& r : t.matrix.routes) {
       if (!r.source || r.bypass) continue;
@@ -1654,7 +1698,7 @@ void Engine::render_voice(Voice& v, int n, bool grid_start, bool grid_end, float
           pitch_offset += x;
           break;
         case kParamLevel:
-          track_level *= std::clamp(1 + x, 0.f, 2.f);
+          track_level = std::clamp(track_level * std::clamp(1 + x, 0.f, 2.f), 0.f, 1.8f);
           break;
         case kParamPan:
           track_pan = std::clamp(track_pan + x, -1.f, 1.f);
@@ -1678,6 +1722,10 @@ void Engine::render_voice(Voice& v, int n, bool grid_start, bool grid_end, float
           }
       }
     }
+  spray = std::clamp(spray, 0.f, 1.f);
+  scatter = std::clamp(scatter, 0.f, 1.f);
+  spread = std::clamp(spread, 0.f, 1.f);
+  set.tone.resonance = std::clamp(set.tone.resonance, 0.f, 0.95f);
   if (grid_start) {
     v.tone.set(set.tone, float(kSampleRate));
     if (v.session_run && observer_) {
@@ -1715,13 +1763,33 @@ void Engine::render_voice(Voice& v, int n, bool grid_start, bool grid_end, float
     p.arp_step = float(60.0 * kSampleRate / (tempo() * arp_steps_per_beat(set.macro.arp_rate)));
     v.params = p;
     v.synth->render(p, main, aux, n);
-    for (int i = 0; i < n; ++i) {
-      const float x = blend == 0     ? main[i]
-                      : blend == 1   ? aux[i]
-                      : blend == .5f ? .5f * (main[i] + aux[i])
-                                     : (1 - blend) * main[i] + blend * aux[i];
-      const float e = use_adsr ? env_from + (env_to - env_from) * float(i + 1) / float(n) : 1.0f;
-      vl[i] = vr[i] = x * e;
+    if (stereo_out) {
+      const float cross = std::clamp(std::abs(blend - 0.5f), 0.f, 0.45f);
+      for (int i = 0; i < n; ++i) {
+        const float e = use_adsr ? env_from + (env_to - env_from) * float(i + 1) / float(n) : 1.0f;
+        vl[i] = ((1.f - cross) * main[i] + cross * aux[i]) * e;
+        vr[i] = ((1.f - cross) * aux[i] + cross * main[i]) * e;
+      }
+    } else if (wide_out) {
+      for (int i = 0; i < n; ++i) {
+        const float mix = (1.f - blend * 0.5f) * main[i] + (blend * 0.5f) * aux[i];
+        const float side = 0.25f * (main[i] - aux[i]);
+        const float delayed = v.wide_buf[v.wide_pos];
+        v.wide_buf[v.wide_pos] = mix;
+        if (++v.wide_pos >= Voice::kWideDelay) v.wide_pos = 0;
+        const float e = use_adsr ? env_from + (env_to - env_from) * float(i + 1) / float(n) : 1.0f;
+        vl[i] = (mix + side) * e;
+        vr[i] = (0.55f * mix + 0.45f * delayed - side) * e;
+      }
+    } else {
+      for (int i = 0; i < n; ++i) {
+        const float x = blend == 0     ? main[i]
+                        : blend == 1   ? aux[i]
+                        : blend == .5f ? .5f * (main[i] + aux[i])
+                                       : (1 - blend) * main[i] + blend * aux[i];
+        const float e = use_adsr ? env_from + (env_to - env_from) * float(i + 1) / float(n) : 1.0f;
+        vl[i] = vr[i] = x * e;
+      }
     }
   } else {
     v.inc = v.base_inc * (pitch_offset != 0 ? std::exp2(pitch_offset / 12.0) : 1.0);
@@ -1732,6 +1800,28 @@ void Engine::render_voice(Voice& v, int n, bool grid_start, bool grid_end, float
                      sm.grain_position, sm.grain_size, sm.grain_density, v.gate > 0 && v.cut_left == 0, vl, vr, n,
                      spray, scatter, spread);
     } else render_sampler(v, vl, vr, n);
+    if (v.one_shot && (std::abs(v.kit_filter) > 0.005f || v.kit_drive > 0.005f)) {
+      if (v.kit_filter_a > 0.f) {
+        const float a = v.kit_filter_a;
+        const bool hp = v.kit_filter_hp;
+        for (int i = 0; i < n; ++i) {
+          v.kit_lp[0] += a * (vl[i] - v.kit_lp[0]);
+          if (std::abs(v.kit_lp[0]) < 1e-24f) v.kit_lp[0] = 0.f;
+          v.kit_lp[1] += a * (vr[i] - v.kit_lp[1]);
+          if (std::abs(v.kit_lp[1]) < 1e-24f) v.kit_lp[1] = 0.f;
+          vl[i] = hp ? vl[i] - v.kit_lp[0] : v.kit_lp[0];
+          vr[i] = hp ? vr[i] - v.kit_lp[1] : v.kit_lp[1];
+        }
+      }
+      if (v.kit_drive > 0.005f) {
+        const float g = v.kit_drive_g;
+        const float mk = v.kit_drive_mk;
+        for (int i = 0; i < n; ++i) {
+          vl[i] = fast_tanh(vl[i] * g) * mk;
+          vr[i] = fast_tanh(vr[i] * g) * mk;
+        }
+      }
+    }
     // The envelope, ramped across the block.
     if (env_from == env_to) {
       for (int i = 0; i < n; ++i) vl[i] *= env_to, vr[i] *= env_to;
@@ -1744,7 +1834,7 @@ void Engine::render_voice(Voice& v, int n, bool grid_start, bool grid_end, float
       }
     }
   }
-  v.tone.process(vl, vr, n, v.instrument == InstrumentType::Macro);
+  v.tone.process(vl, vr, n, v.instrument == InstrumentType::Macro && !stereo_synth);
   bool cut_done = false;
   if (v.cut_left > 0) {  // cut off for a new note: a straight fade to silence
     for (int i = 0; i < n; ++i) {
@@ -2107,7 +2197,7 @@ void Engine::adopt_inserts(const Snapshot* old, const Snapshot& next, const MixT
   master_insert_.adopt(next.master_insert, !same_project || master_bypass_);
 }
 
-void Engine::prepare_track_inserts(int frames, bool group_mix, bool grid_end) {
+void Engine::prepare_track_inserts(int frames, bool group_mix, bool grid_end, const InsertContext& ctx) {
   const auto tracks = track_insert_mask_;
   for (int t = 0; t < kMaxTracks; ++t)
     if (tracks & (1u << t)) std::fill_n(track_insert_dry_[t].data(), 2 * frames, 0.f);
@@ -2125,8 +2215,8 @@ void Engine::prepare_track_inserts(int frames, bool group_mix, bool grid_end) {
     if (!(tracks & (1u << t))) continue;
     auto& insert = track_inserts_[t];
     auto* dry = track_insert_dry_[t].data();
-    if (group_mix) group_mixer_.process_track_insert(t, insert, dry, frames);
-    else insert.process(dry, frames);
+    if (group_mix) group_mixer_.process_track_insert(t, insert, dry, frames, ctx);
+    else insert.process(dry, frames, ctx);
     // Keep the same addition order through the end of this scheduler grid even if the
     // insert reaches exact bypass in the middle of a split callback.
     if (grid_end && !insert.active()) track_insert_mask_ &= uint16_t(~(1u << t));
@@ -2168,8 +2258,9 @@ void Engine::set_performance_macro(const PerformanceMacroRequest& request) {
   m.fill_token.store(request.fill_token);
   m.fill_epoch.store(request.fill_epoch);
   m.fill_layout.store(request.fill_layout);
-  m.flags.store(uint32_t(request.muted_groups & 3u) | (uint32_t(request.filter) << 2) |
-                (request.releasing ? 16u : 0u) | ((uint32_t(request.fill_row + 1) & 3u) << 5));
+  static_assert(uint32_t(PerformanceFilter::Wash) <= 7u, "PerformanceFilter fits in 3 bits of macro_mailbox_.flags");
+  m.flags.store(uint32_t(request.muted_groups & 3u) | ((uint32_t(request.filter) & 7u) << 2) |
+                (request.releasing ? 32u : 0u) | ((uint32_t(request.fill_row + 1) & 3u) << 6));
   m.version.store(version);
 }
 
@@ -2188,9 +2279,9 @@ void Engine::read_performance_macro() {
   if (m.version.load() != version) return;
   macro_seen_ = version;
   request.muted_groups = uint8_t(flags & 3u);
-  request.filter = PerformanceFilter((flags >> 2) & 3u);
-  request.releasing = (flags & 16u) != 0;
-  request.fill_row = int((flags >> 5) & 3u) - 1;
+  request.filter = PerformanceFilter((flags >> 2) & 7u);
+  request.releasing = (flags & 32u) != 0;
+  request.fill_row = int((flags >> 6) & 3u) - 1;
   if (request.stop != stop_generation_.load(std::memory_order_relaxed) || music_capture_->audio_loop_active()) {
     if (request.fill_token) {
       seen_fill_token_ = request.fill_token;
@@ -2688,7 +2779,14 @@ void Engine::render_block(float* out, int frames) {
       for (const auto& insert : track_inserts_) master_audition |= insert.audition_history();
     if (group_mix)
       for (const auto& insert : group_inserts_) master_audition |= insert.audition_history();
-    if (inserted_tracks) prepare_track_inserts(n, group_mix, grid_end);
+    double beat_phase = -1.0;
+    if (playing_.load(std::memory_order_relaxed)) {
+      beat_phase = std::fmod(grid_phase_ / double(kTicksPerQuarter), 1.0);
+      if (beat_phase < 0.0) beat_phase += 1.0;
+    }
+    const InsertContext insert_ctx{beat_phase, kick_triggered_};
+    kick_triggered_ = false;
+    if (inserted_tracks) prepare_track_inserts(n, group_mix, grid_end, insert_ctx);
     for (int k = 0; k < n_jobs_; ++k) {
       const VoiceOut& vo = job_out_[k];
       if (vo.audition) {
@@ -2808,7 +2906,7 @@ void Engine::render_block(float* out, int frames) {
       std::array<const float*, kMixGroupCount> mutes{};
       for (int g = 0; g < kMixGroupCount; ++g)
         if (performance_gates.group_mask & (1u << g)) mutes[g] = performance_gates.groups[g].data();
-      group_mixer_.finish(buses, n, group_peaks, group_inserts_, mutes);
+      group_mixer_.finish(buses, n, group_peaks, group_inserts_, mutes, insert_ctx);
       if (!group_mixer_.active())
         for (auto& insert : group_inserts_) insert.clear();  // disconnected group cannot leak a prior tail
     }
@@ -2834,10 +2932,10 @@ void Engine::render_block(float* out, int frames) {
     if (!master_bypass_ && master_insert_.active()) {
       if (master_audition) master_insert_.mark_audition();
       master_audition |= master_insert_.audition_history();
-      master_insert_.process(block, n);
+      master_insert_.process(block, n, insert_ctx);
     }
 
-    macro_dsp_.process_filter(block, n);  // the saved insert remains intact; device/preview audio is not filtered
+    macro_dsp_.process_filter(block, n, snap_ ? tempo() : 120.0);  // the saved insert remains intact; device/preview audio is not filtered
     publish_performance_macro();
 
     // The sample browser's preview skips the Music insert, as well as its shared sends.

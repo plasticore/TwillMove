@@ -7,15 +7,112 @@
 
 namespace twill {
 
+static void close_open_rec(std::vector<PerformanceAction>& buf, PerformanceAction& open,
+                           bool& has_open, Tick now) {
+  if (!has_open) return;
+  if (now > open.start && buf.size() < size_t(kMaxActions)) {
+    open.end = now;
+    buf.push_back(open);
+  }
+  has_open = false;
+}
+
+bool App::set_perform_action_recording(bool on) {
+  auto& m = perf_macro_;
+  if (on == m.rec_actions) return true;
+  if (on) {
+    if (!engine_ || !engine_->playing()) {
+      message("Play arrangement to record FX", 3);
+      return false;
+    }
+    m.rec_buf.clear();
+    m.rec_open = {};
+    m.rec_has_open = false;
+    m.rec_actions = true;
+    const Tick now = std::clamp(engine_->position(), Tick(0), kMaxActionTick);
+    if (m.filter != PerformanceFilter::Off || m.groups != 0) {
+      m.rec_open = {now, now, m.filter, m.groups, false};
+      m.rec_has_open = true;
+    }
+    message("Recording perform FX / R1+X stops", 3);
+    invalidate(content_);
+    return true;
+  }
+  commit_perform_action_recording();
+  return true;
+}
+
+void App::commit_perform_action_recording() {
+  auto& m = perf_macro_;
+  if (!m.rec_actions && m.rec_buf.empty() && !m.rec_has_open) return;
+  const Tick now = engine_ ? std::clamp(engine_->position(), Tick(0), kMaxActionTick) : m.rec_open.start;
+  close_open_rec(m.rec_buf, m.rec_open, m.rec_has_open, now);
+  if (!m.rec_buf.empty()) {
+    std::vector<PerformanceAction> merged = project_.actions;
+    for (const auto& rec : m.rec_buf) {
+      if (rec.end <= rec.start) continue;
+      std::vector<PerformanceAction> next_merged;
+      next_merged.reserve(merged.size() + 2);
+      for (const auto& old : merged) {
+        if (rec.end <= old.start || rec.start >= old.end) {
+          next_merged.push_back(old);
+          continue;
+        }
+        if (rec.start > old.start) {
+          auto left = old;
+          left.end = rec.start;
+          next_merged.push_back(left);
+        }
+        if (rec.end < old.end) {
+          auto right = old;
+          right.start = rec.end;
+          next_merged.push_back(right);
+        }
+      }
+      next_merged.push_back(rec);
+      std::sort(next_merged.begin(), next_merged.end(),
+                [](const PerformanceAction& a, const PerformanceAction& b) { return a.start < b.start; });
+      merged = std::move(next_merged);
+    }
+    bool truncated = false;
+    if (merged.size() > size_t(kMaxActions)) {
+      merged.resize(size_t(kMaxActions));
+      truncated = true;
+    }
+    if (!merged.empty() && !valid_actions(merged)) {
+      message("Perform FX recording skipped (invalid range)", 3);
+    } else if (valid_actions(merged) && history_.set_actions(std::move(merged), "Record perform FX")) {
+      sync_engine();
+      message(truncated ? "Perform FX truncated at 1024 actions" : "Recorded perform FX / Select+B undo", 3);
+    }
+  }
+  m.rec_buf.clear();
+  m.rec_open = {};
+  m.rec_has_open = false;
+  m.rec_actions = false;
+  invalidate(content_);
+}
+
 void App::publish_performance_macro(bool releasing) {
-  const auto& m = perf_macro_;
+  auto& m = perf_macro_;
   const uint64_t solo = m.solo && m.target.epoch == session_grid_.epoch ? m.target.track : 0;
   engine_->set_performance_macro({mix_project_generation_, m.stop, solo, m.groups, m.filter, releasing,
                                    m.fill_token, m.fill_epoch, m.fill_layout, m.fill_row});
+  if (m.rec_actions && engine_) {
+    const Tick now = std::clamp(engine_->position(), Tick(0), kMaxActionTick);
+    if (m.rec_has_open && (m.rec_open.filter != m.filter || m.rec_open.muted_groups != m.groups)) {
+      close_open_rec(m.rec_buf, m.rec_open, m.rec_has_open, now);
+    }
+    if (!m.rec_has_open && (m.filter != PerformanceFilter::Off || m.groups != 0)) {
+      m.rec_open = {now, now, m.filter, m.groups, releasing};
+      m.rec_has_open = true;
+    }
+  }
 }
 
 void App::close_performance_macro() {
   if (!perf_macro_.open) return;
+  if (perf_macro_.rec_actions) commit_perform_action_recording();
   const uint32_t previous = perf_macro_.raw;  // raw input is consumed separately by the arbiter
   perf_macro_ = {};
   perf_macro_.raw = previous;
@@ -30,7 +127,8 @@ bool App::handle_performance_macro_input(const InputState& state, bool app_has_b
   auto& m = perf_macro_;
   const uint32_t raw = state.held, previous = m.raw, down = raw & ~previous, up = previous & ~raw;
   m.raw = raw;
-  const bool eligible = session_prototype_ && (view_ == View::Session || performance_open()) &&
+  const bool eligible = session_prototype_ &&
+                        (view_ == View::Session || view_ == View::Arrangement || performance_open()) &&
                         !fill_edit_ && !song_open_ && !song_busy();
   const bool modal = inspector_open() || name_edit_ || notice_open();
   if (!app_has_buttons || !eligible || (modal && m.open) || state.input_discontinuity || state.quit_requested ||
@@ -60,7 +158,7 @@ bool App::handle_performance_macro_input(const InputState& state, bool app_has_b
   m.carried &= raw;
   const uint32_t chord = kR2 | kY;
   if ((raw & kR2) && (raw & ~(chord | m.carried))) m.r2 = m.bare_r2 = false;
-  if (!existing_immediate) input_.mask_edges(kR2);  // eligible R2 pages only on an uncontested release
+  if (m.r2) input_.mask_edges(kR2);  // eligible R2 pages only on an uncontested release
   if (m.r2 && (raw & chord) == chord && (down & kY)) {
     if (modal) {
       // No overlay and no tab change from the chord while an inspector/name/notice owns input.
@@ -105,9 +203,24 @@ bool App::handle_performance_macro_input(const InputState& state, bool app_has_b
     return true;
   }
   if (input_.held(kR) && input_.pressed(kStart)) {
+    m.r_chord = true;
+    if (m.rec_actions) commit_perform_action_recording();
     engine_->stop();  // the engine has an urgent Stop slot independent of FIFO space
     close_performance_macro();
     return true;
+  }
+  if (input_.pressed(kR)) m.r_chord = false;
+  if (input_.held(kR) && input_.pressed(kX)) {
+    m.r_chord = true;
+    set_perform_action_recording(!m.rec_actions);
+    return true;
+  }
+  if (input_.released(kR) && !m.r_chord) {
+    m.fx_bank = 1 - m.fx_bank;
+    invalidate(content_);
+  }
+  if (m.rec_actions && !engine_->playing()) {
+    commit_perform_action_recording();
   }
   if (raw & ~uint32_t(kL)) m.launch = false;
   else if (input_.pressed(kL)) m.launch = true;
@@ -176,13 +289,19 @@ bool App::handle_performance_macro_input(const InputState& state, bool app_has_b
                     session_grid_.track_index(project_, session_grid_.column_for_track(m.target.track)) >= 0;
   changed |= solo != m.solo;
   m.solo = solo;
+  const PerformanceFilter fx_y = m.fx_bank == 0 ? PerformanceFilter::HighPass : PerformanceFilter::HalfTime;
+  const PerformanceFilter fx_a = m.fx_bank == 0 ? PerformanceFilter::LowPass : PerformanceFilter::Wash;
+  constexpr PerformanceFilter fx_x = PerformanceFilter::Stutter;
+  constexpr PerformanceFilter fx_b = PerformanceFilter::TapeStop;
   auto filter = PerformanceFilter::Off;
-  if ((usable & (kY | kA)) == (kY | kA)) {
+  if (usable & kX) filter = fx_x;
+  else if (usable & kB) filter = fx_b;
+  else if ((usable & (kY | kA)) == (kY | kA)) {
     // If both go down in a single sample it has no temporal ordering: choose A deterministically.
-    filter = (down & kA) ? PerformanceFilter::LowPass : (down & kY) ? PerformanceFilter::HighPass : m.filter;
-  } else if (usable & kY) filter = PerformanceFilter::HighPass;
-  else if (usable & kA) filter = PerformanceFilter::LowPass;
-  const bool releasing = filter != m.filter && (up & (kY | kA));
+    filter = (down & kA) ? fx_a : (down & kY) ? fx_y : m.filter;
+  } else if (usable & kY) filter = fx_y;
+  else if (usable & kA) filter = fx_a;
+  const bool releasing = filter != m.filter && (up & (kY | kA | kX | kB));
   changed |= filter != m.filter;
   m.filter = filter;
   if (changed) {
@@ -211,6 +330,13 @@ void App::draw_performance_macro(Canvas& c) {
   c.text(title, x, y + u(17), "PERF MACRO", amber_ink);
   const char* exit = "R2+Y EXIT";
   c.text(body, x + w - body.measure(exit), y + u(17), exit, theme_.text);
+  const std::string bank_hint = m.fx_bank == 0 ? "R1:FX 1/2" : "R1:FX 2/2";
+  const char* rec_hint = m.rec_actions ? "REC FX" : "R1+X:REC";
+  const Color rec_ink = m.rec_actions ? Color::rgb(0xff5252) : theme_.text_secondary;
+  const int rec_w = body.measure(rec_hint);
+  c.text(body, x + w - rec_w, y + u(34), rec_hint, rec_ink);
+  c.text(body, x + w - rec_w - int(u(10)) - body.measure(bank_hint.c_str()), y + u(34),
+         bank_hint.c_str(), theme_.text_secondary);
   const int track = session_grid_.track_index(project_, session_grid_.column_for_track(m.target.track));
   const auto fill_name = armed_fill_ < 0 ? std::string("FILL --") : "FILL " + std::to_string(armed_fill_+1);
   const auto stat = (track >= 0 ? "TR " + std::to_string(track + 1) : std::string("NO TRACK")) +
@@ -242,11 +368,13 @@ void App::draw_performance_macro(Canvas& c) {
   tile(0, 2, 1, "RIGHT", fill_name.c_str(), "HOLD", m.shown_fill.mask != 0, armed_fill_ >= 0);
   tile(0, 1, 2, "DOWN", "MUTE A", "TGL", bool(m.groups & 1));
   // Match the Brick Pro's Nintendo-style legends, not the Xbox face-button diamond.
-  // Only the visual positions change: kY still holds HPF and kA still holds LPF.
-  tile(1, 1, 0, "X", "", "", false, false);
-  tile(1, 0, 1, "Y", "HIGH PASS", "HOLD", m.filter == PerformanceFilter::HighPass);
-  tile(1, 2, 1, "A", "LOW PASS", "HOLD", m.filter == PerformanceFilter::LowPass);
-  tile(1, 1, 2, "B", "", "", false, false);
+  const bool b0 = m.fx_bank == 0;
+  tile(1, 1, 0, "X", "STUTTER", "HOLD", m.filter == PerformanceFilter::Stutter);
+  tile(1, 0, 1, "Y", b0 ? "HIGH PASS" : "HALF TIME", "HOLD",
+       m.filter == (b0 ? PerformanceFilter::HighPass : PerformanceFilter::HalfTime));
+  tile(1, 2, 1, "A", b0 ? "LOW PASS" : "WASH", "HOLD",
+       m.filter == (b0 ? PerformanceFilter::LowPass : PerformanceFilter::Wash));
+  tile(1, 1, 2, "B", "TAPE STOP", "HOLD", m.filter == PerformanceFilter::TapeStop);
 }
 
 }  // namespace twill

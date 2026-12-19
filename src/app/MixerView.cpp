@@ -23,8 +23,69 @@ const char* insert_name(InsertFxType type) {
     case InsertFxType::EQ: return "3-band EQ";
     case InsertFxType::Compressor: return "Compressor";
     case InsertFxType::BusComp: return "Bus Comp";
+    case InsertFxType::Duck: return "Duck";
+    case InsertFxType::LoFi: return "Lo-Fi";
+    case InsertFxType::Saturator: return "Saturator";
+    case InsertFxType::ModFx: return "Mod FX";
+    case InsertFxType::DualFilter: return "Dual filter";
   }
   return "Invalid";
+}
+
+struct ReverbPreset { const char* name; float size, tone, lofi; };
+constexpr std::array<ReverbPreset, 4> kReverbPresets{{
+  {"Room", 0.32f, 0.58f, 0.f},
+  {"Plate", 0.58f, 0.72f, 0.f},
+  {"Hall", 0.84f, 0.48f, 0.f},
+  {"Lo-Fi Clouds", 0.76f, 0.38f, 1.f},
+}};
+
+struct DelayPreset { const char* name; float time, feedback, width; };
+constexpr std::array<DelayPreset, 4> kDelayPresets{{
+  {"Slap", 0.125f, 0.18f, 0.35f},
+  {"1/8D Ping", 0.375f, 0.38f, 1.0f},
+  {"1/4 Stereo", 0.50f, 0.32f, 0.70f},
+  {"Dub Tape", 0.625f, 0.58f, 0.85f},
+}};
+
+const char* duck_source_name(uint8_t mode) {
+  switch (mode) {
+    case 0: return "1/4 Beat";
+    case 1: return "1/8 Beat";
+    case 2: return "Kick";
+    default: return "1/4 Beat";
+  }
+}
+
+std::string format_duck_release(float v) {
+  const char* label = v < 0.25f ? "Tight" : v < 0.5f ? "House" : v < 0.75f ? "Swell" : "Deep";
+  char b[24];
+  std::snprintf(b, sizeof b, "%s %d%%", label, int(std::round(v * 100.f)));
+  return b;
+}
+
+const char* saturator_mode_name(uint8_t mode) {
+  switch (mode) {
+    case 0: return "Tape";
+    case 1: return "Tube";
+    case 2: return "Fold";
+    default: return "Tape";
+  }
+}
+
+const char* modfx_mode_name(uint8_t mode) {
+  switch (mode) {
+    case 0: return "Chorus";
+    case 1: return "Phaser";
+    case 2: return "Flanger";
+    default: return "Chorus";
+  }
+}
+
+std::string format_pct(float v) {
+  char b[16];
+  std::snprintf(b, sizeof b, "%d%%", int(std::round(v * 100.f)));
+  return b;
 }
 
 std::string insert_summary(const InsertFxSettings& slot) {
@@ -104,6 +165,54 @@ void MixerView::open_effects() {
     fields.push_back({"Capture music", [] { return std::string("pre-master"); }, nullptr, [&app] { app.open_music_capture(); }});
   fields.push_back({"Group routing", [] { return std::string("open"); }, nullptr, [this] { open_routing(); }});
   for (auto& f : fields) f.menu_group = "Routing";
+  fields.push_back({"Reverb preset", [&app] {
+    for (const auto& p : kReverbPresets) {
+      if (std::fabs(app.project().mix.get(kParamReverbSize) - p.size) < 0.01f &&
+          std::fabs(app.project().mix.get(kParamReverbTone) - p.tone) < 0.01f &&
+          std::fabs(app.project().mix.get(kParamReverbLofi) - p.lofi) < 0.01f)
+        return std::string(p.name);
+    }
+    return std::string("Custom");
+  }, [&app](int step, bool) {
+    int cur = -1;
+    for (int i = 0; i < int(kReverbPresets.size()); ++i) {
+      const auto& p = kReverbPresets[size_t(i)];
+      if (std::fabs(app.project().mix.get(kParamReverbSize) - p.size) < 0.01f &&
+          std::fabs(app.project().mix.get(kParamReverbTone) - p.tone) < 0.01f &&
+          std::fabs(app.project().mix.get(kParamReverbLofi) - p.lofi) < 0.01f) { cur = i; break; }
+    }
+    const int n = int(kReverbPresets.size());
+    const int next = cur < 0 ? (step >= 0 ? 0 : n - 1) : (cur + step + n) % n;
+    const auto& p = kReverbPresets[size_t(next)];
+    app.history().set_project_param(kParamReverbSize, p.size);
+    app.history().set_project_param(kParamReverbTone, p.tone);
+    app.history().set_project_param(kParamReverbLofi, p.lofi);
+  }});
+  fields.back().menu_group = "Sends FX";
+  fields.push_back({"Delay preset", [&app] {
+    for (const auto& p : kDelayPresets) {
+      if (std::fabs(app.project().mix.get(kParamDelayTime) - p.time) < 0.01f &&
+          std::fabs(app.project().mix.get(kParamDelayFeedback) - p.feedback) < 0.01f &&
+          std::fabs(app.project().mix.get(kParamDelayWidth) - p.width) < 0.01f)
+        return std::string(p.name);
+    }
+    return std::string("Custom");
+  }, [&app](int step, bool) {
+    int cur = -1;
+    for (int i = 0; i < int(kDelayPresets.size()); ++i) {
+      const auto& p = kDelayPresets[size_t(i)];
+      if (std::fabs(app.project().mix.get(kParamDelayTime) - p.time) < 0.01f &&
+          std::fabs(app.project().mix.get(kParamDelayFeedback) - p.feedback) < 0.01f &&
+          std::fabs(app.project().mix.get(kParamDelayWidth) - p.width) < 0.01f) { cur = i; break; }
+    }
+    const int n = int(kDelayPresets.size());
+    const int next = cur < 0 ? (step >= 0 ? 0 : n - 1) : (cur + step + n) % n;
+    const auto& p = kDelayPresets[size_t(next)];
+    app.history().set_project_param(kParamDelayTime, p.time);
+    app.history().set_project_param(kParamDelayFeedback, p.feedback);
+    app.history().set_project_param(kParamDelayWidth, p.width);
+  }});
+  fields.back().menu_group = "Sends FX";
   for (const ParamInfo& info : effect_params()) {
     const ParamId id = info.id;
     fields.push_back({info.name, [&app, id] { return format_param(id, app.project().mix.get(id)); },
@@ -327,7 +436,7 @@ std::string MixerView::insert_value(InsertControl control) const {
 
 float MixerView::insert_reduction() const {
   const auto* fx = insert_settings(insert_);
-  if (!fx || (fx->type != InsertFxType::Compressor && fx->type != InsertFxType::BusComp) || fx->bypass) return 0.f;
+  if (!fx || (fx->type != InsertFxType::Compressor && fx->type != InsertFxType::BusComp && fx->type != InsertFxType::Duck) || fx->bypass) return 0.f;
   switch (insert_.bus) {
     case InsertBus::Track: return app_.engine().track_insert_reduction_db(track_for_mix_id(insert_.track));
     case InsertBus::Group: return app_.engine().group_insert_reduction_db(insert_.group - 1);
@@ -387,8 +496,88 @@ void MixerView::open_insert(InsertTarget target, int keep_row) {
     } else if (fx->type == InsertFxType::BusComp) {
       param("COMP", InsertControl::BusComp);
       param("ATTACK", InsertControl::BusAttack);
+    } else {
+      const auto apply_fx = [this](InsertFxType expected, auto mutate) {
+        const auto* slot = insert_settings(insert_);
+        if (!slot || !insert_fx_valid(*slot) || slot->type != expected) return;
+        auto next = *slot;
+        mutate(next);
+        if (next == *slot) return;
+        EditHistory& h = app_.history();
+        const uint64_t gesture = app_.insert_adjustment_token();
+        bool ok = false;
+        switch (insert_.bus) {
+          case InsertBus::Track: ok = h.set_track_insert_fx(track_for_mix_id(insert_.track), next, gesture); break;
+          case InsertBus::Group: ok = h.set_group_insert_fx(insert_.group, next, gesture); break;
+          case InsertBus::Master: ok = h.set_master_insert_fx(next, gesture); break;
+        }
+        if (!ok) app_.message("Insert edit rejected");
+      };
+      const auto pct_field = [&](const char* name, InsertFxType expected, float InsertFxSettings::* member, float lo = 0.f, float hi = 1.f) {
+        fields.push_back({name, [this, member] {
+          const auto* s = insert_settings(insert_);
+          return s ? format_pct(s->*member) : insert_unavailable(insert_);
+        }, [apply_fx, expected, member, lo, hi](int step, bool coarse) {
+          apply_fx(expected, [member, lo, hi, step, coarse](InsertFxSettings& n) {
+            n.*member = std::clamp(n.*member + step * (coarse ? 0.2f : 0.05f), lo, hi);
+          });
+        }});
+      };
+      if (fx->type == InsertFxType::Duck) {
+        fields.push_back({"Source", [this] {
+          const auto* s = insert_settings(insert_);
+          return s ? std::string(duck_source_name(s->fx_mode)) : insert_unavailable(insert_);
+        }, [apply_fx](int step, bool) {
+          apply_fx(InsertFxType::Duck, [step](InsertFxSettings& n) {
+            n.fx_mode = uint8_t(std::clamp(int(n.fx_mode) + step, 0, 2));
+          });
+        }});
+        pct_field("Depth", InsertFxType::Duck, &InsertFxSettings::fx_a);
+        fields.push_back({"Release", [this] {
+          const auto* s = insert_settings(insert_);
+          return s ? format_duck_release(s->fx_b) : insert_unavailable(insert_);
+        }, [apply_fx](int step, bool coarse) {
+          apply_fx(InsertFxType::Duck, [step, coarse](InsertFxSettings& n) {
+            n.fx_b = std::clamp(n.fx_b + step * (coarse ? 0.2f : 0.05f), 0.f, 1.f);
+          });
+        }});
+      } else if (fx->type == InsertFxType::LoFi) {
+        pct_field("Bits", InsertFxType::LoFi, &InsertFxSettings::fx_a);
+        pct_field("Rate", InsertFxType::LoFi, &InsertFxSettings::fx_b);
+        pct_field("Tone", InsertFxType::LoFi, &InsertFxSettings::fx_c, -1.f, 1.f);
+        pct_field("Mix", InsertFxType::LoFi, &InsertFxSettings::fx_mix);
+      } else if (fx->type == InsertFxType::Saturator) {
+        fields.push_back({"Mode", [this] {
+          const auto* s = insert_settings(insert_);
+          return s ? std::string(saturator_mode_name(s->fx_mode)) : insert_unavailable(insert_);
+        }, [apply_fx](int step, bool) {
+          apply_fx(InsertFxType::Saturator, [step](InsertFxSettings& n) {
+            n.fx_mode = uint8_t(std::clamp(int(n.fx_mode) + step, 0, 2));
+          });
+        }});
+        pct_field("Drive", InsertFxType::Saturator, &InsertFxSettings::fx_a);
+        pct_field("Tone", InsertFxType::Saturator, &InsertFxSettings::fx_b);
+        pct_field("Mix", InsertFxType::Saturator, &InsertFxSettings::fx_mix);
+      } else if (fx->type == InsertFxType::ModFx) {
+        fields.push_back({"Mode", [this] {
+          const auto* s = insert_settings(insert_);
+          return s ? std::string(modfx_mode_name(s->fx_mode)) : insert_unavailable(insert_);
+        }, [apply_fx](int step, bool) {
+          apply_fx(InsertFxType::ModFx, [step](InsertFxSettings& n) {
+            n.fx_mode = uint8_t(std::clamp(int(n.fx_mode) + step, 0, 2));
+          });
+        }});
+        pct_field("Rate", InsertFxType::ModFx, &InsertFxSettings::fx_a);
+        pct_field("Depth", InsertFxType::ModFx, &InsertFxSettings::fx_b);
+        pct_field("Mix", InsertFxType::ModFx, &InsertFxSettings::fx_mix);
+      } else if (fx->type == InsertFxType::DualFilter) {
+        pct_field("HPF", InsertFxType::DualFilter, &InsertFxSettings::fx_a);
+        pct_field("LPF", InsertFxType::DualFilter, &InsertFxSettings::fx_b);
+        pct_field("Tilt", InsertFxType::DualFilter, &InsertFxSettings::fx_c, -1.f, 1.f);
+        pct_field("Mix", InsertFxType::DualFilter, &InsertFxSettings::fx_mix);
+      }
     }
-    if (fx->type == InsertFxType::Compressor || fx->type == InsertFxType::BusComp) {
+    if (fx->type == InsertFxType::Compressor || fx->type == InsertFxType::BusComp || fx->type == InsertFxType::Duck) {
       fields.push_back({"Gain reduction", [this] {
         if (const auto* current = insert_settings(insert_); current && current->bypass) return std::string("Bypassed");
         if (std::string_view(app_.mix_snapshot_status()) != "Applied") return std::string("Not ready");
@@ -446,11 +635,27 @@ void MixerView::change_insert(InsertControl control, int step, bool coarse, bool
   };
   switch (control) {
     case InsertControl::Type: {
-      const auto last = insert_.bus == InsertBus::Track ? InsertFxType::Compressor : InsertFxType::BusComp;
-      const auto type = InsertFxType(std::clamp(int(next.type) + step, 0, int(last)));
+      int t = std::clamp(int(next.type) + step, 0, int(InsertFxType::DualFilter));
+      if (insert_.bus == InsertBus::Track && t == int(InsertFxType::BusComp))
+        t += step >= 0 ? 1 : -1;
+      t = std::clamp(t, 0, int(InsertFxType::DualFilter));
+      const auto type = InsertFxType(t);
       if (type == next.type) return;
       if (type == InsertFxType::Empty) next = {};  // only explicit Empty removes the stored effect
-      else next.type = type;  // preserve dormant settings, and do not turn off Bypass on type changes
+      else {
+        const bool from_empty = next.type == InsertFxType::Empty;
+        next.type = type;  // preserve dormant settings, and do not turn off Bypass on type changes
+        if (from_empty) {
+          switch (type) {
+            case InsertFxType::Duck: next.fx_mode = 0; next.fx_a = 0.6f; next.fx_b = 0.35f; break;
+            case InsertFxType::LoFi: next.fx_a = 0.35f; next.fx_b = 0.35f; next.fx_c = 0.4f; next.fx_mix = 1.f; break;
+            case InsertFxType::Saturator: next.fx_mode = 0; next.fx_a = 0.4f; next.fx_b = 0.75f; next.fx_mix = 1.f; break;
+            case InsertFxType::ModFx: next.fx_mode = 0; next.fx_a = 0.35f; next.fx_b = 0.5f; next.fx_mix = 0.45f; break;
+            case InsertFxType::DualFilter: next.fx_a = 0.f; next.fx_b = 1.f; next.fx_c = 0.f; next.fx_mix = 1.f; break;
+            default: break;
+          }
+        }
+      }
       break;
     }
     case InsertControl::Bypass:

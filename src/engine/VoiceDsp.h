@@ -160,6 +160,12 @@ class ToneStage {
       for (auto& s : hp_) s.set_f_q<stmlib::FREQUENCY_FAST>(hf, 0.7071f);
       return;
     }
+    if (type_ == FilterType::LowPass24) {
+      const float q24 = std::max(0.7071f, std::sqrt(q_));
+      for (auto& s : svf_) s.set_f_q<stmlib::FREQUENCY_FAST>(f, q24);
+      for (auto& s : hp_) s.set_f_q<stmlib::FREQUENCY_FAST>(f, q24);
+      return;
+    }
     const float q = q_;  // 0.5 to 20
     for (auto& s : svf_) s.set_f_q<stmlib::FREQUENCY_FAST>(f, q);
   }
@@ -190,6 +196,10 @@ class ToneStage {
       case FilterType::LowHighPass:
         for (int i = 0; i < n; ++i)
           x[i] = hp_[c].Process<stmlib::FILTER_MODE_HIGH_PASS>(s.Process<stmlib::FILTER_MODE_LOW_PASS>(x[i]));
+        break;
+      case FilterType::LowPass24:
+        for (int i = 0; i < n; ++i)
+          x[i] = hp_[c].Process<stmlib::FILTER_MODE_LOW_PASS>(svf_[c].Process<stmlib::FILTER_MODE_LOW_PASS>(x[i]));
         break;
       case FilterType::Off:
         break;

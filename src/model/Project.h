@@ -71,6 +71,8 @@ enum ParamId : uint16_t {
   kParamPerformancePitchBend = 63,
   kParamPerformanceMacro1 = 64,
   kParamPerformanceMacro2 = 65,
+  kParamPerformanceMacro3 = 66,
+  kParamPerformanceMacro4 = 67,
   // Track mixer.
   kParamLevel = 100,
   kParamPan = 101,
@@ -100,9 +102,10 @@ enum class InstrumentType : uint8_t;  // below
 
 // The four logical axes are always LX, LY, RX, RY. Input and lane values are normalized and
 // centered at zero; ModWheel uses its positive half (zero wheel at rest, not MIDI value 64).
-enum class PerformanceTarget : uint8_t { Off = 0, ModWheel = 1, PitchBend = 2, Macro1 = 3, Macro2 = 4 };
+enum class PerformanceTarget : uint8_t { Off = 0, ModWheel = 1, PitchBend = 2, Macro1 = 3, Macro2 = 4, Macro3 = 5, Macro4 = 6 };
 constexpr int kPerformanceAxisCount = 4;
-constexpr int kPerformanceTargetCount = int(PerformanceTarget::Macro2) + 1;  // includes Off
+constexpr int kPerformanceTargetCount = int(PerformanceTarget::Macro4) + 1;  // includes Off
+constexpr int kPerformanceDestinationCount = int(PerformanceTarget::Macro4);  // excludes Off: Bend, Wheel, M1..M4
 constexpr float kPerformanceBendSemitones = 2.0f;  // internal instruments; MIDI receiver sets its own range
 ParamId performance_param(PerformanceTarget target);  // Off/invalid -> kParamNone
 PerformanceTarget performance_target(ParamId id);   // nonperformance lane -> Off
@@ -139,9 +142,18 @@ const std::vector<ParamInfo>& tone_params();   // filter, drive, envelope
 const std::vector<ParamInfo>& mixer_params();
 const std::vector<ParamInfo>& master_params();   // master level and EQ
 const std::vector<ParamInfo>& effect_params();   // reverb, delay, chorus
-// A parameter's name as the app shows it for a track: "CC 74" for a MIDI Out controller.
+// A parameter's name as the app shows it for a track: "CC 74" for a MIDI Out controller,
+// semantic oscillator labels for Macro engines, and custom Macro names when routed in Mod Matrix.
 struct Track;
 std::string param_name(const Track& t, ParamId id);
+
+// Synth engine categories (grouping the 24 macro-oscillator models by musical role).
+enum class SynthCategory : uint8_t { Analog = 0, FmHarmonic = 1, KeysChord = 2, PhysVocal = 3, DrumsNoise = 4 };
+constexpr int kSynthCategoryCount = 5;
+const char* synth_category_name(SynthCategory c);
+SynthCategory synth_engine_category(int engine);
+const std::vector<int>& synth_category_engines(SynthCategory c);
+const char* synth_param_label(int engine, ParamId id);
 // A MIDI controller's number, with its usual use if it has one ("74 (Cutoff)").
 std::string cc_label(int cc);
 // Display text for a parameter's value ("1.2 kHz", "40 ms", "Forward").
@@ -253,7 +265,7 @@ enum class InstrumentType : uint8_t { Macro = 0, Sampler = 1, MidiOut = 2, Plugi
 #else
 enum class InstrumentType : uint8_t { Macro = 0, Sampler = 1, MidiOut = 2 };
 #endif
-enum class MacroOutput : uint8_t { Main = 0, Aux = 1, Mix = 2 };
+enum class MacroOutput : uint8_t { Main = 0, Aux = 1, Mix = 2, Stereo = 3, Wide = 4 };
 // How fast the chiptune engine's arpeggio steps while a note is held: eighth, sixteenth,
 // thirty-second or sixty-fourth notes at the song's tempo.
 enum class ArpRate : uint8_t { Eighth = 0, Sixteenth = 1, ThirtySecond = 2, SixtyFourth = 3 };
@@ -281,7 +293,7 @@ enum class SamplerMode : uint8_t { Single = 0, Slice = 1, Kit = 2, Multi = 3, Gr
 enum class LoopMode : uint8_t { Off = 0, Forward = 1, PingPong = 2 };
 // LowHighPass: a low-pass into a high-pass, no resonance; cutoff is the low-pass's, hp_cutoff the
 // high-pass's.
-enum class FilterType : uint8_t { Off = 0, LowPass = 1, BandPass = 2, HighPass = 3, LowHighPass = 4 };
+enum class FilterType : uint8_t { Off = 0, LowPass = 1, BandPass = 2, HighPass = 3, LowHighPass = 4, LowPass24 = 5 };
 
 constexpr int kGrainHeldVoices = 3;
 constexpr int kKitSlots = 16;  // kit slot i plays on note kKitFirstNote + i
@@ -296,10 +308,13 @@ struct KitSlot {
   float decay = 1;     // 0-1, see kit_decay_seconds(); 1: the whole sample (track chunk version 8)
   // This drum's own sends, 0-1, added to the track's (version 12): the snare to the reverb, say.
   float send_chorus = 0, send_delay = 0, send_reverb = 0;
+  float filter = 0;  // DJ filter: -1 (LP) .. 0 (Off) .. +1 (HP)
+  float drive = 0;   // 0..1 per-slot saturation
+  float start = 0;   // 0..0.9 sample start fraction
   bool operator==(const KitSlot& o) const {
     return sample == o.sample && tune == o.tune && level == o.level && pan == o.pan && choke == o.choke &&
            decay == o.decay && send_chorus == o.send_chorus && send_delay == o.send_delay &&
-           send_reverb == o.send_reverb;
+           send_reverb == o.send_reverb && filter == o.filter && drive == o.drive && start == o.start;
   }
 };
 
@@ -317,6 +332,8 @@ struct SamplerSettings {
   KitSlot kit[kKitSlots];
   float grain_position = 0.35f, grain_size = 0.18f, grain_density = 0.34f;
   std::string preset;  // Multi: the preset file, as `sample` is named (track chunk version 10)
+  uint8_t fit_bars = 0;  // Auto-Repitch: 0=Off, 1=1/2 bar, 2=1 bar, 3=2 bars, 4=4 bars
+  float grain_spray = 0.f, grain_scatter = 0.f, grain_spread = 0.f;  // [0..1]
   bool operator==(const SamplerSettings& o) const;
   float get(ParamId id) const;
   void set(ParamId id, float value);
@@ -494,7 +511,15 @@ enum class MidiClock : uint8_t { Off = 0, Send = 1, Follow = 2 };
 
 // Arrangement-only post-insert gestures. Contiguous ranges may be edited
 // independently. A gap restores the unmodified mixer without writing its state.
-enum class PerformanceFilter : uint8_t { Off, HighPass, LowPass };
+enum class PerformanceFilter : uint8_t {
+  Off = 0,
+  HighPass = 1,
+  LowPass = 2,
+  Stutter = 3,
+  TapeStop = 4,
+  HalfTime = 5,
+  Wash = 6,
+};
 constexpr int kMaxActions = 1024;
 constexpr Tick kMaxActionTick = 1 << 28;  // portable timeline bound, leaves space for safe bar rounding
 struct PerformanceAction {

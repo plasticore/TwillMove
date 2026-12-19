@@ -9,13 +9,15 @@
 namespace twill {
 namespace {
 static_assert(std::atomic<uint64_t>::is_always_lock_free, "The expression mailbox must be lock-free");
-constexpr int kBend = 0, kWheel = 1, kMacro1 = 2, kMacro2 = 3;
+constexpr int kBend = 0, kWheel = 1, kMacro1 = 2, kMacro2 = 3, kMacro3 = 4, kMacro4 = 5;
 int axis_for(ParamId p) {
   switch (p) {
     case kParamPerformancePitchBend: return kBend;
     case kParamPerformanceModWheel: return kWheel;
     case kParamPerformanceMacro1: return kMacro1;
     case kParamPerformanceMacro2: return kMacro2;
+    case kParamPerformanceMacro3: return kMacro3;
+    case kParamPerformanceMacro4: return kMacro4;
     default: return -1;
   }
 }
@@ -37,17 +39,20 @@ bool same_route(const SnapTrack& a, const SnapTrack& b) {
 int unsigned_cc(float value) { return int(std::lround(std::clamp(value, 0.f, 127.f))); }
 }  // namespace
 
-void Engine::set_performance_axes(SessionSlotKey target, const std::array<float, 4>& values) {
-  uint64_t packed = 0;
+void Engine::set_performance_axes(SessionSlotKey target, const std::array<float, kPerformanceDestinationCount>& values) {
+  uint64_t packed_lo = 0, packed_hi = 0;
   for (unsigned i = 0; i < values.size(); ++i) {
     const int q = int(std::lround(32767.f * performance_value(values[i])));
-    packed |= uint64_t(uint16_t(q + 32767)) << (i * 16);
+    const uint64_t w = uint64_t(uint16_t(q + 32767));
+    if (i < 4) packed_lo |= w << (i * 16);
+    else packed_hi |= w << ((i - 4) * 16);
   }
   const uint64_t seq = ++command_sequence_;  // the same UI producer/ordering domain as Stop
   axis_mailbox_.stamp.store((seq << 1) | 1);
   axis_mailbox_.epoch.store(target.epoch);
   axis_mailbox_.track.store(target.track);
-  axis_mailbox_.packed.store(packed);
+  axis_mailbox_.packed_lo.store(packed_lo);
+  axis_mailbox_.packed_hi.store(packed_hi);
   axis_mailbox_.stamp.store(seq << 1);
 }
 
@@ -55,7 +60,8 @@ void Engine::read_performance_axes(bool final_snapshot) {
   const uint64_t a = axis_mailbox_.stamp.load();
   if ((a & 1) || (a >> 1) <= axis_seen_ || !snap_) return;
   const uint64_t epoch = axis_mailbox_.epoch.load(), track = axis_mailbox_.track.load();
-  const uint64_t packed = axis_mailbox_.packed.load();
+  const uint64_t packed_lo = axis_mailbox_.packed_lo.load();
+  const uint64_t packed_hi = axis_mailbox_.packed_hi.load();
   if (axis_mailbox_.stamp.load() != a) return;  // leave the complete next publication for later
   const int ti = track_for(*snap_, epoch, track);
   if (track && ti < 0 && !final_snapshot) return;  // the queued snapshot may establish that ID
@@ -67,7 +73,8 @@ void Engine::read_performance_axes(bool final_snapshot) {
   const auto& t = snap_->tracks[ti];
   if (t.instrument == InstrumentType::MidiOut && !t.expression_channel_isolated) return;
   for (unsigned i = 0; i < axis_live_.size(); ++i) {
-    axis_live_[i] = (int(uint16_t(packed >> (16 * i))) - 32767) / 32767.f;
+    const uint64_t word = i < 4 ? (packed_lo >> (16 * i)) : (packed_hi >> (16 * (i - 4)));
+    axis_live_[i] = (int(uint16_t(word)) - 32767) / 32767.f;
     if (axis_live_[i] != 0) axis_track_ = ti;
   }
 }

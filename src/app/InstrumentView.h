@@ -52,6 +52,10 @@ class InstrumentView {
   // A global chord used L or R (L/R + Start): releasing it then does nothing here.
 
   void pointer(const Gesture& g);
+  enum class SoundPage : uint8_t { Main = 0, Macro = 1, Filter = 2, Env = 3, Track = 4 };
+  static constexpr int kSoundPageCount = 5;
+  SoundPage sound_page() const { return page_; }
+  void set_sound_page(SoundPage p) { page_ = p; sel_ = 0; top_ = 0; }
   // Where things are on screen, for the pointer's tests (empty when not shown).
   Rect row_rect(int row);
   Rect value_bar_rect(int row);
@@ -73,7 +77,13 @@ class InstrumentView {
  private:
   int matrix_track_ = -1, matrix_row_ = 0, matrix_page_ = 0, matrix_field_ = 0, matrix_col_ = 0, matrix_char_ = 0;
   bool matrix_back_pending_ = false;
+  bool matrix_name_edit_ = false;
+  SoundPage page_ = SoundPage::Main;
+  bool page_prev_pending_ = false, page_next_pending_ = false;
   uint64_t matrix_draw_time_ = 0;
+  bool has_sound_tabs() const;
+  Rect sound_tabs_rect() const;
+  void draw_macro_dashboard(Canvas& c, const Rect& r, const Track& t);
   bool matrix_open() const;
   void open_matrix();
   void open_sound_actions();

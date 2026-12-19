@@ -13,7 +13,7 @@ namespace {
 
 enum Role { Kit, Bass, Piano, Lead, Pluck, Pad, Keys, Atmos };
 constexpr int N = kFactoryRoleCount;
-const char* const titles[] = {"Late Train", "Basement", "After Rain"};
+const char* const titles[] = {"Late Train", "Basement", "After Rain", "Night Drive", "Tape Dust"};
 // Labels describe the engine's existing Timbre / Morph pair (Cutoff / Drive on the kit).
 constexpr FactoryVoice voices[][N] = {
     {{"lt.kit", "Kit", "Night Bus", "Air", "Drive", .19f, .10f},
@@ -39,7 +39,23 @@ constexpr FactoryVoice voices[][N] = {
      {"ar.pluck", "Pluck", "Drops", "Pick", "Ring", .19f, .16f},
      {"ar.pad", "Pad", "Canopy", "Bloom", "Register", .12f, .18f},
      {"ar.keys", "Keys", "Water Bell", "Strike", "Ring", .11f, .16f},
-     {"ar.atmos", "Atmos", "Rain Bed", "Density", "Scatter", .19f, .12f}}};
+     {"ar.atmos", "Atmos", "Rain Bed", "Density", "Scatter", .19f, .12f}},
+    {{"nd.kit", "Kit", "Neon Kit", "Air", "Drive", .20f, .12f},
+     {"nd.bass", "Bass", "Outrun Bass", "Bite", "Shape", .20f, .16f},
+     {"nd.piano", "Piano", "Poly Brass", "Bright", "Fold", .18f, .18f},
+     {"nd.lead", "Lead", "Laser Lead", "Edge", "Shape", .18f, .18f},
+     {"nd.pluck", "Pluck", "Arp Pulse", "Snap", "Width", .18f, .15f},
+     {"nd.pad", "Pad", "Horizon Pad", "Bloom", "Register", .16f, .18f},
+     {"nd.keys", "Keys", "Star Bell", "Sheen", "Ring", .15f, .16f},
+     {"nd.atmos", "Atmos", "Night Air", "Sweep", "Reso", .20f, .15f}},
+    {{"td.kit", "Kit", "Dusty Kit", "Tone", "Grit", .20f, .12f},
+     {"td.bass", "Bass", "Warm Sub", "Body", "Slope", .14f, .14f},
+     {"td.piano", "Piano", "Vinyl EP", "Tine", "Warmth", .14f, .14f},
+     {"td.lead", "Lead", "Flute Haze", "Breath", "Shape", .14f, .14f},
+     {"td.pluck", "Pluck", "Lo-Fi Guitar", "Pick", "Ring", .16f, .14f},
+     {"td.pad", "Pad", "Cassette Pad", "Haze", "Drift", .14f, .16f},
+     {"td.keys", "Keys", "Music Box", "Strike", "Ring", .14f, .14f},
+     {"td.atmos", "Atmos", "Vinyl Rain", "Dust", "Scatter", .18f, .14f}}};
 
 struct Patch {
   int engine, poly;
@@ -74,22 +90,41 @@ constexpr Patch patches[][N] = {
      {19, 2, .41f, .43f, .59f, .63f, .009f, .48f, .18f, .34f, .32f, -.30f, .07f, .22f, .25f},
      {6, 3, 0, .24f, .53f, .56f, .61f, 1.2f, .79f, 1.5f, .32f, .12f, .20f, .025f, .33f},
      {20, 2, .54f, .27f, .64f, .69f, .005f, .69f, .08f, .59f, .31f, .29f, .08f, .22f, .31f},
-     {18, 1, .62f, .48f, .19f, .67f, .72f, 1.5f, .78f, 1.1f, .24f, -.08f, .18f, .06f, .38f}}};
+     {18, 1, .62f, .48f, .19f, .67f, .72f, 1.5f, .78f, 1.1f, .24f, -.08f, .18f, .06f, .38f}},
+    {{-1, 1, 0, 0, 0, .93f, 0, .1f, 1, .03f, .72f, 0, 0, 0, .06f},
+     {8, 1, .35f, .42f, .24f, .52f, .002f, .16f, .58f, .06f, .62f, 0, 0, .06f, .01f},
+     {9, 4, .28f, .34f, .41f, .64f, .014f, .42f, .55f, .28f, .36f, -.12f, .18f, .08f, .16f},
+     {10, 1, 45.f/128, .32f, .46f, .74f, .010f, .28f, .76f, .18f, .38f, .14f, .12f, .22f, .18f},
+     {1, 2, .48f, .36f, .28f, .68f, .002f, .14f, .05f, .09f, .34f, -.26f, .08f, .20f, .10f},
+     {6, 3, .12f, .38f, .44f, .62f, .42f, .95f, .72f, .90f, .28f, .18f, .26f, .06f, .28f},
+     {20, 2, .44f, .38f, .52f, .76f, .002f, .34f, .07f, .24f, .31f, .28f, .06f, .18f, .24f},
+     {17, 1, .28f, .62f, .35f, .70f, .55f, .92f, .48f, .95f, .18f, -.16f, .14f, .10f, .32f}},
+    {{-1, 1, 0, 0, 0, .74f, 0, .1f, 1, .03f, .62f, 0, 0, 0, .08f},
+     {12, 1, .16f, .12f, .62f, .48f, .016f, .38f, .64f, .14f, .58f, 0, 0, 0, .02f},
+     {10, 4, 52.f/128, .10f, .40f, .60f, .008f, .88f, .26f, .44f, .39f, -.10f, .14f, .06f, .22f},
+     {11, 1, .19f, .31f, .48f, .62f, .048f, .25f, .74f, .22f, .35f, .12f, .10f, .18f, .20f},
+     {19, 2, .24f, .44f, .46f, .64f, .006f, .32f, .12f, .20f, .34f, -.24f, .06f, .16f, .18f},
+     {13, 3, .18f, .36f, .42f, .54f, .52f, 1.1f, .76f, 1.2f, .27f, .14f, .22f, .05f, .30f},
+     {20, 2, .62f, .24f, .58f, .66f, .004f, .52f, .06f, .42f, .30f, .24f, .05f, .18f, .28f},
+     {18, 1, .52f, .42f, .26f, .64f, .60f, 1.3f, .62f, .95f, .20f, -.10f, .12f, .08f, .34f}}};
 
 void dress_kit(Track& t, int set) {
   auto& kit = t.sampler.kit;
   auto change = [&](int pitch, const char* sample) {
     kit[pitch - kKitFirstNote].sample = std::string(kFactoryFolder) + "/" + sample;
   };
-  if (set == 2) change(36, "58 Kick Soft.wav");
-  if (set == 1) change(39, "54 Clap 2.wav");
+  if (set == 2 || set == 4) change(36, "58 Kick Soft.wav");
+  if (set == 1 || set == 3) change(39, "54 Clap 2.wav");
   if (set != 0) change(38, "55 Snare 3.wav");
-  if (set == 2) change(42, "53 Closed Hat Color.wav");
-  if (set != 2) change(46, "46 Open Hat Short.wav");
+  if (set == 2 || set == 4) change(42, "53 Closed Hat Color.wav");
+  if (set != 2 && set != 4) change(46, "46 Open Hat Short.wav");
   change(49, "52 Cymbal Short.wav");
-  kit[0].tune = set == 0 ? -1.f : set == 1 ? 1.f : -3.f;
-  kit[0].decay = set == 0 ? .65f : set == 1 ? .60f : .74f;
-  kit[2].send_reverb = set == 2 ? .29f : .14f;
+  constexpr float kKitTunes[] = {-1.f, 1.f, -3.f, 0.f, -2.f};
+  constexpr float kKitDecays[] = {.65f, .60f, .74f, .68f, .56f};
+  constexpr float kKitSnareRev[] = {.14f, .14f, .29f, .34f, .19f};
+  kit[0].tune = kKitTunes[set];
+  kit[0].decay = kKitDecays[set];
+  kit[2].send_reverb = kKitSnareRev[set];
   kit[3].send_reverb = .16f;
   kit[6].level = set == 1 ? .58f : .48f;
   kit[6].pan = -.17f;
@@ -97,6 +132,31 @@ void dress_kit(Track& t, int set) {
   kit[10].decay = set == 2 ? .65f : .53f;
   kit[10].send_reverb = .11f;
   kit[13].level = .37f;
+  if (set == 0) {
+    kit[2].drive = .12f;
+    kit[6].filter = .22f;
+    kit[10].filter = .18f;
+  } else if (set == 1) {
+    kit[0].drive = .18f;
+    kit[3].drive = .20f;
+    kit[6].filter = .28f;
+    kit[10].filter = .22f;
+  } else if (set == 2) {
+    kit[0].filter = -.18f;
+    kit[6].filter = -.15f;
+  } else if (set == 3) {
+    kit[0].drive = .22f;
+    kit[2].drive = .28f;
+    kit[6].filter = .30f;
+    kit[10].filter = .25f;
+  } else if (set == 4) {
+    kit[0].filter = -.28f;
+    kit[0].drive = .18f;
+    kit[2].filter = -.22f;
+    kit[2].drive = .15f;
+    kit[6].filter = -.32f;
+    kit[10].filter = -.25f;
+  }
   // Keep GM note mapping and the factory open/closed/pedal hat choke group.
 }
 
@@ -111,7 +171,11 @@ constexpr Harmony changes[][4] = {
     {{33, {55, 60, 64}, {76, 72, 69, 67}}, {29, {53, 57, 64}, {69, 72, 76, 77}},
      {36, {55, 60, 64}, {76, 79, 76, 72}}, {31, {55, 59, 62}, {71, 74, 69, 67}}},
     {{41, {57, 60, 64}, {72, 76, 77, 81}}, {33, {55, 60, 64}, {76, 72, 69, 67}},
-     {31, {53, 58, 62}, {70, 69, 67, 65}}, {36, {53, 55, 62}, {67, 65, 64, 60}}}};
+     {31, {53, 58, 62}, {70, 69, 67, 65}}, {36, {53, 55, 62}, {67, 65, 64, 60}}},
+    {{33, {52, 57, 60}, {69, 72, 76, 79}}, {29, {53, 57, 60}, {72, 76, 74, 69}},
+     {36, {55, 60, 64}, {76, 74, 72, 67}}, {31, {55, 59, 62}, {74, 71, 67, 64}}},
+    {{38, {53, 57, 60}, {69, 72, 74, 72}}, {31, {53, 55, 59}, {67, 69, 71, 67}},
+     {36, {52, 55, 59}, {64, 67, 71, 69}}, {33, {52, 55, 60}, {69, 67, 64, 62}}}};
 
 void note(Clip& c, Tick at, int pitch, Tick duration, int velocity) {
   Note n;
@@ -125,21 +189,36 @@ void note(Clip& c, Tick at, int pitch, Tick duration, int velocity) {
 
 void fill(Clip& c, Tick at, int set) {
   for (int i = 0; i < 6; ++i) {
-    constexpr int pitches[3][6] = {{38, 48, 45, 38, 41, 44}, {36, 39, 37, 39, 38, 46}, {42, 37, 41, 44, 45, 49}};
+    constexpr int pitches[5][6] = {
+        {38, 48, 45, 38, 41, 44},
+        {36, 39, 37, 39, 38, 46},
+        {42, 37, 41, 44, 45, 49},
+        {36, 38, 39, 38, 46, 49},
+        {42, 37, 38, 42, 41, 46}};
     constexpr int times[] = {0, 4, 7, 10, 12, 14};
-    note(c, at + times[i] * step, pitches[set][i], step, 67 + i * 7 - (set == 2 ? 28 : 0));
+    note(c, at + times[i] * step, pitches[set][i], step, 67 + i * 7 - (set == 2 || set == 4 ? 22 : 0));
   }
 }
 
 void drums(Clip& c, int set, int b, bool chorus) {
   const Tick o = b * bar;
   auto tap = [&](int s, int pitch, int v, int lag = 0) { note(c, o + s * step + lag, pitch, step, v); };
-  if (set == 2) {
-    tap(0, 36, 80);
-    tap(8, 38, 62, 39);
+  if (set == 2 || set == 4) {
+    tap(0, 36, set == 4 ? 88 : 80);
+    tap(8, 38, set == 4 ? 72 : 62, 39);
     if (b & 1) tap(11, 36, 58);
     for (int s : {2, 6, 10, 14}) tap(s, s == 14 && (b & 1) ? 46 : 42, 43 + (s % 3) * 8, 26);
     if (chorus) tap(13, 37, 47);
+    return;
+  }
+  if (set == 3) {
+    for (int s : {0, 4, 8, 12}) tap(s, 36, 114);
+    for (int s : {4, 12}) {
+      tap(s, 38, 104);
+      if (chorus) tap(s, 39, 76, 8);
+    }
+    for (int s : {2, 6, 10, 14}) tap(s, 46, 78);
+    for (int s = 0; s < 16; s += 2) tap(s, 42, s % 4 ? 64 : 48);
     return;
   }
   if (set == 1) {
@@ -183,13 +262,19 @@ constexpr Section club[] = {
 constexpr Section rain[] = {
     {"Drops", 0xd4, 4, 1, false, false, false}, {"Canopy", 0xa7, 4, 1, false, false, false},
     {"Clearing", 0xff, 4, 1, true, false, false}, {"Mist", 0xe4, 4, 1, false, false, true}};
+constexpr Section highway[] = {
+    {"Cruise", 0x97, 4, 1, false, false, false}, {"Neon", 0xff, 4, 1, true, false, false},
+    {"Overdrive", 0xff, 4, 1, true, true, false}, {"Coast", 0xb5, 4, 1, false, false, true}};
+constexpr Section dust[] = {
+    {"Crackle", 0xd4, 4, 1, false, false, false}, {"Tape", 0xb7, 4, 1, false, false, false},
+    {"Side A", 0xff, 4, 1, true, false, false}, {"Fade", 0xe4, 4, 1, false, false, true}};
 
 void write_part(Clip& c, int set, int role, int row, const Section& section) {
   for (int b = 0; b < section.bars; ++b) {
     const Tick o = b * bar;
     const int left = section.bars - b;
     const auto& h = changes[set][b % 4];
-    const bool room = set == 1, airy = set == 2;
+    const bool room = set == 1 || set == 3, airy = set == 2 || set == 4;
     const bool break_down = !set && row == 4;
     const bool solo = (!set && (row == 0 || break_down)) || (airy && row == 0);
     const bool wide = section.chorus;
@@ -343,36 +428,138 @@ Track factory_voice_track(int collection, int role) {
   t.send_delay = v.delay;
   t.send_reverb = v.room;
   t.tone.cutoff = v.cutoff;
-  t.tone.filter = role == Pad || role == Atmos ? FilterType::LowHighPass : FilterType::LowPass;
+  t.tone.filter = role == Bass ? FilterType::LowPass24
+                  : role == Pad || role == Atmos ? FilterType::LowHighPass
+                  : FilterType::LowPass;
   t.tone.hp_cutoff = role == Pad ? .28f : role == Atmos ? .33f : 0.f;
+  auto& m = t.matrix;
+  m.names[0] = voices[set][role].macro1;
+  m.names[1] = voices[set][role].macro2;
+  int r = 0;
+  auto route = [&](uint8_t src, uint16_t dest, float depth) {
+    if (r < 8) m.routes[size_t(r++)] = {src, dest, depth, false};
+  };
   if (role == Kit) {
     dress_kit(t, set);
     t.tone.drive = set == 1 ? .05f : .02f;
+    m.names[2] = "Bite";
+    m.names[3] = "Punch";
+    route(MMacro1, kParamCutoff, .20f);
+    route(MMacro1, kParamDrive, .08f);
+    route(MMacro2, kParamDrive, .26f);
+    route(MMacro3, kParamResonance, .18f);
+    route(MMacro4, kParamLevel, .18f);
     return t;
   }
   t.macro.engine = v.engine;
   t.macro.harmonics = v.harmonics;
   t.macro.timbre = v.timbre;
   t.macro.morph = v.morph;
+  if (role == Pad || (role == Piano && set == 3))
+    t.macro.output = MacroOutput::Wide;
+  else if (set == 3 && (role == Keys || role == Atmos || role == Lead))
+    t.macro.output = MacroOutput::Stereo;
   t.tone.amp_mode = 1;
   t.tone.attack = env_value(v.attack);
   t.tone.decay = env_value(v.decay);
   t.tone.sustain = v.sustain;
   t.tone.release = env_value(v.release);
-  if (role == Piano || role == Bass || role == Pluck) {
-    auto& m = t.mods[0];
-    m.type = ModType::Velocity;
-    m.dest = role == Piano ? kParamTimbre : kParamCutoff;
-    m.depth = role == Piano ? (set == 2 ? .11f : .20f) : .14f;
-  }
-  if (role == Pad || role == Atmos) {
-    auto& m = t.mods[0];
-    m.type = ModType::Lfo;
-    m.dest = role == Pad ? kParamCutoff : kParamTimbre;
-    m.depth = .055f;
-    m.retrigger = false;
-    m.sync = true;
-    m.rate = role == Pad ? 0.f : 1.f / 6.f;
+  switch (role) {
+    case Bass:
+      m.names[2] = "Reso";
+      m.names[3] = "Grit";
+      m.env[0] = {.002f, set == 1 ? .14f : .19f, 0.f, .06f, -.2f, 1, true};
+      route(MEnv1, kParamCutoff, set == 2 ? .14f : .20f);
+      route(MVelocity, kParamCutoff, .14f);
+      route(MMacro1, kParamCutoff, .22f);
+      route(MMacro1, kParamTimbre, .15f);
+      route(MMacro2, kParamMorph, .22f);
+      route(MMacro3, kParamResonance, .20f);
+      route(MMacro4, kParamDrive, .24f);
+      route(MWheel, kParamCutoff, .14f);
+      break;
+    case Piano:
+      m.names[2] = "Trem";
+      m.names[3] = "Warm";
+      m.env[0] = {.003f, .24f, 0.f, .12f, -.15f, 1, true};
+      m.lfo[0] = {3.6f, 0.f, 0.f, .30f, .3f, 0.f, 0, 0, false, false};
+      route(MEnv1, kParamTimbre, set == 2 ? .08f : .12f);
+      route(MVelocity, kParamTimbre, set == 2 ? .12f : .20f);
+      route(MLfo1, kParamPan, .18f);
+      route(MMacro1, kParamTimbre, .18f);
+      route(MMacro1, kParamCutoff, .14f);
+      route(MMacro2, kParamMorph, .20f);
+      route(MMacro3, MXDepth, .85f);
+      route(MMacro4, kParamDrive, .16f);
+      break;
+    case Lead:
+      m.names[2] = "Vib";
+      m.names[3] = "Grit";
+      m.env[0] = {.015f, .26f, 0.f, .14f, 0.f, 1, true};
+      m.lfo[0] = {5.4f, 0.f, 0.f, .35f, .3f, 0.f, 0, 0, true, false};
+      route(MEnv1, kParamCutoff, .15f);
+      route(MLfo1, kParamPitch, .010f);
+      route(MWheel, kParamCutoff, .16f);
+      route(MMacro1, kParamTimbre, .20f);
+      route(MMacro1, kParamCutoff, .16f);
+      route(MMacro2, kParamMorph, .22f);
+      route(MMacro3, MXDepth, .90f);
+      route(MMacro4, kParamDrive, .18f);
+      break;
+    case Pluck:
+      m.names[2] = "Blend";
+      m.names[3] = "Grit";
+      m.env[0] = {.001f, .13f, 0.f, .08f, -.25f, 1, true};
+      route(MEnv1, kParamCutoff, .22f);
+      route(MVelocity, kParamCutoff, .16f);
+      route(MMacro1, kParamTimbre, .20f);
+      route(MMacro1, kParamCutoff, .16f);
+      route(MMacro2, kParamMorph, .20f);
+      route(MMacro3, MXMix, .30f);
+      route(MMacro4, kParamDrive, .18f);
+      break;
+    case Pad:
+      m.names[2] = "Swell";
+      m.names[3] = "Blend";
+      m.env[0] = {.35f, .90f, .55f, .85f, 0.f, 0, true};
+      m.lfo[0] = {1.f, 0.f, 0.f, 0.f, .3f, 0.f, 0, 2, false, false};  // synced 4 bars
+      m.lfo[1] = {.32f, 0.f, 0.f, 0.f, .3f, 0.f, 1, 0, false, false};
+      route(MEnv1, kParamCutoff, .12f);
+      route(MLfo1, kParamCutoff, .08f);
+      route(MLfo2, kParamPan, .26f);
+      route(MMacro1, kParamCutoff, .20f);
+      route(MMacro1, kParamTimbre, .15f);
+      route(MMacro2, kParamMorph, .22f);
+      route(MMacro3, MXDepth, .85f);
+      route(MMacro4, MXMix, .30f);
+      break;
+    case Keys:
+      m.names[2] = "Drift";
+      m.names[3] = "Grit";
+      m.env[0] = {.002f, .18f, 0.f, .12f, -.2f, 1, true};
+      m.lfo[0] = {.75f, 0.f, 0.f, .35f, .3f, 0.f, 0, 0, false, false};
+      route(MEnv1, kParamCutoff, .15f);
+      route(MVelocity, kParamTimbre, .16f);
+      route(MLfo1, kParamPan, .20f);
+      route(MMacro1, kParamTimbre, .18f);
+      route(MMacro1, kParamCutoff, .14f);
+      route(MMacro2, kParamMorph, .20f);
+      route(MMacro3, MXDepth, .85f);
+      route(MMacro4, kParamDrive, .14f);
+      break;
+    case Atmos:
+      m.names[2] = "Motion";
+      m.names[3] = "Drift";
+      m.lfo[0] = {1.f, 0.f, 0.f, 0.f, .3f, .4f, 7, 3, false, false};  // synced 2 bars smooth random
+      route(MLfo1, kParamTimbre, .10f);
+      route(MLfo1, kParamPan, .28f);
+      route(MMacro1, kParamTimbre, .22f);
+      route(MMacro1, kParamCutoff, .16f);
+      route(MMacro2, kParamMorph, .20f);
+      route(MMacro2, kParamResonance, .18f);
+      route(MMacro3, MXRate, .80f);
+      route(MMacro4, MXDepth, .85f);
+      break;
   }
   return t;
 }
@@ -386,9 +573,11 @@ int factory_voice_index(const Track& track) {
   for (int set = 0; set < kFactoryCollectionCount; ++set) {
     if (is_kit(track)) {
       const auto& k = track.sampler.kit;
-      if (k[0].tune == (set == 0 ? -1.f : set == 1 ? 1.f : -3.f) &&
-          k[0].decay == (set == 0 ? .65f : set == 1 ? .60f : .74f) &&
-          k[6].pan == -.17f && k[10].pan == .19f && k[2].send_reverb == (set == 2 ? .29f : .14f))
+      constexpr float kKitTunes[] = {-1.f, 1.f, -3.f, 0.f, -2.f};
+      constexpr float kKitDecays[] = {.65f, .60f, .74f, .68f, .56f};
+      constexpr float kKitSnareRev[] = {.14f, .14f, .29f, .34f, .19f};
+      if (k[0].tune == kKitTunes[set] && k[0].decay == kKitDecays[set] &&
+          k[6].pan == -.17f && k[10].pan == .19f && k[2].send_reverb == kKitSnareRev[set])
         return set * N;
       continue;
     }
@@ -410,21 +599,31 @@ Project factory_collection(int collection, bool demo, SessionFileLayout& layout)
   layout = {};
   layout.present = true;
   p.name = std::string(titles[set]) + (demo ? " Demo" : "");
-  p.tempo = set == 0 ? 96.f : set == 1 ? 124.f : 78.f;
-  p.key = set == 0 ? 2 : set == 1 ? 9 : 5;
-  p.scale = set == 0 ? ScaleType::Dorian : set == 1 ? ScaleType::Minor : ScaleType::Major;
+  constexpr float kTempos[] = {96.f, 124.f, 78.f, 112.f, 84.f};
+  constexpr int kKeys[] = {2, 9, 5, 9, 2};
+  constexpr ScaleType kScales[] = {ScaleType::Dorian, ScaleType::Minor, ScaleType::Major,
+                                   ScaleType::Minor, ScaleType::Dorian};
+  constexpr float kRevSize[] = {.57f, .39f, .79f, .72f, .62f};
+  constexpr float kRevTone[] = {.56f, .56f, .41f, .62f, .38f};
+  constexpr float kDelayFb[] = {.27f, .27f, .41f, .36f, .32f};
+  constexpr float kDelayTime[] = {.625f, .50f, .625f, .50f, .625f};
+  p.tempo = kTempos[set];
+  p.key = kKeys[set];
+  p.scale = kScales[set];
   p.loop = false;
   p.mix.master = .86f;
-  p.mix.reverb_size = set == 2 ? .79f : set == 1 ? .39f : .57f;
-  p.mix.reverb_tone = set == 2 ? .41f : .56f;
-  p.mix.delay_feedback = set == 2 ? .41f : .27f;
-  p.mix.delay_time = set == 1 ? .50f : .625f;
+  p.mix.reverb_size = kRevSize[set];
+  p.mix.reverb_tone = kRevTone[set];
+  p.mix.delay_feedback = kDelayFb[set];
+  p.mix.delay_time = kDelayTime[set];
   p.tracks.reserve(N);
   for (int r = 0; r < N; ++r) p.tracks.push_back(factory_voice_track(set, r));
   if (demo) {
     if (set == 0) score(p, layout, set, train);
     else if (set == 1) score(p, layout, set, club);
-    else score(p, layout, set, rain);
+    else if (set == 2) score(p, layout, set, rain);
+    else if (set == 3) score(p, layout, set, highway);
+    else score(p, layout, set, dust);
   }
   return p;
 }

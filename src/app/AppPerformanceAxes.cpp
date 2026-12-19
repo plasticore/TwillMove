@@ -30,6 +30,8 @@ int destination(PerformanceTarget t) {
     case PerformanceTarget::ModWheel: return 1;
     case PerformanceTarget::Macro1: return 2;
     case PerformanceTarget::Macro2: return 3;
+    case PerformanceTarget::Macro3: return 4;
+    case PerformanceTarget::Macro4: return 5;
     default: return -1;
   }
 }
@@ -52,6 +54,36 @@ std::string App::performance_axes_status() const {
 
 void App::open_performance_axis_menu() {
   std::vector<InspectorField> rows;
+  auto preset_toggle = [this](int, bool) {
+    const auto& m = project_.performance_axes;
+    const bool is_4m = m.target(0) == PerformanceTarget::Macro1 &&
+                       m.target(1) == PerformanceTarget::Macro2 &&
+                       m.target(2) == PerformanceTarget::Macro3 &&
+                       m.target(3) == PerformanceTarget::Macro4;
+    const std::array<PerformanceTarget, kPerformanceAxisCount> next = is_4m
+        ? std::array<PerformanceTarget, kPerformanceAxisCount>{
+              PerformanceTarget::Macro1, PerformanceTarget::ModWheel,
+              PerformanceTarget::Macro2, PerformanceTarget::PitchBend}
+        : std::array<PerformanceTarget, kPerformanceAxisCount>{
+              PerformanceTarget::Macro1, PerformanceTarget::Macro2,
+              PerformanceTarget::Macro3, PerformanceTarget::Macro4};
+    for (int axis = 0; axis < kPerformanceAxisCount; ++axis)
+      history_.set_performance_axis(axis, next[size_t(axis)]);
+  };
+  rows.push_back({"Stick preset", [this] {
+    const auto& m = project_.performance_axes;
+    if (m.target(0) == PerformanceTarget::Macro1 &&
+        m.target(1) == PerformanceTarget::Macro2 &&
+        m.target(2) == PerformanceTarget::Macro3 &&
+        m.target(3) == PerformanceTarget::Macro4)
+      return std::string("4 Macros");
+    if (m.target(0) == PerformanceTarget::Macro1 &&
+        m.target(1) == PerformanceTarget::ModWheel &&
+        m.target(2) == PerformanceTarget::Macro2 &&
+        m.target(3) == PerformanceTarget::PitchBend)
+      return std::string("Expr + 2M");
+    return std::string("Custom");
+  }, preset_toggle, [preset_toggle] { preset_toggle(1, false); }});
   for (int axis = 0; axis < kPerformanceAxisCount; ++axis) {
     auto adjust = [this, axis](int step, bool) {
       const int old = int(project_.performance_axes.target(axis));
@@ -103,7 +135,7 @@ void App::release_performance_axes(bool commit, const Engine::SessionCaptureStam
   auto& a = performance_.axes;
   finish_performance_automation(commit, end);
   if (a.sent != decltype(a.sent){}) engine_->set_performance_axes({}, {});
-  a.sent = a.filtered = {};
+  a.sent = {}; a.filtered = {};
   a.key_axes = 0;
   a.centered = a.touched = 0;  // a reconnected/held stick must come home before its next gesture
   a.observed = {};
@@ -163,7 +195,7 @@ void App::update_performance_axes(const InputState& state, uint64_t now, int tra
   a.last_us = now;
   const float alpha = float(-std::expm1(-double(dt) / kSmoothingUs));
   const uint8_t prior_touched = a.touched;
-  std::array<float, kPerformanceAxisCount> packet{};
+  std::array<float, kPerformanceDestinationCount> packet{};
   const auto* clip = performance_.armed && stamp.run && stamp.epoch == performance_.focus.epoch &&
       stamp.track == performance_.focus.track && stamp.elapsed >= 0 && stamp.local >= 0 &&
       stamp.local < stamp.length ? project_.find_clip(stamp.clip) : nullptr;
@@ -209,7 +241,9 @@ void App::update_performance_axes(const InputState& state, uint64_t now, int tra
     if (!(a.centered & bit) || (!held && magnitude < kEngage)) continue;
     a.touched |= bit;
     float goal = std::copysign((magnitude - kRelease) / (1.f - kRelease), input);
-    if (voice && dest >= 2) {
+    const bool matrix_macro = dest >= 2 && (t.matrix.mask() & (1u << (MMacro1 + dest - 2))) != 0;
+    const bool legacy_macro = dest == 2 || dest == 3;
+    if (voice && legacy_macro && !matrix_macro) {
       // The existing Engine consumes bipolar fractions of remaining headroom. Keep
       // the recorded lane identical to the live gesture, even after project reload.
       const float base = project_.track_param(track, performance_macro_param(t.instrument, target));
@@ -242,6 +276,36 @@ void App::update_performance_axes(const InputState& state, uint64_t now, int tra
   } else if (!a.take.touching()) {
     finish_performance_automation(true, {});  // all overlapping touches form ONE Undo, not one per frame
   }
+}
+
+bool App::commit_performance_macros() {
+  if (!performance_open()) return false;
+  const int track = performance_track();
+  if (track < 0 || track >= int(project_.tracks.size())) return false;
+  Track next = project_.tracks[size_t(track)];
+  if (next.instrument != InstrumentType::Macro && next.instrument != InstrumentType::Sampler) {
+    message("Macros apply to synth or sampler tracks", 2);
+    return false;
+  }
+  const unsigned mask = next.matrix.mask();
+  bool changed = false;
+  for (int j = 0; j < kMatrixMacros; ++j) {
+    if (!(mask & (1u << (MMacro1 + j)))) continue;
+    const float delta = performance_.axes.sent[size_t(2 + j)];
+    if (std::abs(delta) <= 1e-4f) continue;
+    next.matrix.macro[size_t(j)] = std::clamp(next.matrix.macro[size_t(j)] + delta, -1.f, 1.f);
+    changed = true;
+  }
+  if (!changed) {
+    message("Move a Macro stick before locking", 2);
+    return false;
+  }
+  history_.change_track(track, next);
+  const int col = session_grid_.column_for_track(performance_.focus.track);
+  release_performance_axes(false, engine_->session_capture(col));
+  message("Locked live macros", 2);
+  invalidate(content_);
+  return true;
 }
 
 }  // namespace twill

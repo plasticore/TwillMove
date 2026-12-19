@@ -36,7 +36,7 @@ struct MacroParams {
 
 class PlaitsVoice {
  public:
-  static constexpr int kNumEngines = 24;
+  static constexpr int kNumEngines = 26;
   static constexpr int kSampleRate = 48000;
   static constexpr int kBlockSize = 12;  // Plaits renders in blocks of this many samples
   static const char* engine_name(int engine);
@@ -60,6 +60,8 @@ class PlaitsVoice {
     gate_ = true;
     arp_pos_ = 0;
     restart_arp_ = true;
+    native_attack_ = true;
+    fm_fb_ = 0.f;
   }
   void note_off() { gate_ = false; }
   // Legato: the gate stays (or goes back) high with no new edge, so nothing retriggers.
@@ -86,6 +88,11 @@ class PlaitsVoice {
   float arp_pos_ = 0;           // samples since the arpeggio's last step
   float chip_env_ = 0;          // the chiptune engine's level under the low-pass gate setting
   bool chip_attack_ = false;    // rising to full after a trigger
+  float saw_phase_[6] = {0.0f, 0.17f, 0.43f, 0.61f, 0.83f, 0.0f};  // 5 supersaw voices + 1 sub oscillator
+  float fm_phase_[4] = {};   // 4 FM operators
+  float fm_fb_ = 0.f;        // op4 feedback state
+  float native_env_ = 0.f;   // internal LPG decay envelope for engines 24/25
+  bool native_attack_ = false;
   uint32_t rng_ = 0x21;         // this voice's noise generator (see seed_random)
 };
 

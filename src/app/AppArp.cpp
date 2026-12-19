@@ -22,9 +22,10 @@ const char* App::arp_route_error(int index) const {
   const auto& t = project_.tracks[size_t(index)];
   if (session_grid_.track_index(project_, session_grid_.column_for_track(t.session_id)) != index)
     return "ARP needs a playable Session track";
-  if (t.instrument != InstrumentType::Macro && !(t.instrument == InstrumentType::Sampler &&
-                                                  t.sampler.mode == SamplerMode::Single))
-    return "ARP supports Macro synth or Single sampler; no kit, slice, plugin or MIDI Out";
+  if (t.instrument != InstrumentType::Macro &&
+      !(t.instrument == InstrumentType::Sampler &&
+        (t.sampler.mode == SamplerMode::Single || t.sampler.mode == SamplerMode::Grain)))
+    return "ARP supports Macro synth or Single/Grain sampler; no kit, slice, plugin or MIDI Out";
   if (t.instrument == InstrumentType::Sampler && t.sampler.sample.empty()) return "Load a pitched sample first";
   if (t.mute || (!t.solo && std::any_of(project_.tracks.begin(), project_.tracks.end(),
                                         [](const Track& other) { return other.solo; })))

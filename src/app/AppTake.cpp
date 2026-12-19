@@ -415,8 +415,16 @@ void App::open_session_take() {
         items.push_back({"Action", [this,cursor] {
           const auto& take = engine_->session_take();
           const auto& a = take.actions[size_t(*cursor)];
-          std::string name = a.filter == PerformanceFilter::HighPass ? "HP" :
-                             a.filter == PerformanceFilter::LowPass ? "LP" : "";
+          std::string name;
+          switch (a.filter) {
+            case PerformanceFilter::HighPass: name = "HP"; break;
+            case PerformanceFilter::LowPass: name = "LP"; break;
+            case PerformanceFilter::Stutter: name = "ST"; break;
+            case PerformanceFilter::TapeStop: name = "TS"; break;
+            case PerformanceFilter::HalfTime: name = "HT"; break;
+            case PerformanceFilter::Wash: name = "WS"; break;
+            default: break;
+          }
           if (a.muted_groups & 1) name += " -A";
           if (a.muted_groups & 2) name += " -B";
           return std::to_string(*cursor + 1) + "/" + std::to_string(take.action_count) + " " + name +

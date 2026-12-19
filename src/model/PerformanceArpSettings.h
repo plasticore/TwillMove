@@ -9,7 +9,21 @@ namespace twill {
 enum class PerfArpMode : uint8_t { Off, Up, Down, UpDown, Random, Pattern, kCount };
 enum class PerfArpRate : uint8_t { Eighth, Sixteenth, ThirtySecond, kCount };
 enum class PerfArpPattern : uint8_t { Pulse, Skip, kCount };
-enum class PerfArpChord : uint8_t { Off, Major, Minor, kCount };
+enum class PerfArpChord : uint8_t {
+  Off = 0,
+  Major = 1,
+  Minor = 2,
+  LeadMajor = 3,
+  LeadMinor = 4,
+  Maj7Lead = 5,
+  Min7Lead = 6,
+  kCount
+};
+
+inline bool perf_arp_chord_voice_lead(PerfArpChord c) noexcept {
+  return c == PerfArpChord::LeadMajor || c == PerfArpChord::LeadMinor ||
+         c == PerfArpChord::Maj7Lead || c == PerfArpChord::Min7Lead;
+}
 
 struct PerfArpSettings {
   PerfArpMode mode = PerfArpMode::Off;

@@ -221,7 +221,11 @@ class App {
 #endif
   static int sound_index(const Track& t);
   static const char* sound_name(const Track& t);
+  static const char* sound_category_name(const Track& t);
+  void set_sound(int track, int index);  // one undo step; plays a note to hear it
   void step_sound(int track, int step);  // one undo step; plays a note to hear it
+  void open_engine_picker(int track);    // categorized engine selector (L2/R2 category tabs)
+  bool warp_track_sample_to_bpm(int track);  // offline WSOLA copy of fitted Single/Slice sample at project BPM
   void invalidate(const Rect& r);
   void invalidate_all();
   Rect content_rect() const { return content_; }
@@ -261,6 +265,8 @@ class App {
   // Why Select + Start would refuse to exit right now, or null when nothing is in the way.
   const char* save_exit_blocker() const;  // a pure query; exposed for the regression suite
   bool performance_macro_open() const { return perf_macro_.open; }
+  bool set_perform_action_recording(bool on);
+  void commit_perform_action_recording();
   // The pitch pad `pad` plays on `track` now: a kit slot, a Slicer slice, or a scale degree.
   uint8_t performance_pad_pitch(int track, size_t pad) const { return performance_pitch(track, pad); }
   bool audio_ok() const { return audio_ok_; }
@@ -759,7 +765,8 @@ class App {
       bool shared_channel = false, inaudible = false;
       std::array<int, 4> route{{-1, -1, -1, -1}};  // instrument, MIDI channel, CC A/B
       PerformanceMapping mapping;
-      std::array<float, kPerformanceAxisCount> filtered{}, sent{};  // physical axes / semantic destinations
+      std::array<float, kPerformanceAxisCount> filtered{};  // physical axes
+      std::array<float, kPerformanceDestinationCount> sent{};  // semantic destinations
       Engine::SessionCaptureStamp observed{}, recording{};
       PerformanceAutomation take;
     } axes;
@@ -821,6 +828,12 @@ class App {
     int fill_row = -1;
     Engine::FillStatus shown_fill{};
     uint32_t shown_fill_missed = 0;
+    int fx_bank = 0;  // 0 = HP/LP/STUT/STOP, 1 = HALF/WASH/STUT/STOP
+    bool rec_actions = false;
+    bool r_chord = false;  // tracks whether R1 was used in a chord
+    std::vector<PerformanceAction> rec_buf;
+    PerformanceAction rec_open{};
+    bool rec_has_open = false;
     bool active() const { return solo || groups || filter != PerformanceFilter::Off || fill_token; }
   } perf_macro_;
   bool handle_performance_macro_input(const InputState& state, bool app_has_buttons);
@@ -885,6 +898,7 @@ class App {
                                const Engine::SessionCaptureStamp& stamp, bool can_play);
   bool finish_performance_automation(bool commit, const Engine::SessionCaptureStamp& end);
   void release_performance_axes(bool commit, const Engine::SessionCaptureStamp& end);
+  bool commit_performance_macros();
   std::string performance_axes_status() const;
   void draw_performance(Canvas& canvas);
   // Nested Song screen. The chain belongs to the model; only selection and a display cache live here.

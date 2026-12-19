@@ -1,6 +1,7 @@
 #include "model/PerformanceArp.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <type_traits>
 
 namespace twill {
@@ -44,6 +45,10 @@ const char* perf_arp_name(PerfArpChord chord) noexcept {
     case PerfArpChord::Off: return "Off";
     case PerfArpChord::Major: return "Major";
     case PerfArpChord::Minor: return "Minor";
+    case PerfArpChord::LeadMajor: return "Lead maj";
+    case PerfArpChord::LeadMinor: return "Lead min";
+    case PerfArpChord::Maj7Lead: return "Lead M7";
+    case PerfArpChord::Min7Lead: return "Lead m7";
     default: return "?";
   }
 }
@@ -122,12 +127,42 @@ PerfArpNote PerfArpHeld::at(int ordinal) const noexcept {
   return {pitch, pitches_[pitch].peak};
 }
 
-PerfArpPool PerfArpHeld::chord_pool(PerfArpChord chord) const noexcept {
+PerfArpPool PerfArpHeld::chord_pool(PerfArpChord chord, int reference_pitch) const noexcept {
   PerfArpPool pool;
   if (chord >= PerfArpChord::kCount || !size_) return pool;
   if (chord == PerfArpChord::Off) {
     for (int i = 0; i < size_; ++i) pool.notes_[unsigned(i)] = at(i);
     pool.size_ = size_;
+    return pool;
+  }
+  if (perf_arp_chord_voice_lead(chord)) {
+    std::array<int, 4> intervals{{0, 4, 7, -1}};
+    int interval_count = 3;
+    switch (chord) {
+      case PerfArpChord::LeadMajor: intervals = {{0, 4, 7, -1}}; interval_count = 3; break;
+      case PerfArpChord::LeadMinor: intervals = {{0, 3, 7, -1}}; interval_count = 3; break;
+      case PerfArpChord::Maj7Lead: intervals = {{0, 4, 7, 11}}; interval_count = 4; break;
+      case PerfArpChord::Min7Lead: intervals = {{0, 3, 7, 10}}; interval_count = 4; break;
+      default: break;
+    }
+    std::array<uint8_t, 128> peaks{};
+    for (int i = 0; i < size_; ++i) {
+      const auto n = at(i);
+      for (int j = 0; j < interval_count; ++j) {
+        int p = int(n.pitch) + intervals[unsigned(j)];
+        if (reference_pitch >= 0) {
+          while (p - 12 >= 0 && std::abs((p - 12) - reference_pitch) < std::abs(p - reference_pitch))
+            p -= 12;
+          while (p + 12 <= 127 && std::abs((p + 12) - reference_pitch) < std::abs(p - reference_pitch))
+            p += 12;
+        }
+        if (p < 0 || p > 127) continue;
+        peaks[unsigned(p)] = std::max(peaks[unsigned(p)], n.velocity);
+      }
+    }
+    for (int p = 0; p < 128 && pool.size_ < 128; ++p) {
+      if (peaks[unsigned(p)]) pool.notes_[unsigned(pool.size_++)] = {uint8_t(p), peaks[unsigned(p)]};
+    }
     return pool;
   }
   // One pass in ascending MIDI order. For output p, inspect only its possible roots:
@@ -147,6 +182,11 @@ PerfArpPool PerfArpHeld::chord_pool(PerfArpChord chord) const noexcept {
 
 void PerfArpCursor::reset(uint32_t seed) noexcept {
   seed_ = seed ? seed : kDefaultSeed;  // xorshift's all-zero state never advances
+  active_ref_ = -1;
+  next_centroid_ = -1;
+  last_held_count_ = 0;
+  last_first_pitch_ = -1;
+  last_held_hash_ = 0;
   rewind();
 }
 
@@ -159,6 +199,37 @@ PerfArpNote PerfArpCursor::next(const PerfArpSettings& s, const PerfArpHeld& hel
   // Keep the P5A Off path O(1) per grid step. A selected interval set is a pure
   // projection; rebuilding it never modifies the acquired owner table or cursor phase.
   if (s.chord == PerfArpChord::Off) return next_pitches(s, held);
+  if (perf_arp_chord_voice_lead(s.chord)) {
+    const int count = held.size();
+    if (!count) {
+      active_ref_ = -1;
+      last_held_count_ = 0;
+      last_first_pitch_ = -1;
+      last_held_hash_ = 0;
+      rewind();
+      return {};
+    }
+    uint32_t hash = 2166136261u;
+    for (int i = 0; i < count; ++i) {
+      hash ^= uint32_t(held.at(i).pitch);
+      hash *= 16777619u;
+    }
+    const int8_t first = int8_t(held.at(0).pitch);
+    if (count != last_held_count_ || first != last_first_pitch_ || hash != last_held_hash_) {
+      last_held_count_ = count;
+      last_first_pitch_ = first;
+      last_held_hash_ = hash;
+      active_ref_ = next_centroid_;
+    }
+    const PerfArpPool pool = held.chord_pool(s.chord, active_ref_);
+    const int pool_size = pool.size();
+    if (pool_size > 0) {
+      int sum = 0;
+      for (int i = 0; i < pool_size; ++i) sum += int(pool.at(i).pitch);
+      next_centroid_ = (sum + pool_size / 2) / pool_size;
+    }
+    return next(s, pool);
+  }
   return next(s, held.chord_pool(s.chord));
 }
 

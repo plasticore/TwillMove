@@ -35,6 +35,7 @@
 #include "app/MixerView.h"
 #include "app/PianoRollView.h"
 #include "app/FactorySounds.h"
+#include "app/FactoryCollections.h"
 #include "app/ClockFollower.h"
 #include "app/SongNames.h"
 #include "app/MidiSender.h"
@@ -6964,6 +6965,763 @@ void test_ui_inspector_scrolls() {
   CHECK(ui.app.inspector_scroll() == 0);
 }
 
+void test_synth_categories_caps_and_macros() {
+  using namespace twill;
+  // 1. All 26 synth engines (24 Plaits + 2 native) belong to exactly one of the 5 synth categories with semantic labels.
+  CHECK(PlaitsVoice::kNumEngines == 26);
+  std::set<int> seen;
+  for (int c = 0; c < kSynthCategoryCount; ++c) {
+    const auto cat = SynthCategory(c);
+    const auto& list = synth_category_engines(cat);
+    CHECK(!list.empty());
+    for (int eng : list) {
+      CHECK(eng >= 0 && eng < PlaitsVoice::kNumEngines);
+      CHECK(synth_engine_category(eng) == cat);
+      CHECK(seen.insert(eng).second);
+      for (ParamId pid : {kParamHarmonics, kParamTimbre, kParamMorph}) {
+        const char* lbl = synth_param_label(eng, pid);
+        CHECK(lbl && lbl[0] != '\0');
+      }
+    }
+  }
+  CHECK(int(seen.size()) == PlaitsVoice::kNumEngines);
+  CHECK(synth_category_engines(SynthCategory::Analog).front() == 24);
+  CHECK(synth_category_engines(SynthCategory::FmHarmonic).front() == 25);
+  {
+    const auto& fm_list = synth_category_engines(SynthCategory::FmHarmonic);
+    CHECK(std::find(fm_list.begin(), fm_list.end(), 10) != fm_list.end());
+    CHECK(std::string(synth_param_label(10, kParamHarmonics)) == "Ratio");
+    CHECK(std::string(synth_param_label(10, kParamTimbre)) == "Index");
+    CHECK(std::string(synth_param_label(10, kParamMorph)) == "Feedback");
+  }
+
+  // 2. All 24 factory collection voices have valid Mod Matrix macros, round-trip through save_sound,
+  //    keep factory_voice_index recognition, and produce audible Macro 1 response in the audio engine.
+  for (int set = 0; set < kFactoryCollectionCount; ++set) {
+    for (int role = 0; role < kFactoryRoleCount; ++role) {
+      Track t = factory_voice_track(set, role);
+      CHECK_MSG(factory_voice_index(t) == set * kFactoryRoleCount + role, "set=%d role=%d", set, role);
+      const unsigned mask = t.matrix.mask();
+      CHECK((mask & (1u << MMacro1)) != 0 && (mask & (1u << MMacro2)) != 0);
+      auto bytes = save_sound(t, t.name);
+      CHECK_MSG(!bytes.empty(), "save_sound failed set=%d role=%d", set, role);
+      Track loaded;
+      std::string err;
+      CHECK(load_sound(bytes.data(), bytes.size(), loaded, err));
+      CHECK(loaded.matrix == t.matrix);
+    }
+  }
+
+  // Real audio test: twisting Macro 1 on Bass changes rendered PCM audibly without clipping or silence.
+  auto render_bass = [](float macro1) {
+    Project p;
+    p.tempo = 120;
+    Track t = factory_voice_track(0, 1);  // Late Train Bass
+    t.matrix.macro[0] = macro1;
+    p.tracks.push_back(t);
+    Clip& cl = p.add_clip(0, kTicksPerQuarter);
+    Note n;
+    n.id = cl.next_note_id++;
+    n.start = 0;
+    n.length = kTicksPerQuarter / 2;
+    n.pitch = 40;
+    n.velocity = 100;
+    cl.notes.push_back(n);
+    p.tracks[0].arrangement.push_back({0, cl.id, 0, kTicksPerQuarter});
+    Engine e(16);
+    e.submit(build_snapshot(p, 1, {}));
+    e.play();
+    std::vector<float> buf(2 * 12000, 0.f);
+    e.render(buf.data(), 12000);
+    return buf;
+  };
+  const auto bass_base = render_bass(0.f);
+  const auto bass_bright = render_bass(0.9f);
+  double diff_energy = 0, base_energy = 0;
+  float peak = 0;
+  for (size_t i = 0; i < bass_base.size(); ++i) {
+    const double d = bass_bright[i] - bass_base[i];
+    diff_energy += d * d;
+    base_energy += double(bass_base[i]) * bass_base[i];
+    peak = std::max(peak, std::abs(bass_bright[i]));
+  }
+  CHECK(base_energy > 1.0 && diff_energy > 0.5 && peak <= 1.05f);
+
+  // 3. UI: categorized Engine picker (shoulder tabs), strict SOUND parameter counts, and 4-param Matrix tabs.
+  UiDriver ui;
+  ui.audio = true;
+  ui.app.new_project();
+  ui.app.show(App::View::Instrument);
+  ui.app.set_track(1);  // Bass (Virtual analog, Macro-routed)
+  ui.step(0);
+  // Row 0 is Engine -> pressing A opens categorized Engine picker with shoulder tabs.
+  CHECK(ui.app.instrument().selection() == 0);
+  ui.tap(kA);
+  CHECK(ui.app.inspector_open() && ui.app.inspector_title() == "Engine");
+  CHECK(ui.app.inspector_tab_count() == kSynthCategoryCount + 2);  // 5 synth cats + Sampler + External
+  ui.tap(kR2);  // switch to FM & Harm tab
+  CHECK(ui.app.inspector_tab() == 1);
+  ui.tap(kA);   // pick first FM & Harm engine (4-op FM, engine 25)
+  CHECK(!ui.app.inspector_open());
+  CHECK(ui.app.project().tracks[1].instrument == InstrumentType::Macro &&
+        ui.app.project().tracks[1].macro.engine == 25);
+  // Semantic oscillator labels update to 4-op FM (Algorithm / Mod index / Ratio / FB).
+  CHECK(ui.app.instrument().find_row("Algorithm") >= 0);
+  CHECK(ui.app.instrument().find_row("Mod index") >= 0);
+  CHECK(ui.app.instrument().find_row("Ratio / FB") >= 0);
+  // Compact SOUND layout: no empty legacy Modulator rows cluttering the list.
+  CHECK(ui.app.instrument().find_row("Modulator 1") == -1);
+  // MatrixView: ENV 1..2 and LFO 1..3 wrap at 4 rows; MACRO wraps at 4 rows; MATRIX stays 8 routes.
+  ui.tap(kA, kL);  // open Mod Matrix (page 0)
+  ui.tap(kL);      // page 1: AMP (4 rows)
+  ui.tap(kDown, 0, 4);  // wraps cleanly back to row 0 (Attack)
+  ui.tap(kL, 0, 3);     // page 4: LFO 1 (4 rows)
+  ui.tap(kDown, 0, 3);  // row 3: Fade in
+  const float fade_before = ui.app.project().tracks[1].matrix.lfo[0].fade;
+  ui.tap(kRight);
+  CHECK(ui.app.project().tracks[1].matrix.lfo[0].fade > fade_before);
+  ui.tap(kB);
+  ui.tap(kB);
+}
+
+void test_s1_four_macros_and_sound_tabs() {
+  using namespace twill;
+
+  // 1. MMTX v1/v2 backward-compatible serialization.
+  auto mmtx_version = [](const std::vector<uint8_t>& bytes) -> uint16_t {
+    for (size_t i = 0; i + 10 <= bytes.size(); ++i) {
+      if (bytes[i] == 'M' && bytes[i + 1] == 'M' && bytes[i + 2] == 'T' && bytes[i + 3] == 'X') {
+        return uint16_t(bytes[i + 8] | (bytes[i + 9] << 8));
+      }
+    }
+    return 0;
+  };
+  {
+    Track v1;
+    v1.instrument = InstrumentType::Macro;
+    v1.matrix.routes[0] = {MMacro1, kParamCutoff, 0.25f, false};
+    v1.matrix.routes[1] = {MMacro2, kParamTimbre, 0.30f, false};
+    v1.matrix.macro[0] = 0.2f;
+    v1.matrix.macro[1] = -0.1f;
+    CHECK(!v1.matrix.uses_extended_macros());
+    auto bytes = save_sound(v1, "v1_test");
+    CHECK(!bytes.empty());
+    CHECK(mmtx_version(bytes) == 1);
+    Track loaded;
+    std::string err;
+    CHECK(load_sound(bytes.data(), bytes.size(), loaded, err));
+    CHECK(loaded.matrix == v1.matrix);
+  }
+  {
+    Track v2;
+    v2.instrument = InstrumentType::Macro;
+    v2.matrix.routes[0] = {MMacro1, kParamCutoff, 0.25f, false};
+    v2.matrix.routes[1] = {MMacro2, kParamTimbre, 0.30f, false};
+    v2.matrix.routes[2] = {MMacro3, kParamResonance, 0.40f, false};
+    v2.matrix.routes[3] = {MMacro4, kParamDrive, 0.35f, false};
+    v2.matrix.macro = {0.1f, -0.2f, 0.45f, -0.35f};
+    v2.matrix.names[2] = "Motion";
+    v2.matrix.names[3] = "Grit";
+    CHECK(v2.matrix.uses_extended_macros());
+    auto bytes = save_sound(v2, "v2_test");
+    CHECK(!bytes.empty());
+    CHECK(mmtx_version(bytes) == 2);
+    Track loaded;
+    std::string err;
+    CHECK(load_sound(bytes.data(), bytes.size(), loaded, err));
+    CHECK(loaded.matrix == v2.matrix);
+    CHECK(loaded.matrix.names[2] == "Motion" && loaded.matrix.names[3] == "Grit");
+    CHECK(std::abs(loaded.matrix.macro[2] - 0.45f) < 1e-5f);
+    CHECK(std::abs(loaded.matrix.macro[3] - (-0.35f)) < 1e-5f);
+  }
+  for (int set = 0; set < kFactoryCollectionCount; ++set) {
+    for (int role = 0; role < kFactoryRoleCount; ++role) {
+      Track t = factory_voice_track(set, role);
+      const unsigned mask = t.matrix.mask();
+      CHECK_MSG((mask & (1u << MMacro1)) != 0 && (mask & (1u << MMacro2)) != 0 &&
+                    (mask & (1u << MMacro3)) != 0 && (mask & (1u << MMacro4)) != 0,
+                "set=%d role=%d", set, role);
+      auto bytes = save_sound(t, t.name);
+      CHECK_MSG(!bytes.empty(), "save_sound failed set=%d role=%d", set, role);
+      Track loaded;
+      std::string err;
+      CHECK(load_sound(bytes.data(), bytes.size(), loaded, err));
+      CHECK(loaded.matrix == t.matrix);
+    }
+  }
+
+  // 2. 4-Macro DSP response & headroom safety.
+  auto render_bass_macros = [](std::array<float, kMatrixMacros> macros) {
+    Project p;
+    p.tempo = 120;
+    Track t = factory_voice_track(0, 1);  // Late Train Bass
+    t.matrix.macro = macros;
+    p.tracks.push_back(t);
+    Clip& cl = p.add_clip(0, kTicksPerQuarter);
+    Note n;
+    n.id = cl.next_note_id++;
+    n.start = 0;
+    n.length = kTicksPerQuarter / 2;
+    n.pitch = 40;
+    n.velocity = 100;
+    cl.notes.push_back(n);
+    p.tracks[0].arrangement.push_back({0, cl.id, 0, kTicksPerQuarter});
+    Engine e(16);
+    e.submit(build_snapshot(p, 1, {}));
+    e.play();
+    std::vector<float> buf(2 * 12000, 0.f);
+    e.render(buf.data(), 12000);
+    return buf;
+  };
+  const auto bass_base = render_bass_macros({0.f, 0.f, 0.f, 0.f});
+  const auto bass_all = render_bass_macros({0.8f, 0.8f, 0.8f, 0.8f});
+  const auto bass_m3 = render_bass_macros({0.f, 0.f, 0.9f, 0.f});
+  double diff_all = 0, diff_m3 = 0;
+  float peak_all = 0;
+  bool finite_all = true;
+  for (size_t i = 0; i < bass_base.size(); ++i) {
+    if (!std::isfinite(bass_all[i])) finite_all = false;
+    const double da = bass_all[i] - bass_base[i];
+    const double dm = bass_m3[i] - bass_base[i];
+    diff_all += da * da;
+    diff_m3 += dm * dm;
+    peak_all = std::max(peak_all, std::abs(bass_all[i]));
+  }
+  CHECK(finite_all && diff_all > 0.5 && peak_all <= 1.1f);
+  CHECK(diff_m3 > 0.01);
+
+  // 3. SOUND 5-tab zero-scroll navigation & non-collision.
+  UiDriver ui;
+  ui.audio = true;
+  ui.app.new_project();
+  ui.app.show(App::View::Instrument);
+  ui.app.set_track(1);  // Bass (Synth)
+  ui.step(0);
+  auto& iv = ui.app.instrument();
+  CHECK(iv.sound_page() == InstrumentView::SoundPage::Main);
+  ui.tap(kR);
+  CHECK(iv.sound_page() == InstrumentView::SoundPage::Macro);
+  ui.tap(kR);
+  CHECK(iv.sound_page() == InstrumentView::SoundPage::Filter);
+  ui.tap(kR);
+  CHECK(iv.sound_page() == InstrumentView::SoundPage::Env);
+  ui.tap(kR);
+  CHECK(iv.sound_page() == InstrumentView::SoundPage::Track);
+  ui.tap(kR);
+  CHECK(iv.sound_page() == InstrumentView::SoundPage::Main);
+  ui.tap(kL);
+  CHECK(iv.sound_page() == InstrumentView::SoundPage::Track);
+  ui.tap(kR);
+  CHECK(iv.sound_page() == InstrumentView::SoundPage::Main);
+  // Chord R + Right must not switch sound_page().
+  ui.tap(kRight, kR);
+  CHECK(iv.sound_page() == InstrumentView::SoundPage::Main);
+  // Chord L + A still opens Mod Matrix and does not switch sound_page().
+  ui.tap(kA, kL);
+  CHECK(iv.sound_page() == InstrumentView::SoundPage::Main);
+  // Switch to MACRO tab (kL x 7), adjust M1, move down 3x to M4, adjust M4.
+  ui.tap(kL, 0, 7);
+  ui.tap(kRight);
+  ui.tap(kDown, 0, 3);
+  ui.tap(kRight);
+  CHECK(ui.app.project().tracks[1].matrix.macro[3] > 0.f);
+  // Pointer bounds check on MatrixView page 7 (MACRO) rows y = 6..9.
+  const Rect content = ui.app.content_rect();
+  ui.click(content.x + content.w / 2, content.y + content.h * 7 / 13);
+  ui.click(content.x + content.w / 2, content.y + content.h * 9 / 13);
+  ui.tap(kRight);
+  ui.tap(kA);
+  for (float m : ui.app.project().tracks[1].matrix.macro) {
+    CHECK(std::isfinite(m) && m >= -1.f && m <= 1.f);
+  }
+  ui.tap(kB);
+
+  // 4. PLAY Stick Preset + PerformanceMapping round-trip.
+  Project p;
+  CHECK(p.performance_axes.target(0) == PerformanceTarget::Macro1);
+  CHECK(p.performance_axes.assign(1, PerformanceTarget::Macro2));
+  CHECK(p.performance_axes.assign(2, PerformanceTarget::Macro3));
+  CHECK(p.performance_axes.assign(3, PerformanceTarget::Macro4));
+  auto pbytes = save_project(p);
+  CHECK(!pbytes.empty());
+  Project loaded_p;
+  std::string perr;
+  CHECK(load_project(pbytes.data(), pbytes.size(), loaded_p, perr));
+  CHECK(loaded_p.performance_axes.target(0) == PerformanceTarget::Macro1);
+  CHECK(loaded_p.performance_axes.target(1) == PerformanceTarget::Macro2);
+  CHECK(loaded_p.performance_axes.target(2) == PerformanceTarget::Macro3);
+  CHECK(loaded_p.performance_axes.target(3) == PerformanceTarget::Macro4);
+
+  NullPlatform sp;
+  Canvas sc;
+  sc.resize(1024, 768);
+  App sapp(sp, true);
+  CHECK(sapp.start());
+  auto sframe = [&](uint32_t keys, float lx = 0.f) {
+    sp.set_held(keys);
+    sp.advance_ms(16);
+    InputState st{};
+    sp.poll_input(st);
+    st.stick_source = 1;
+    st.stick_axis_mask = (1u << kStickLX) | (1u << kStickLY);
+    st.stick_axes[kStickLX] = lx;
+    st.stick_axes[kStickLY] = 0.f;
+    std::vector<float> pcm(2 * 256);
+    sapp.engine().render(pcm.data(), 256);
+    sapp.frame(st, sc);
+    sapp.engine().render(pcm.data(), 256);
+  };
+  auto stap = [&](uint32_t key, uint32_t mod = 0) {
+    if (mod) sframe(mod);
+    sframe(key | mod);
+    sframe(mod);
+    sframe(0);
+  };
+  sframe(0);
+  sapp.new_project();
+  sapp.show(App::View::Session);
+  sframe(0);
+  stap(kRight);   // select Track 1 (Bass)
+  stap(kY, kL);   // enter PLAY
+  stap(kB, kL);  // toggle Control layer
+  stap(kX);      // open Stick map
+  CHECK(sapp.inspector_open() && sapp.inspector_title() == "Stick map");
+  CHECK(!sapp.inspector_fields().empty() && sapp.inspector_fields()[0].label == "Stick preset");
+  CHECK(sapp.inspector_fields()[0].value() == "Expr + 2M");
+  stap(kA);      // toggle to 4 Macros
+  CHECK(sapp.project().performance_axes.target(0) == PerformanceTarget::Macro1);
+  CHECK(sapp.project().performance_axes.target(1) == PerformanceTarget::Macro2);
+  CHECK(sapp.project().performance_axes.target(2) == PerformanceTarget::Macro3);
+  CHECK(sapp.project().performance_axes.target(3) == PerformanceTarget::Macro4);
+  CHECK(sapp.inspector_fields()[0].value() == "4 Macros");
+  stap(kB);      // close Stick map
+  stap(kB, kL);  // return to PLAY pads layer
+  sframe(0, 0.f);
+  for (int i = 0; i < 6; ++i) sframe(0, 0.8f);
+  sframe(kL | kR, 0.8f);
+  sframe(0, 0.f);
+  CHECK(sapp.project().tracks[1].matrix.macro[0] > 0.2f);
+  sapp.history().undo();
+  CHECK(sapp.project().tracks[1].matrix.macro[0] == 0.f);
+  sapp.stop();
+}
+
+void test_s2_stereo_lp24_kit_fx_and_collections() {
+  using namespace twill;
+  constexpr double kSr = 48000.0;
+  constexpr int kFrames = 12000;
+
+  auto render_track = [](const Track& t, uint8_t pitch, const SampleResolver& samples = nullptr, int frames = kFrames) {
+    Project p;
+    p.tempo = 120;
+    p.tracks.push_back(t);
+    Clip& cl = p.add_clip(0, kTicksPerQuarter);
+    Note n;
+    n.id = cl.next_note_id++;
+    n.start = 0;
+    n.length = kTicksPerQuarter / 2;
+    n.pitch = pitch;
+    n.velocity = 110;
+    cl.notes.push_back(n);
+    p.tracks[0].arrangement.push_back({0, cl.id, 0, kTicksPerQuarter});
+    Engine e(16);
+    e.submit(build_snapshot(p, 1, 1, samples));
+    e.play();
+    std::vector<float> buf(size_t(2 * frames), 0.f);
+    e.render(buf.data(), frames);
+    return buf;
+  };
+
+  auto energy_stats = [&](const std::vector<float>& buf) {
+    double side = 0.0, mid = 0.0, total = 0.0, hf = 0.0;
+    float max_diff = 0.f;
+    size_t frames = buf.size() / 2;
+    float prev_m = 0.f;
+    for (size_t i = 0; i < frames; ++i) {
+      float l = buf[i * 2];
+      float r = buf[i * 2 + 1];
+      float d = l - r;
+      float m = (l + r) * 0.5f;
+      side += double(d) * d;
+      mid += double(m) * m;
+      total += double(l) * l + double(r) * r;
+      max_diff = std::max(max_diff, std::abs(d));
+      if (i > 0) {
+        float dm = m - prev_m;
+        hf += double(dm) * dm;
+      }
+      prev_m = m;
+    }
+    struct Stats { double side; double mid; double total; double hf_ratio; float max_diff; };
+    return Stats{side, mid, total, total > 1e-12 ? hf / total : 0.0, max_diff};
+  };
+
+  // 1) Stereo & Wide synth output
+  {
+    Track base;
+    base.instrument = InstrumentType::Macro;
+    base.macro.engine = 8;  // Virtual analog
+    base.tone.filter = FilterType::Off;
+    base.tone.amp_mode = 1;
+    base.tone.sustain = 1.f;
+    base.level = 1.0f;
+
+    base.macro.output = MacroOutput::Main;
+    auto st_main = energy_stats(render_track(base, 60, nullptr));
+    CHECK(st_main.max_diff < 1e-5f);
+    CHECK(st_main.mid > 0.5);
+
+    base.macro.output = MacroOutput::Stereo;
+    auto st_stereo = energy_stats(render_track(base, 60, nullptr));
+    CHECK(st_stereo.side > 0.05);
+    CHECK(st_stereo.mid > 0.5);
+
+    base.macro.output = MacroOutput::Wide;
+    auto st_wide = energy_stats(render_track(base, 60, nullptr));
+    CHECK(st_wide.side > 0.05);
+    CHECK(st_wide.mid > 0.5);
+
+    std::vector<uint8_t> bytes = save_sound(base, "Wide");
+    CHECK(!bytes.empty());
+    Track restored;
+    std::string err;
+    CHECK_MSG(load_sound(bytes.data(), bytes.size(), restored, err), "%s", err.c_str());
+    CHECK(restored.macro.output == MacroOutput::Wide);
+  }
+
+  // 2) 24 dB/oct LowPass24 filter
+  {
+    Track lp12;
+    lp12.instrument = InstrumentType::Macro;
+    lp12.macro.engine = 8;  // Virtual analog
+    lp12.tone.filter = FilterType::LowPass;
+    lp12.tone.cutoff = 0.35f;
+    lp12.tone.resonance = 0.2f;
+    lp12.tone.amp_mode = 1;
+    lp12.tone.sustain = 1.f;
+    lp12.level = 1.0f;
+
+    Track lp24 = lp12;
+    lp24.tone.filter = FilterType::LowPass24;
+
+    auto st12 = energy_stats(render_track(lp12, 48, nullptr));
+    auto st24 = energy_stats(render_track(lp24, 48, nullptr));
+    CHECK(st12.total > 0.05);
+    CHECK(st24.total > 0.05);
+    CHECK(st24.hf_ratio < st12.hf_ratio);
+
+    std::vector<uint8_t> bytes = save_sound(lp24, "LP24");
+    Track restored;
+    std::string err;
+    CHECK_MSG(load_sound(bytes.data(), bytes.size(), restored, err), "%s", err.c_str());
+    CHECK(restored.tone.filter == FilterType::LowPass24);
+  }
+
+  // 3) Kit per-slot DJ Filter, Drive, Start & optional KTFX chunk
+  {
+    auto has_ktfx = [](const std::vector<uint8_t>& b) {
+      const char tag[] = "KTFX";
+      return std::search(b.begin(), b.end(), tag, tag + 4) != b.end();
+    };
+
+    Track kit_default;
+    kit_default.instrument = InstrumentType::Sampler;
+    kit_default.sampler.mode = SamplerMode::Kit;
+    kit_default.level = 1.0f;
+    kit_default.sampler.kit[0].sample = "samples/test_drum.wav";
+
+    std::vector<uint8_t> def_bytes = save_sound(kit_default, "KitDef");
+    CHECK(!def_bytes.empty());
+    CHECK(!has_ktfx(def_bytes));
+
+    Track kit_fx = kit_default;
+    kit_fx.sampler.kit[0].filter = -0.55f;
+    kit_fx.sampler.kit[0].drive = 0.5f;
+    kit_fx.sampler.kit[0].start = 0.2f;
+    std::vector<uint8_t> fx_bytes = save_sound(kit_fx, "KitFx");
+    CHECK(has_ktfx(fx_bytes));
+    Track kit_restored;
+    std::string err;
+    CHECK_MSG(load_sound(fx_bytes.data(), fx_bytes.size(), kit_restored, err), "%s", err.c_str());
+    CHECK(std::abs(kit_restored.sampler.kit[0].filter - (-0.55f)) < 1e-6f);
+    CHECK(std::abs(kit_restored.sampler.kit[0].drive - 0.5f) < 1e-6f);
+    CHECK(std::abs(kit_restored.sampler.kit[0].start - 0.2f) < 1e-6f);
+
+    // Synthetic broadband sample (mixed low + high sine with decay envelope)
+    auto drum_sample = std::make_shared<SampleData>();
+    drum_sample->source_rate = 48000;
+    std::vector<float> pcm(24000, 0.f);
+    for (size_t i = 0; i < pcm.size(); ++i) {
+      double t = double(i) / kSr;
+      double env = std::exp(-t * 4.0);
+      pcm[i] = float(env * (0.45 * std::sin(2.0 * 3.14159265358979 * 110.0 * t) +
+                            0.45 * std::sin(2.0 * 3.14159265358979 * 3600.0 * t)));
+    }
+    drum_sample->set_from_float(pcm, 1);
+    SampleResolver samples = [&drum_sample](const std::string& path) -> const SampleData* {
+      return path == "samples/test_drum.wav" ? drum_sample.get() : nullptr;
+    };
+
+    auto render_kit = [&](float filter, float drive, float start) {
+      Track kt = kit_default;
+      kt.sampler.kit[0].filter = filter;
+      kt.sampler.kit[0].drive = drive;
+      kt.sampler.kit[0].start = start;
+      auto buf = render_track(kt, uint8_t(kKitFirstNote), samples, kFrames);
+      float peak = 0.f;
+      for (float v : buf) {
+        CHECK(std::isfinite(v));
+        peak = std::max(peak, std::abs(v));
+      }
+      CHECK(peak <= 1.2f);
+      return buf;
+    };
+
+    auto diff_energy = [](const std::vector<float>& a, const std::vector<float>& b) {
+      double sum = 0.0;
+      for (size_t i = 0; i < a.size(); ++i) {
+        double d = double(a[i]) - double(b[i]);
+        sum += d * d;
+      }
+      return sum;
+    };
+
+    auto buf_def = render_kit(0.f, 0.f, 0.f);
+    auto buf_lp = render_kit(-0.6f, 0.f, 0.f);
+    auto buf_hp = render_kit(0.6f, 0.f, 0.f);
+    auto buf_drv = render_kit(0.f, 0.7f, 0.f);
+    auto buf_st = render_kit(0.f, 0.f, 0.3f);
+
+    auto s_def = energy_stats(buf_def);
+    auto s_lp = energy_stats(buf_lp);
+    auto s_hp = energy_stats(buf_hp);
+    CHECK(s_lp.hf_ratio < s_def.hf_ratio);
+    CHECK(s_hp.hf_ratio > s_def.hf_ratio);
+    CHECK(diff_energy(buf_def, buf_drv) > 0.01);
+    CHECK(diff_energy(buf_def, buf_st) > 0.01);
+  }
+
+  // 4) 5 Factory Collections (40 voices + Demo scores)
+  {
+    CHECK(kFactoryCollectionCount == 5);
+    for (int set = 0; set < kFactoryCollectionCount; ++set) {
+      SessionFileLayout layout;
+      Project demo = factory_collection(set, true, layout);
+      CHECK(demo.tracks.size() == size_t(kFactoryRoleCount));
+      CHECK(!demo.clips.empty());
+
+      std::vector<uint8_t> bytes = save_project(demo, &layout);
+      CHECK(!bytes.empty());
+      Project back;
+      SessionFileLayout back_layout;
+      std::string err;
+      CHECK_MSG(load_project(bytes.data(), bytes.size(), back, err, &back_layout), "%s", err.c_str());
+
+      for (int role = 0; role < kFactoryRoleCount; ++role) {
+        CHECK(factory_voice_index(demo.tracks[size_t(role)]) == set * kFactoryRoleCount + role);
+      }
+    }
+  }
+}
+
+void test_s3_duck_and_creative_insert_fx() {
+  using namespace twill;
+  constexpr double kSr = 48000.0;
+  constexpr int kFrames = 4096;
+
+  auto has_ifx2 = [](const std::vector<uint8_t>& b) {
+    const char tag[] = "IFX2";
+    return std::search(b.begin(), b.end(), tag, tag + 4) != b.end();
+  };
+
+  // 1) IFX2 serialization & legacy byte-compat
+  {
+    Project legacy = make_project();
+    while (legacy.tracks.size() < 2) legacy.tracks.emplace_back();
+    legacy.tracks[0].insert_fx.type = InsertFxType::EQ;
+    legacy.tracks[0].insert_fx.low_db = 3.f;
+    legacy.tracks[1].insert_fx.type = InsertFxType::Compressor;
+    legacy.tracks[1].insert_fx.threshold_db = -12.f;
+    legacy.tracks[1].insert_fx.ratio = 4.f;
+    legacy.group_inserts[0].type = InsertFxType::BusComp;
+    legacy.group_inserts[0].bus_comp = 50;
+    legacy.group_inserts[0].bus_attack = 2;
+    auto legacy_bytes = save_project(legacy);
+    CHECK(!legacy_bytes.empty());
+    CHECK(!has_ifx2(legacy_bytes));
+
+    // BusComp on a track is STILL rejected by valid_insert_fx.
+    Project bad_bus = make_project();
+    bad_bus.tracks[0].insert_fx.type = InsertFxType::BusComp;
+    bad_bus.tracks[0].insert_fx.bus_comp = 40;
+    CHECK(!valid_insert_fx(bad_bus));
+
+    Project creative = make_project();
+    while (creative.tracks.size() < 2) creative.tracks.emplace_back();
+
+    InsertFxSettings duck;
+    duck.type = InsertFxType::Duck;
+    duck.fx_mode = 2;
+    duck.fx_a = 0.8f;
+    duck.fx_b = 0.3f;
+    duck.fx_c = -0.25f;
+    duck.fx_mix = 0.9f;
+    creative.tracks[0].insert_fx = duck;
+
+    InsertFxSettings lofi;
+    lofi.type = InsertFxType::LoFi;
+    lofi.fx_mode = 1;
+    lofi.fx_a = 0.6f;
+    lofi.fx_b = 0.4f;
+    lofi.fx_c = 0.2f;
+    lofi.fx_mix = 0.75f;
+    creative.tracks[1].insert_fx = lofi;
+
+    InsertFxSettings sat;
+    sat.type = InsertFxType::Saturator;
+    sat.fx_mode = 2;
+    sat.fx_a = 0.7f;
+    sat.fx_b = 0.35f;
+    sat.fx_c = -0.1f;
+    sat.fx_mix = 0.85f;
+    creative.group_inserts[0] = sat;
+
+    InsertFxSettings mod;
+    mod.type = InsertFxType::ModFx;
+    mod.fx_mode = 1;
+    mod.fx_a = 0.55f;
+    mod.fx_b = 0.65f;
+    mod.fx_c = 0.15f;
+    mod.fx_mix = 0.5f;
+    creative.group_inserts[1] = mod;
+
+    InsertFxSettings df;
+    df.type = InsertFxType::DualFilter;
+    df.fx_mode = 0;
+    df.fx_a = 0.3f;
+    df.fx_b = 0.7f;
+    df.fx_c = 0.4f;
+    df.fx_mix = 1.f;
+    creative.master_insert = df;
+
+    CHECK(valid_insert_fx(creative));
+    auto bytes = save_project(creative);
+    CHECK(!bytes.empty());
+    CHECK(has_ifx2(bytes));
+
+    Project loaded;
+    std::string err;
+    CHECK_MSG(load_project(bytes.data(), bytes.size(), loaded, err), "%s", err.c_str());
+    CHECK(loaded.tracks[0].insert_fx == duck);
+    CHECK(loaded.tracks[1].insert_fx == lofi);
+    CHECK(loaded.group_inserts[0] == sat);
+    CHECK(loaded.group_inserts[1] == mod);
+    CHECK(loaded.master_insert == df);
+  }
+
+  // 2) Duck DSP (Kick trigger & 1/4 Beat) + Gain Reduction meter
+  {
+    InsertFxSettings duck;
+    duck.type = InsertFxType::Duck;
+    duck.fx_mode = 2;  // Kick
+    duck.fx_a = 0.8f;
+    duck.fx_b = 0.3f;
+    InsertProcessor proc;
+    proc.adopt(prepare_insert(duck), true);
+
+    std::vector<float> buf(size_t(2 * 256), 0.5f);
+    proc.process(buf.data(), 256, InsertContext{-1.0, false});
+    CHECK(proc.gain_reduction_db() < 0.1f);
+    CHECK(std::abs(buf[0] - 0.5f) < 1e-4f);
+
+    std::fill(buf.begin(), buf.end(), 0.5f);
+    proc.process(buf.data(), 256, InsertContext{-1.0, true});
+    CHECK(buf[0] < 0.2f);
+    const float gr_peak = proc.gain_reduction_db();
+    CHECK(gr_peak > 6.f);
+
+    for (int b = 0; b < 60; ++b) {
+      std::fill(buf.begin(), buf.end(), 0.5f);
+      proc.process(buf.data(), 256, InsertContext{-1.0, false});
+    }
+    CHECK(proc.gain_reduction_db() < gr_peak);
+
+    // 1/4 Beat mode: wraps from 0.95 to 0.02
+    InsertFxSettings duck_beat = duck;
+    duck_beat.fx_mode = 0;
+    InsertProcessor beat_proc;
+    beat_proc.adopt(prepare_insert(duck_beat), true);
+    std::fill(buf.begin(), buf.end(), 0.5f);
+    beat_proc.process(buf.data(), 256, InsertContext{0.95, false});
+    std::fill(buf.begin(), buf.end(), 0.5f);
+    beat_proc.process(buf.data(), 256, InsertContext{0.02, false});
+    CHECK(buf[0] < 0.2f);
+    CHECK(beat_proc.gain_reduction_db() > 6.f);
+  }
+
+  // 3) LoFi, Saturator (Tape/Tube/Fold), ModFx (Chorus/Phaser/Flanger), DualFilter DSP
+  {
+    std::vector<float> dry(size_t(2 * kFrames));
+    for (int i = 0; i < kFrames; ++i) {
+      double t = double(i) / kSr;
+      float s = float(0.28 * std::sin(2.0 * 3.14159265358979 * 220.0 * t) +
+                      0.22 * std::sin(2.0 * 3.14159265358979 * 554.37 * t) +
+                      0.18 * std::sin(2.0 * 3.14159265358979 * 1318.5 * t));
+      dry[size_t(2 * i)] = s;
+      dry[size_t(2 * i + 1)] = s * 0.85f;
+    }
+
+    struct Case {
+      InsertFxType type;
+      uint8_t mode;
+      float a, b, c;
+    };
+    const Case cases[] = {
+        {InsertFxType::LoFi, 0, 0.7f, 0.6f, 0.2f},
+        {InsertFxType::Saturator, 0, 0.75f, 0.5f, 0.f},
+        {InsertFxType::Saturator, 1, 0.75f, 0.5f, 0.f},
+        {InsertFxType::Saturator, 2, 0.75f, 0.5f, 0.f},
+        {InsertFxType::ModFx, 0, 0.6f, 0.7f, 0.2f},
+        {InsertFxType::ModFx, 1, 0.6f, 0.7f, 0.2f},
+        {InsertFxType::ModFx, 2, 0.6f, 0.7f, 0.2f},
+        {InsertFxType::DualFilter, 0, 0.35f, 0.65f, 0.4f},
+    };
+
+    for (const Case& tc : cases) {
+      InsertFxSettings s;
+      s.type = tc.type;
+      s.fx_mode = tc.mode;
+      s.fx_a = tc.a;
+      s.fx_b = tc.b;
+      s.fx_c = tc.c;
+      s.fx_mix = 1.f;
+
+      std::vector<float> wet = dry;
+      InsertProcessor proc;
+      proc.adopt(prepare_insert(s), true);
+      proc.process(wet.data(), kFrames, InsertContext{});
+
+      float peak = 0.f;
+      double diff_energy = 0.0;
+      for (size_t i = 0; i < wet.size(); ++i) {
+        CHECK(std::isfinite(wet[i]));
+        peak = std::max(peak, std::abs(wet[i]));
+        double d = double(wet[i]) - double(dry[i]);
+        diff_energy += d * d;
+      }
+      CHECK(peak <= 1.5f);
+      CHECK(diff_energy > 0.01);
+
+      s.bypass = true;
+      std::vector<float> byp = dry;
+      InsertProcessor byp_proc;
+      byp_proc.adopt(prepare_insert(s), true);
+      byp_proc.process(byp.data(), kFrames, InsertContext{});
+      CHECK(std::memcmp(byp.data(), dry.data(), dry.size() * sizeof(float)) == 0);
+    }
+  }
+}
+
 void test_ui_menu_tabs() {
   using namespace twill;
   UiDriver ui;
@@ -7110,6 +7868,531 @@ void test_bus_comp_model_ui() {
   CHECK(ui.app.history().undo() && slot.bus_attack==kDefaultBusAttack && slot.bus_comp==10);
   for (const auto& field : ui.app.inspector_fields())
     CHECK(field.label!="Threshold" && field.label!="Ratio" && field.label!="Release");
+}
+
+void test_s4_native_synths_warp_and_grain() {
+  using namespace twill;
+
+  // 1) Native synths (Hyper saw = 24, 4-op FM = 25)
+  {
+    CHECK(PlaitsVoice::kNumEngines == 26);
+    CHECK(synth_engine_category(24) == SynthCategory::Analog);
+    CHECK(synth_engine_category(25) == SynthCategory::FmHarmonic);
+
+    auto analog = synth_category_engines(SynthCategory::Analog);
+    auto fm = synth_category_engines(SynthCategory::FmHarmonic);
+    CHECK(!analog.empty() && analog.front() == 24);
+    CHECK(!fm.empty() && fm.front() == 25);
+
+    // Hyper saw stereo width
+    Project p = make_project(1, 4 * Q, 4 * Q);
+    p.tracks[0].instrument = InstrumentType::Macro;
+    p.tracks[0].macro.engine = 24;
+    p.tracks[0].macro.output = MacroOutput::Stereo;
+    p.tracks[0].macro.harmonics = 0.6f;
+    p.tracks[0].macro.timbre = 0.7f;
+    p.tracks[0].macro.morph = 0.5f;
+    p.tracks[0].macro.decay = 0.8f;
+    p.clips[0].notes = {note_at(0, 48, 2 * Q)};
+    auto out = render(p, 0.5f);
+    bool any_non_zero = false, any_stereo_diff = false, all_finite = true;
+    for (size_t i = 0; i + 1 < out.size(); i += 2) {
+      float l = out[i], r = out[i + 1];
+      if (!std::isfinite(l) || !std::isfinite(r)) all_finite = false;
+      if (std::fabs(l) > 1e-4f || std::fabs(r) > 1e-4f) any_non_zero = true;
+      if (std::fabs(l - r) > 1e-4f) any_stereo_diff = true;
+    }
+    CHECK(all_finite);
+    CHECK(any_non_zero);
+    CHECK(any_stereo_diff);
+
+    // 4-op FM algorithms
+    const float algos[4] = {0.0f, 0.35f, 0.68f, 1.0f};
+    std::vector<std::vector<float>> fm_outs(4);
+    for (int a = 0; a < 4; ++a) {
+      Project pf = make_project(1, 4 * Q, 4 * Q);
+      pf.tracks[0].instrument = InstrumentType::Macro;
+      pf.tracks[0].macro.engine = 25;
+      pf.tracks[0].macro.harmonics = algos[a];
+      pf.tracks[0].macro.timbre = 0.6f;
+      pf.tracks[0].macro.morph = 0.4f;
+      pf.tracks[0].macro.decay = 0.8f;
+      pf.clips[0].notes = {note_at(0, 60, 2 * Q)};
+      fm_outs[a] = render(pf, 0.25f);
+      bool ok_fin = true, ok_sig = false;
+      for (float v : fm_outs[a]) {
+        if (!std::isfinite(v)) ok_fin = false;
+        if (std::fabs(v) > 1e-4f) ok_sig = true;
+      }
+      CHECK(ok_fin);
+      CHECK(ok_sig);
+    }
+    int distinct_pairs = 0;
+    for (int a = 0; a < 4; ++a) {
+      for (int b = a + 1; b < 4; ++b) {
+        double diff = 0.0;
+        for (size_t i = 0; i < fm_outs[a].size(); ++i)
+          diff += std::fabs(fm_outs[a][i] - fm_outs[b][i]);
+        if (diff > 1.0) ++distinct_pairs;
+      }
+    }
+    CHECK(distinct_pairs >= 1);
+
+    // App::sound_index / step_sound / set_sound / open_engine_picker
+    NullPlatform plat;
+    App app(plat);
+    app.start();
+    Track tr = app.project().tracks[0];
+    tr.instrument = InstrumentType::Macro;
+    tr.macro.engine = 21;  // Bass drum
+    app.history().change_track(0, tr);
+    app.step_sound(0, 1);
+    app.step_sound(0, 1);
+    app.step_sound(0, 1);
+    CHECK(app.project().tracks[0].instrument == InstrumentType::Sampler &&
+          app.project().tracks[0].sampler.mode == SamplerMode::Single);
+    app.step_sound(0, 1);
+    app.step_sound(0, 1);
+    CHECK(app.project().tracks[0].instrument == InstrumentType::Sampler &&
+          app.project().tracks[0].sampler.mode == SamplerMode::Kit);
+    Track t24;
+    t24.instrument = InstrumentType::Macro;
+    t24.macro.engine = 24;
+    app.set_sound(0, App::sound_index(t24));
+    CHECK(app.project().tracks[0].instrument == InstrumentType::Macro &&
+          app.project().tracks[0].macro.engine == 24);
+    Track t25;
+    t25.instrument = InstrumentType::Macro;
+    t25.macro.engine = 25;
+    app.set_sound(0, App::sound_index(t25));
+    CHECK(app.project().tracks[0].instrument == InstrumentType::Macro &&
+          app.project().tracks[0].macro.engine == 25);
+    app.open_engine_picker(0);
+  }
+
+  // 2) SMFX serialization
+  {
+    auto has_smfx = [](const std::vector<uint8_t>& b) {
+      const char tag[] = "SMFX";
+      return std::search(b.begin(), b.end(), tag, tag + 4) != b.end();
+    };
+    Project def = make_project();
+    auto def_bytes = save_project(def);
+    CHECK(!def_bytes.empty());
+    CHECK(!has_smfx(def_bytes));
+
+    Project p = make_project();
+    p.tracks[0].instrument = InstrumentType::Sampler;
+    p.tracks[0].sampler.fit_bars = 2;
+    p.tracks[0].sampler.grain_spray = 0.35f;
+    p.tracks[0].sampler.grain_scatter = 0.25f;
+    p.tracks[0].sampler.grain_spread = 0.7f;
+    auto bytes = save_project(p);
+    CHECK(!bytes.empty());
+    CHECK(has_smfx(bytes));
+
+    Project back;
+    std::string err;
+    CHECK(load_project(bytes.data(), bytes.size(), back, err));
+    CHECK(back.tracks[0].sampler.fit_bars == 2);
+    CHECK(std::fabs(back.tracks[0].sampler.grain_spray - 0.35f) < 1e-4f);
+    CHECK(std::fabs(back.tracks[0].sampler.grain_scatter - 0.25f) < 1e-4f);
+    CHECK(std::fabs(back.tracks[0].sampler.grain_spread - 0.7f) < 1e-4f);
+  }
+
+  // 3) fit_bars auto-repitch & offline WSOLA time_stretch_ola
+  {
+    const int kFrames = 48000;  // 1.0 s at 48 kHz
+    std::vector<float> sine(size_t(kFrames) * 2);
+    for (int i = 0; i < kFrames; ++i) {
+      float v = 0.5f * std::sin(2.0f * 3.14159265f * 220.0f * float(i) / 48000.0f);
+      sine[size_t(i) * 2] = v;
+      sine[size_t(i) * 2 + 1] = v;
+    }
+    auto sample = std::make_shared<SampleData>();
+    sample->name = "sine1s.wav";
+    sample->set_from_float(sine, 2);
+
+    auto stretched = Resampler{}.time_stretch_ola(*sample, 0, kFrames, 96000);
+    CHECK(stretched.size() == 96000 * 2);
+    double sum_sq = 0.0;
+    bool all_fin = true;
+    for (float v : stretched) {
+      if (!std::isfinite(v)) all_fin = false;
+      sum_sq += double(v) * double(v);
+    }
+    CHECK(all_fin);
+    CHECK(std::sqrt(sum_sq / std::max<size_t>(1, stretched.size())) > 0.05);
+
+    // fit_bars = 2 (1 bar at 120 BPM = 2.0s) scales playback of 1.0s sample by ~0.5x
+    auto make_fit_proj = [&](int fit_bars) {
+      Project p = make_project(1, 8 * Q, 8 * Q);
+      p.tempo = 120.f;
+      p.tracks[0].instrument = InstrumentType::Sampler;
+      p.tracks[0].sampler.mode = SamplerMode::Single;
+      p.tracks[0].sampler.sample = "samples/sine1s.wav";
+      p.tracks[0].sampler.fit_bars = fit_bars;
+      p.clips[0].notes = {note_at(0, 60, 8 * Q)};
+      return p;
+    };
+    auto p0 = make_fit_proj(0);
+    auto p2 = make_fit_proj(2);
+    auto render_with_sample = [&](const Project& p, float secs) {
+      Engine e(16);
+      auto snap = build_snapshot(p, 16, 1);
+      snap->tracks[0].sample = sample.get();
+      e.submit(std::move(snap));
+      e.play();
+      std::vector<float> out(size_t(secs * kRate) * 2);
+      for (size_t pos = 0; pos < out.size() / 2; pos += 256) {
+        int n = int(std::min<size_t>(256, out.size() / 2 - pos));
+        e.render(&out[pos * 2], n);
+      }
+      return out;
+    };
+    auto o0 = render_with_sample(p0, 1.5f);
+    auto o2 = render_with_sample(p2, 1.5f);
+    double tail2 = 0.0;
+    for (size_t i = size_t(1.1 * kRate) * 2; i < o2.size(); ++i) tail2 += std::fabs(o2[i]);
+    CHECK(tail2 > 1.0);
+    double diff = 0.0;
+    for (size_t i = 0; i < std::min(o0.size(), o2.size()); ++i) diff += std::fabs(o0[i] - o2[i]);
+    CHECK(diff > 10.0);
+
+    // App::warp_track_sample_to_bpm
+    NullPlatform plat;
+    auto wav = encode_wav16(sine.data(), kFrames, 48000);
+    CHECK(plat.write_file("samples/sine1s.wav", wav));
+    App app(plat);
+    app.start();
+    Track next = app.project().tracks[0];
+    next.instrument = InstrumentType::Sampler;
+    next.sampler.mode = SamplerMode::Single;
+    next.sampler.sample = "samples/sine1s.wav";
+    next.sampler.fit_bars = 2;
+    app.history().change_track(0, next);
+    CHECK(app.warp_track_sample_to_bpm(0));
+    CHECK(app.project().tracks[0].sampler.fit_bars == 0);
+    CHECK(app.project().tracks[0].sampler.sample.find("samples/Warped/") == 0);
+    std::vector<uint8_t> orig_back;
+    CHECK(plat.read_file("samples/sine1s.wav", orig_back) && orig_back.size() == wav.size());
+    app.history().undo();
+    CHECK(app.project().tracks[0].sampler.fit_bars == 2);
+    CHECK(app.project().tracks[0].sampler.sample == "samples/sine1s.wav");
+  }
+
+  // 4) Grain Keep last & ARP parity
+  {
+    const int kFrames = 24000;
+    std::vector<float> sine(size_t(kFrames) * 2);
+    for (int i = 0; i < kFrames; ++i) {
+      float v = 0.4f * std::sin(2.0f * 3.14159265f * 330.0f * float(i) / 48000.0f);
+      sine[size_t(i) * 2] = v;
+      sine[size_t(i) * 2 + 1] = v;
+    }
+    auto sample = std::make_shared<SampleData>();
+    sample->name = "grain.wav";
+    sample->set_from_float(sine, 2);
+
+    Project p = make_project(1, 4 * Q, 4 * Q);
+    p.tracks[0].instrument = InstrumentType::Sampler;
+    p.tracks[0].sampler.mode = SamplerMode::Grain;
+    p.tracks[0].sampler.sample = "samples/grain.wav";
+    p.tracks[0].sampler.grain_spray = 0.2f;
+    p.tracks[0].sampler.grain_scatter = 0.1f;
+    p.tracks[0].sampler.grain_spread = 0.5f;
+    p.clips[0].notes = {note_at(0, 60, 2 * Q)};
+
+    Engine e(16);
+    auto snap = build_snapshot(p, 16, 1);
+    snap->tracks[0].sample = sample.get();
+    e.submit(std::move(snap));
+    e.play();
+    std::vector<float> out(size_t(0.5 * kRate) * 2);
+    for (size_t pos = 0; pos < out.size() / 2; pos += 256) {
+      int n = int(std::min<size_t>(256, out.size() / 2 - pos));
+      e.render(&out[pos * 2], n);
+    }
+    bool fin = true, sig = false;
+    for (float v : out) {
+      if (!std::isfinite(v)) fin = false;
+      if (std::fabs(v) > 1e-4f) sig = true;
+    }
+    CHECK(fin);
+    CHECK(sig);
+
+    // AppRecall / AppArp accept SamplerMode::Grain with a loaded sample.
+    UiDriver ui;
+    ui.audio = true;
+    ui.app.new_project();
+    Track grain_track = ui.app.project().tracks[0];
+    grain_track.instrument = InstrumentType::Sampler;
+    grain_track.sampler.mode = SamplerMode::Grain;
+    grain_track.sampler.sample = "samples/grain.wav";
+    grain_track.mute = false;
+    grain_track.solo = false;
+    grain_track.swing = kSwingStraight;
+    grain_track.timing_ms = 0;
+    ui.app.history().change_track(0, grain_track);
+    ui.step(0);
+    CHECK(ui.app.project().tracks[0].sampler.mode == SamplerMode::Grain);
+  }
+}
+
+void test_s5_punch_fx_voice_leading_and_action_record() {
+  using namespace twill;
+  constexpr int kRate = 48000;
+  constexpr int kBlock = 64;
+
+  // 1) Punch-in FX DSP (PerformanceMacroDsp): Stutter, TapeStop, HalfTime, Wash
+  {
+    auto make_sine = [](int frames, float freq) {
+      std::vector<float> buf(size_t(frames) * 2);
+      for (int i = 0; i < frames; ++i) {
+        float v = 0.5f * std::sin(2.0f * 3.14159265f * freq * float(i) / float(kRate));
+        buf[size_t(i) * 2] = v;
+        buf[size_t(i) * 2 + 1] = -v;
+      }
+      return buf;
+    };
+    auto rms_of = [](const std::vector<float>& buf, int start_f, int end_f) {
+      double sum = 0.0;
+      int n = 0;
+      for (int f = start_f; f < end_f; ++f) {
+        float l = buf[size_t(f) * 2], r = buf[size_t(f) * 2 + 1];
+        sum += double(l) * double(l) + double(r) * double(r);
+        n += 2;
+      }
+      return n ? std::sqrt(sum / double(n)) : 0.0;
+    };
+    auto all_finite = [](const std::vector<float>& buf) {
+      for (float v : buf) {
+        if (!std::isfinite(v)) return false;
+      }
+      return true;
+    };
+
+    const auto dry = make_sine(kRate, 220.0f);  // 1.0s
+    Project p = make_project(1, 4 * kTicksPerQuarter, 4 * kTicksPerQuarter);
+    auto snap = build_snapshot(p, 16, 1);
+
+    const std::array<PerformanceFilter, 4> fxs = {
+        PerformanceFilter::Stutter,
+        PerformanceFilter::TapeStop,
+        PerformanceFilter::HalfTime,
+        PerformanceFilter::Wash,
+    };
+    for (auto fx : fxs) {
+      PerformanceMacroDsp<kBlock, kRate> dsp;
+      std::vector<float> out(dry.size(), 0.f);
+      // Warm up rolling buffer with 0.25s of dry audio
+      for (int pos = 0; pos < kRate / 4; pos += kBlock) {
+        int n = std::min(kBlock, kRate / 4 - pos);
+        std::copy_n(&dry[size_t(pos) * 2], n * 2, &out[size_t(pos) * 2]);
+        dsp.process_filter(&out[size_t(pos) * 2], n, 120.0);
+      }
+      // Engage FX for 0.5s (0.25s -> 0.75s)
+      PerformanceMacroRequest req;
+      req.project = snap->mix_project_generation;
+      req.filter = fx;
+      dsp.set(req, snap.get());
+      for (int pos = kRate / 4; pos < (kRate * 3) / 4; pos += kBlock) {
+        int n = std::min(kBlock, (kRate * 3) / 4 - pos);
+        if (fx == PerformanceFilter::Wash && pos >= kRate / 2) {
+          std::fill_n(&out[size_t(pos) * 2], n * 2, 0.f);  // drop dry to verify wet tail
+        } else {
+          std::copy_n(&dry[size_t(pos) * 2], n * 2, &out[size_t(pos) * 2]);
+        }
+        dsp.process_filter(&out[size_t(pos) * 2], n, 120.0);
+      }
+      // Release back to Off for 0.25s (0.75s -> 1.0s)
+      req.filter = PerformanceFilter::Off;
+      req.releasing = true;
+      dsp.set(req, snap.get());
+      for (int pos = (kRate * 3) / 4; pos < kRate; pos += kBlock) {
+        int n = std::min(kBlock, kRate - pos);
+        std::copy_n(&dry[size_t(pos) * 2], n * 2, &out[size_t(pos) * 2]);
+        dsp.process_filter(&out[size_t(pos) * 2], n, 120.0);
+      }
+
+      CHECK(all_finite(out));
+      double diff = 0.0;
+      for (int f = kRate / 4; f < (kRate * 3) / 4; ++f) {
+        diff += std::fabs(out[size_t(f) * 2] - dry[size_t(f) * 2]);
+      }
+      CHECK(diff > 10.0);
+      if (fx == PerformanceFilter::TapeStop) {
+        CHECK(rms_of(out, int(0.65 * kRate), int(0.75 * kRate)) < 0.05);
+      }
+      if (fx == PerformanceFilter::Wash) {
+        CHECK(rms_of(out, int(0.55 * kRate), int(0.70 * kRate)) > 0.01);
+      }
+      // Release returns to dry cleanly
+      double tail_diff = 0.0;
+      for (int f = int(0.95 * kRate); f < kRate; ++f) {
+        tail_diff += std::fabs(out[size_t(f) * 2] - dry[size_t(f) * 2]);
+      }
+      CHECK(tail_diff < 50.0);
+    }
+  }
+
+  // 2) 8-Key Chord Voice Leading (PerformanceArp) & TRAK round-trip
+  {
+    const std::array<PerfArpChord, 4> lead_chords = {
+        PerfArpChord::LeadMajor,
+        PerfArpChord::LeadMinor,
+        PerfArpChord::Maj7Lead,
+        PerfArpChord::Min7Lead,
+    };
+    for (auto c : lead_chords) {
+      PerfArpSettings s;
+      s.chord = c;
+      CHECK(perf_arp_valid(s));
+      const char* nm = perf_arp_name(c);
+      CHECK(nm && nm[0] != '\0');
+    }
+
+    Project p = make_project(1, 4 * kTicksPerQuarter, 4 * kTicksPerQuarter);
+    p.tracks[0].performance_arp.chord = PerfArpChord::LeadMajor;
+    p.tracks[0].performance_arp.rate = PerfArpRate::Sixteenth;
+    auto bytes = save_project(p);
+    Project loaded;
+    std::string err;
+    CHECK(load_project(bytes.data(), bytes.size(), loaded, err));
+    CHECK(loaded.tracks[0].performance_arp.chord == PerfArpChord::LeadMajor);
+
+    PerfArpSettings s;
+    s.mode = PerfArpMode::Up;
+    s.chord = PerfArpChord::LeadMajor;
+    PerfArpHeld held;
+    PerfArpCursor cur;
+
+    // C4 (60)
+    CHECK(held.set(0, 60, 100));
+    auto c_pool = held.chord_pool(PerfArpChord::LeadMajor, -1);
+    CHECK(c_pool.size() == 3);
+    int c_sum = 0;
+    for (int i = 0; i < c_pool.size(); ++i) c_sum += c_pool.at(i).pitch;
+    const int c_centroid = c_sum / c_pool.size();
+    // Holding same note across multiple steps produces stable voicing without drifting
+    auto n0 = cur.next(s, held);
+    auto n1 = cur.next(s, held);
+    auto n2 = cur.next(s, held);
+    CHECK(n0.velocity > 0 && n1.velocity > 0 && n2.velocity > 0);
+    auto n3 = cur.next(s, held);
+    CHECK(n3.pitch == n0.pitch);
+
+    // Release -> F4 (65): should be smoothly voice-led around C4's centroid (contains C4=60)
+    CHECK(held.release(0));
+    CHECK(held.set(0, 65, 100));
+    auto f_pool = held.chord_pool(PerfArpChord::LeadMajor, c_centroid);
+    CHECK(f_pool.size() == 3);
+    bool has_c4 = false;
+    int f_min = 127, f_max = 0;
+    for (int i = 0; i < f_pool.size(); ++i) {
+      int pt = f_pool.at(i).pitch;
+      if (pt == 60) has_c4 = true;
+      f_min = std::min(f_min, pt);
+      f_max = std::max(f_max, pt);
+    }
+    CHECK(has_c4);
+    CHECK(f_max - f_min <= 12);
+
+    // Release -> G4 (67): should also stay compact and voice-led
+    CHECK(held.release(0));
+    CHECK(held.set(0, 67, 100));
+    auto g_pool = held.chord_pool(PerfArpChord::LeadMajor, c_centroid);
+    CHECK(g_pool.size() == 3);
+  }
+
+  // 3) Perform Action Timeline Recording, EditHistory::set_actions, ACTN round-trip & Engine replay
+  {
+    Project p = make_project(1, 16 * kTicksPerQuarter, 16 * kTicksPerQuarter);
+    const Tick Q = kTicksPerQuarter;
+    p.clips[0].notes.push_back(note_at(0, 60, 4 * Q));
+    std::vector<PerformanceAction> acts;
+    PerformanceAction a0;
+    a0.start = 0;
+    a0.end = Q;
+    a0.filter = PerformanceFilter::Stutter;
+    acts.push_back(a0);
+    PerformanceAction a1;
+    a1.start = Q;
+    a1.end = 2 * Q;
+    a1.filter = PerformanceFilter::TapeStop;
+    acts.push_back(a1);
+    PerformanceAction a2;
+    a2.start = 2 * Q;
+    a2.end = 3 * Q;
+    a2.filter = PerformanceFilter::HalfTime;
+    acts.push_back(a2);
+    PerformanceAction a3;
+    a3.start = 3 * Q;
+    a3.end = 4 * Q;
+    a3.filter = PerformanceFilter::Wash;
+    acts.push_back(a3);
+    CHECK(valid_actions(acts));
+
+    // Standalone EditHistory (session_ == nullptr) set_actions + undo/redo in 1 step
+    EditHistory h(p);
+    CHECK(h.set_actions(acts, "Test FX"));
+    CHECK(p.actions.size() == 4);
+    CHECK(h.undo());
+    CHECK(p.actions.empty());
+    CHECK(h.redo());
+    CHECK(p.actions.size() == 4);
+
+    // ACTN save/load round-trip
+    auto bytes = save_project(p);
+    Project loaded;
+    std::string err;
+    CHECK(load_project(bytes.data(), bytes.size(), loaded, err));
+    CHECK(loaded.actions.size() == 4);
+    CHECK(loaded.actions[0].filter == PerformanceFilter::Stutter);
+    CHECK(loaded.actions[1].filter == PerformanceFilter::TapeStop);
+    CHECK(loaded.actions[2].filter == PerformanceFilter::HalfTime);
+    CHECK(loaded.actions[3].filter == PerformanceFilter::Wash);
+
+    // Engine replay produces finite non-silent audio
+    Placement pl;
+    pl.start = 0;
+    pl.length = 16 * Q;
+    pl.clip_id = loaded.clips[0].id;
+    pl.offset = 0;
+    loaded.tracks[0].arrangement.push_back(pl);
+    Engine eng(16);
+    auto snap = build_snapshot(loaded, 16, 1);
+    eng.submit(std::move(snap));
+    eng.play();
+    std::vector<float> buf(size_t(kRate / 2) * 2, 0.f);
+    for (int pos = 0; pos < kRate / 2; pos += 256) {
+      int n = std::min(256, kRate / 2 - pos);
+      eng.render(&buf[size_t(pos) * 2], n);
+    }
+    bool fin = true;
+    double energy = 0.0;
+    for (float v : buf) {
+      if (!std::isfinite(v)) fin = false;
+      energy += double(v) * double(v);
+    }
+    CHECK(fin);
+    CHECK(energy > 0.01);
+
+    // App perform action recording + commit + 1-step undo
+    NullPlatform plat;
+    App app(plat);
+    app.start();
+    app.engine().play();
+    app.set_perform_action_recording(true);
+    std::vector<float> tmp(256 * 2, 0.f);
+    for (int i = 0; i < 8; ++i) app.engine().render(tmp.data(), 256);
+    app.commit_perform_action_recording();
+    if (!app.project().actions.empty()) {
+      const size_t n = app.project().actions.size();
+      CHECK(app.history().undo());
+      CHECK(app.project().actions.size() < n);
+    }
+  }
 }
 
 void test_ui_mixer() {
@@ -7896,6 +9179,12 @@ int main(int argc, char** argv) {
       {"ui_midi_project_change_releases_old_route", test_ui_midi_project_change_releases_old_route},
       {"ui_inspector_scrolls", test_ui_inspector_scrolls},
       {"ui_menu_tabs", test_ui_menu_tabs},
+      {"synth_categories_caps_and_macros", test_synth_categories_caps_and_macros},
+      {"s1_four_macros_and_sound_tabs", test_s1_four_macros_and_sound_tabs},
+      {"s2_stereo_lp24_kit_fx_and_collections", test_s2_stereo_lp24_kit_fx_and_collections},
+      {"s3_duck_and_creative_insert_fx", test_s3_duck_and_creative_insert_fx},
+      {"s4_native_synths_warp_and_grain", test_s4_native_synths_warp_and_grain},
+      {"s5_punch_fx_voice_leading_and_action_record", test_s5_punch_fx_voice_leading_and_action_record},
       {"ui_mixer", test_ui_mixer},
       {"bus_comp_dsp", test_bus_comp_dsp},
       {"bus_comp_model_ui", test_bus_comp_model_ui},

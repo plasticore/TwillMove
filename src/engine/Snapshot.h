@@ -60,6 +60,8 @@ struct SnapSamplerParams {
   int slices = 16;
   bool slice_transients = false;
   float grain_position = 0.35f, grain_size = 0.18f, grain_density = 0.34f;
+  int fit_bars = 0;
+  float grain_spray = 0.f, grain_scatter = 0.f, grain_spread = 0.f;
   void set(ParamId id, float value);  // for parameter locks
 };
 
@@ -70,6 +72,7 @@ struct SnapSampler : SnapSamplerParams {
     int choke = 0;
     float decay = 1;
     float send_chorus = 0, send_delay = 0, send_reverb = 0;  // added to the track's
+    float filter = 0, drive = 0, start = 0;
   } kit[kKitSlots];
 };
 

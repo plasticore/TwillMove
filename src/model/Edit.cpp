@@ -943,6 +943,20 @@ bool EditHistory::edit_action(size_t index, PerformanceAction expected, Tick beg
   return commit_arrangement(record, why);
 }
 
+bool EditHistory::set_actions(std::vector<PerformanceAction> next, const char* /*label*/) {
+  if (group_depth_) return false;
+  std::sort(next.begin(), next.end(), [](const auto& a, const auto& b) { return a.start < b.start; });
+  if (!next.empty() && !valid_actions(next)) return false;
+  if (next == p_.actions) return false;
+  auto record = std::make_shared<SongAppendRecord>();
+  record->epoch = session_ ? session_->epoch : 0;
+  record->next_before = record->next_after = p_.next_clip_id;
+  record->actions_before = p_.actions;
+  record->actions_after = std::move(next);
+  std::string why;
+  return commit_arrangement(record, why);
+}
+
 bool EditHistory::edit_section(SectionAction action, int track, Tick begin, Tick end, Tick destination,
                                int octaves, uint64_t revision, std::string& why) {
   const auto fail = [&](const char* reason) { why = reason; return false; };
@@ -1089,7 +1103,8 @@ bool EditHistory::edit_section(SectionAction action, int track, Tick begin, Tick
 }
 
 bool EditHistory::apply_song_append(const SongAppendRecord& record, bool forward) {
-  if (!session_ || record.epoch != session_->epoch ||
+  if ((session_ ? record.epoch != session_->epoch
+                : (!record.targets.empty() || !record.clips.empty() || record.epoch != 0)) ||
       p_.actions != (forward ? record.actions_before : record.actions_after)) return false;
   std::array<const std::vector<Placement>*, kMaxTracks> results{};
   for (const auto& t : record.targets) {

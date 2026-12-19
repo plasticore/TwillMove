@@ -1,40 +1,120 @@
-# Twill Move
+# Twill Move v1.0.0
 
-A locally maintained, independent fork of Liminal Kid’s [Twill Studio](https://github.com/LiminalKid/TwillStudio)
-for the TrimUI Brick Pro. The fork shares a clip model across Arrangement, Session, Piano Roll and
-Step Sequencer, and adds scale-aware editing and performance tools. The stock SDL path and the
-explicit serial Session path are distinct; see [BUILDING.md](BUILDING.md) for how to build or
-select each one.
+**Standalone Handheld Groovebox & Music Workstation** (GPL-3.0)
 
-- **Run locally:** build target `twill`; its executable is **`twill-move`**. Builds, packages,
-  preferences and project storage use the fork identity. Original projects are not migrated.
-- **Project version:** the checked-in [TWILL_MOVE_VERSION](TWILL_MOVE_VERSION) is the fork’s local product baseline.
-  Milestone tags and build numbers are not public releases.
-- **Git policy:** see [CONTRIBUTING.md](CONTRIBUTING.md). There is no fork download, updater,
-  hosted browser app or public issue tracker.
-- **Upstream references:** the [Twill Studio website](https://liminalkid.github.io/TwillStudio/),
-  [itch.io page](https://liminalkid.itch.io/twill-studio), [demo](https://youtu.be/x4hyt8XKBQg)
-  and [KNULLI tutorial](https://youtu.be/c9Al1mPP7PQ) are for the original application, not Twill Move.
+[English](README.md) | [简体中文](README_ZH.md) · [Operation Manual (EN)](Docs/MANUAL_EN.md) | [操作手册（中文）](Docs/MANUAL_ZH.md) · [Build Guide](BUILDING.md) | [Releases](https://github.com/plasticore/TwillMove/releases)
 
-[Docs/DESIGN.md](Docs/DESIGN.md) preserves the upstream design; the original
-[artwork](Docs/images/logo/) and [Arrangement screenshot](Docs/images/screenshot-arrangement.png)
-are retained for attribution and reference.
+---
 
-## License
+## Visual Showcase
 
-Twill Move, like its upstream Twill Studio, is free software: you can redistribute it and/or modify it under the terms of the GNU
-General Public License, version 3 or (at your option) any later version, in `LICENSE`. It comes with
-no warranty.
+| Arrangement | Piano Roll |
+| --- | --- |
+| ![Arrangement View](Docs/images/screenshot-arrangement.png) | ![Piano Roll View](Docs/images/screenshot-roll.png) |
+| **Kit & Sampler** | **Mixer** |
+| ![Kit View](Docs/images/screenshot-kit.png) | ![Mixer View](Docs/images/screenshot-mixer.png) |
 
-The factory kit's samples (`assets/factory/`) are dedicated to the public domain under CC0 1.0: use
-them in anything, with or without credit. Music you make with Twill Move is yours.
+---
 
-## Third-party code
+## What's New & Core Capabilities in v1.0.0
 
-- Macro-oscillator DSP and Clouds' reverb from Emilie Gillet's eurorack code (MIT):
-  `third_party/eurorack/`, see its README for the source commits and the naming rule for derivative
-  works.
-- `dr_wav` 0.14.6 and `dr_flac` 0.13.4 (public domain or MIT-0): `third_party/dr_libs/`.
-- pugixml 1.14 (MIT): `third_party/pugixml/`, for sample library presets.
-- Inter and Barlow Condensed fonts (SIL Open Font License 1.1): `third_party/fonts/inter/`,
-  `third_party/fonts/barlow-condensed/`. `tools/mkfonts.py` turns them into `src/gfx/gen/fonts.cpp`.
+### 26 Categorized Synth Engines (5 Categories)
+Organized into five browseable categories with **Stereo / Wide** voice output and a **24 dB/oct LP filter (`LowPass24`)**:
+- **Analog** — led by native stereo `Hyper saw`, plus Virtual Analog, Swarm, and more
+- **FM & Harm** — led by native stereo `4-op FM` (4 algorithms), plus 2-op / 6-op FM, Additive, and Wave terrain
+- **Keys & Chord**
+- **Phys & Vocal**
+- **Drums & Noise**
+
+### Handheld-First Parameter Caps & 4-Macro System
+Strictly scoped, zero-scroll `SOUND` tabs keep every parameter reachable on a handheld screen while preserving the full **Mod Matrix**:
+- `OSC`: ≤ 6 parameters
+- `FILTER`: 4 parameters
+- `ENV`: 4 parameters per stage
+- `LFO`: 4 parameters
+- `MACRO`: 4 named Macros (`M1`–`M4`)
+
+### Dual Hall Stick Expressive Control
+In `PLAY` mode on **TrimUI Brick Pro**, the dual Hall sticks directly control the 4 Macros live. Press **`L1 + R1`** (**Commit/Latch**) to lock or unlock macro positions mid-performance.
+
+### 5 Sampler Modes & Non-Destructive BPM Warp
+- **`Single`**, **`Slice`** (transient or grid), **`Kit`** (per-slot Start / DJ Filter / Drive), **`Multi`**, and **`Grain`** (direct `Spray` / `Scatter` / `Spread` controls with full `Keep last` & `ARP` support)
+- **`Fit bars`** auto-repitch and offline WSOLA **`Warp copy`** (saves a non-destructive WAV to `samples/Warped/` with 1-step undo)
+
+### 5 Ready-to-Play Factory Collections (40 Voices)
+- **Late Train**
+- **Basement**
+- **After Rain**
+- **Night Drive** (Synthwave)
+- **Tape Dust** (Lo-Fi)
+
+Each collection ships with curated **Demo** and **Starter** templates.
+
+### Full Mixer, One-Click Sidechain & Creative FX
+- **Stereo Inserts** per track, group, and master: `EQ`, `Compressor`, `BusComp`, `Duck` (`1/4`, `1/8`, Kick sidechain), `LoFi`, `Saturator` (`Tape` / `Tube` / `Fold`), `ModFx` (`Chorus` / `Phaser` / `Flanger`), `DualFilter`
+- **Send FX**: stylized Reverb & Delay send presets
+
+### Live Performance Suite
+- **8-key scale/chord pads** with **Voice-Leading Chord ARP** (`Lead maj`, `Lead min`, `Lead M7`, `Lead m7`)
+- **`Keep last`** retrospective phrase capture
+- **6 Punch-in FX** in **`PERF MACRO`** (`R2 + Y`): `High Pass`, `Low Pass`, `Stutter`, `Tape Stop`, `Half Time`, `Wash`
+- **Perform Action Timeline Recording** (`R1 + X` **`REC FX`**) with 1-step undo & Arrangement WAV export
+- **Fill Scenes**, **Song mode**, **Tape** loop recorder, **Bounce**, and **Music Capture**
+
+---
+
+## Quick Install on TrimUI Brick Pro (NextUI)
+
+1. Download `TwillMove.pak.zip` from [GitHub Releases](https://github.com/plasticore/TwillMove/releases).
+2. Unzip it to:
+   - `/mnt/SDCARD/Roms/TwillMoveProj (MUSIC)/Twill Move.pak/`
+   - *(or)* `/mnt/SDCARD/Tools/tg5040/Twill Move.pak/`
+3. User projects, samples, and exports are stored safely outside the `.pak` at `/mnt/SDCARD/TwillMove/`.
+
+> **Audio Engine:** 48 kHz internal DSP with selectable **Low (512)** or **Safe (1024)** audio buffer.
+
+---
+
+## Hardware Performance
+
+Measured on **TrimUI Brick Pro** (Allwinner A133P Cortex-A53 @ 1.8 GHz, 1024×768):
+- **Demo song with effects:** ~**31.1%** single-core average CPU (**29.2%** median)
+- **UI frame time:** ~**2.5 ms** (60 fps budget = 16.6 ms)
+
+---
+
+## Build from Source
+
+Quick desktop build and test (macOS / Linux):
+
+```sh
+cmake -S . -B build
+cmake --build build
+ctest --test-dir build --output-on-failure
+```
+
+For ARM64 handheld cross-compilation instructions, see [BUILDING.md](BUILDING.md).
+
+---
+
+## Documentation Index
+
+- [Operation Manual (English)](Docs/MANUAL_EN.md)
+- [操作手册（简体中文）](Docs/MANUAL_ZH.md)
+- [Menu Reference](Docs/RIFFTUCK_MENUS.md)
+- [Grain Sampler Guide](Docs/GRAIN_SAMPLER.md)
+- [Design Notes](Docs/DESIGN.md)
+- [Build Guide](BUILDING.md)
+
+---
+
+## Upstream Credits, Third-Party Licenses & License
+
+Twill Move is released under the **GNU General Public License v3.0** ([LICENSE](LICENSE)).
+
+- **Upstream project:** [Liminal Kid / Twill Studio](https://github.com/LiminalKid/TwillStudio)
+- **Mutable Instruments `eurorack` / Plaits & `stmlib`:** MIT License
+- **pugixml:** MIT License
+- **dr_libs:** Public Domain / MIT-0
+- **Inter & Barlow Condensed fonts:** SIL Open Font License 1.1
+- **Factory samples:** CC0 1.0 Universal

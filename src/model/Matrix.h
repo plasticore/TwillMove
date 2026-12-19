@@ -7,6 +7,7 @@
 #include <tuple>
 
 namespace twill {
+constexpr int kMatrixMacros = 4;
 enum MatrixSource : uint8_t {
   MOff,
   MAmp,
@@ -22,6 +23,8 @@ enum MatrixSource : uint8_t {
   MBend,
   MMacro1,
   MMacro2,
+  MMacro3,
+  MMacro4,
   MCount
 };
 enum MatrixExtra : uint16_t { MXMix = 501, MXSpray, MXScatter, MXSpread, MXRate, MXDepth };
@@ -56,8 +59,8 @@ struct Matrix {
   std::array<MatrixRoute, 8> routes{};
   std::array<MatrixEnv, 2> env{};
   std::array<MatrixLfo, 3> lfo{};
-  std::array<float, 2> macro{};
-  std::array<std::string, 2> names{{"Macro 1", "Macro 2"}};
+  std::array<float, kMatrixMacros> macro{};
+  std::array<std::string, kMatrixMacros> names{{"Macro 1", "Macro 2", "Macro 3", "Macro 4"}};
   float amp_curve = 0;
   bool amp_restart = false;
   bool operator==(const Matrix& o) const {
@@ -69,6 +72,12 @@ struct Matrix {
     for (const auto& r : routes)
       if (r.source && r.source < MCount && !r.bypass) flags |= 1u << r.source;
     return flags;
+  }
+  bool uses_extended_macros() const {
+    if (macro[2] != 0.f || macro[3] != 0.f || names[2] != "Macro 3" || names[3] != "Macro 4") return true;
+    for (const auto& r : routes)
+      if (r.source == MMacro3 || r.source == MMacro4) return true;
+    return false;
   }
 };
 inline constexpr const char* matrix_sync[] = {"Hz",    "8 bars", "4 bars", "2 bars", "1 bar", "1/2",

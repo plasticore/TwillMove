@@ -139,10 +139,15 @@ std::unique_ptr<Snapshot> build_snapshot(const Project& p, int max_tracks, uint6
     st.sampler.grain_position = sm.grain_position;
     st.sampler.grain_size = sm.grain_size;
     st.sampler.grain_density = sm.grain_density;
+    st.sampler.fit_bars = sm.fit_bars;
+    st.sampler.grain_spray = sm.grain_spray;
+    st.sampler.grain_scatter = sm.grain_scatter;
+    st.sampler.grain_spread = sm.grain_spread;
     for (int k = 0; k < kKitSlots; ++k)
       st.sampler.kit[k] = SnapSampler::Slot{sm.kit[k].tune,        sm.kit[k].level,      sm.kit[k].pan,
                                            sm.kit[k].choke,       sm.kit[k].decay,      sm.kit[k].send_chorus,
-                                           sm.kit[k].send_delay,  sm.kit[k].send_reverb};
+                                           sm.kit[k].send_delay,  sm.kit[k].send_reverb,
+                                           sm.kit[k].filter,      sm.kit[k].drive,      sm.kit[k].start};
     if (samples && t.instrument == InstrumentType::Sampler) {
       if (!sm.sample.empty()) st.sample = samples(sm.sample);
       if (st.sample && sm.mode == SamplerMode::Slice && sm.slice_transients)

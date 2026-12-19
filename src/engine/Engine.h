@@ -277,7 +277,7 @@ class Engine {
   // UI producer: one coalesced frame for the stable epoch/track (scene is not an address).
   // Destinations, not physical sticks: pitch bend, mod wheel, macro 1, macro 2. Signed [-1,1],
   // zero releases that destination back to its current automation. An empty key releases all.
-  void set_performance_axes(SessionSlotKey target, const std::array<float, 4>& values);
+  void set_performance_axes(SessionSlotKey target, const std::array<float, kPerformanceDestinationCount>& values);
   // MIDI the engine wants sent (MIDI Out tracks), oldest first. UI thread.
   // MIDI out, stamped with the sample it belongs to (the engine's clock), oldest first. Each callback
   // also adds an anchor: the sample it started at and the time it ran (steady clock, microseconds),
@@ -369,6 +369,13 @@ class Engine {
     float fade_per_block = 1;
     int zone = -1;             // a multisample's: its zone in the snapshot track's zones
     int cut_left = 0;          // cut off for a new note: samples of its fade-out to go (0: not cut)
+    static constexpr int kWideDelay = 36;  // 0.75 ms Haas decorrelation at 48 kHz
+    float wide_buf[kWideDelay] = {};
+    int wide_pos = 0;
+    float kit_filter = 0, kit_drive = 0;
+    float kit_filter_a = 0, kit_drive_g = 1, kit_drive_mk = 1;
+    bool kit_filter_hp = false;
+    float kit_lp[2] = {};
   };
 
   void apply_command(const Command& c);
@@ -548,14 +555,14 @@ class Engine {
   // The UI publishes four signed 16-bit destination values as one atomic word. All seqlock
   // words are atomic; a preempted producer costs the audio thread no more than one missed read.
   struct AxisMailbox {
-    std::atomic<uint64_t> stamp{0}, epoch{0}, track{0}, packed{0};
+    std::atomic<uint64_t> stamp{0}, epoch{0}, track{0}, packed_lo{0}, packed_hi{0};
   } axis_mailbox_;
   uint64_t axis_seen_ = 0;
   uint64_t axis_retired_epoch_ = 0, axis_retired_track_ = 0, axis_retired_through_ = 0;
   int axis_track_ = -1;                           // resolved stable key in the current Snapshot
-  std::array<float, 4> axis_live_{};
+  std::array<float, kPerformanceDestinationCount> axis_live_{};
   struct PerformanceFrame {
-    std::array<float, 4> values{};                // effective semantic values at this scheduler grid
+    std::array<float, kPerformanceDestinationCount> values{};                // effective semantic values at this scheduler grid
     float pitch = 0;                             // bend + wheel vibrato, shared by every held voice
   };
   std::array<PerformanceFrame, kMaxTracks> performance_{};
@@ -650,10 +657,11 @@ class Engine {
   static_assert(kMaxTracks <= 16, "Track insert mask bounds the fixed work");
   uint16_t track_insert_mask_ = 0;
   bool was_insert_metered_ = false;
+  bool kick_triggered_ = false;
   std::array<std::atomic<float>, kMaxTracks + kMixGroupCount + 1> insert_gr_{};
   bool inserts_processing() const;
   void adopt_inserts(const Snapshot* old, const Snapshot& next, const MixTrackMatches& matched);
-  void prepare_track_inserts(int frames, bool group_mix, bool grid_end);
+  void prepare_track_inserts(int frames, bool group_mix, bool grid_end, const InsertContext& ctx);
   void publish_insert_meters();
   void reconcile_mix_sources(const Snapshot& next, const MixTrackMatches& matched);
   // Audio-thread sequence barriers: index-only attacks cannot go to a new index occupant.

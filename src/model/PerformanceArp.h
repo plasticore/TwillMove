@@ -54,7 +54,7 @@ class PerfArpHeld {
   void clear() noexcept;
   int size() const noexcept { return size_; }
   PerfArpNote at(int ordinal) const noexcept;  // invalid ordinal = rest
-  PerfArpPool chord_pool(PerfArpChord chord) const noexcept;
+  PerfArpPool chord_pool(PerfArpChord chord, int reference_pitch = -1) const noexcept;
 
  private:
   struct PitchState { uint8_t owners = 0, peak = 0; };
@@ -84,6 +84,11 @@ class PerfArpCursor {
   uint64_t occurrence_ = 0;
   uint32_t seed_ = kDefaultSeed;
   uint32_t random_ = kDefaultSeed;
+  int active_ref_ = -1;
+  int next_centroid_ = -1;
+  int last_held_count_ = 0;
+  int8_t last_first_pitch_ = -1;
+  uint32_t last_held_hash_ = 0;
 };
 
 // Stable target at capture time. scene/run may be 0 for a stopped, edit-target audition.

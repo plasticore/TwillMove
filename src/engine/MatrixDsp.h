@@ -38,10 +38,11 @@ struct MatrixFrame {
   MatrixOsc osc[3]{};
   float src[MCount]{};
   float rate = 1, amount = 1, hz[3]{};
-  void controls(const Matrix& m, const std::array<float, 4>& axes) {
+  void controls(const Matrix& m, const std::array<float, 6>& axes) {
     src[MBend] = axes[0];
     src[MWheel] = std::max(0.f, axes[1]);
-    for (int j = 0; j < 2; j++) src[MMacro1 + j] = std::clamp(m.macro[j] + axes[2 + j], -1.f, 1.f);
+    for (int j = 0; j < kMatrixMacros; ++j)
+      src[MMacro1 + j] = std::clamp(m.macro[size_t(j)] + axes[size_t(2 + j)], -1.f, 1.f);
     rate = amount = 1;
     for (const auto& a : m.routes)
       if (!a.bypass) {

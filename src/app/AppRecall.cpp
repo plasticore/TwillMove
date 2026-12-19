@@ -27,8 +27,9 @@ const char* App::recall_blocker(int track, bool capture) const {
   const auto& t = project_.tracks[track];
   if (t.instrument != InstrumentType::Macro && t.instrument != InstrumentType::Sampler)
     return "Keep last: internal sounds only";
-  if (t.instrument == InstrumentType::Sampler && !is_kit(t) && t.sampler.mode != SamplerMode::Single)
-    return "Keep last: synth, single sample or kit";
+  if (t.instrument == InstrumentType::Sampler && !is_kit(t) &&
+      t.sampler.mode != SamplerMode::Single && t.sampler.mode != SamplerMode::Grain)
+    return "Keep last: synth, single/grain sample or kit";
   if (!capture && performance_.armed) return "Disarm first: L1+A, then L1+Start";
   if (!audio_ok_) return "Audio unavailable";
   return nullptr;

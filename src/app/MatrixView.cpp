@@ -9,12 +9,13 @@ namespace {
 using std::string;
 const char* tabs[] = {"MATRIX", "AMP", "ENV 1", "ENV 2", "LFO 1", "LFO 2", "LFO 3", "MACRO"};
 const char* sources[] = {"Add route", "Amp",       "Env 1",  "Env 2", "LFO 1", "LFO 2",   "LFO 3",
-                         "Velocity",  "Key track", "Random", "Wheel", "Bend",  "Macro 1", "Macro 2"};
+                         "Velocity",  "Key track", "Random", "Wheel", "Bend",  "Macro 1", "Macro 2",
+                         "Macro 3",   "Macro 4"};
+static_assert(std::size(sources) == MCount, "sources[] must match MCount");
 const char* waves[] = {"Sine", "Triangle", "Saw up", "Saw down", "Square", "Pulse", "Random", "Smooth rnd"};
 const char* modes[] = {"ADSR", "AD", "Loop"};
-const char* envLabels[] = {"Attack", "Decay", "Sustain", "Release", "Curve", "Mode", "Trigger", ""};
-const char* lfoLabels[] = {"Shape", "Rate", "Phase", "Delay", "Fade in", "Trigger", "Polarity", "Smooth"};
-const char* macroLabels[] = {"Macro 1", "Name 1", "Macro 2", "Name 2", "", "", "", ""};
+const char* envLabels[] = {"Attack", "Decay", "Sustain", "Release"};
+const char* lfoLabels[] = {"Shape", "Rate", "Trigger", "Fade in"};
 string number(float x, const char* fmt = "%.2f") {
   char b[40];
   std::snprintf(b, sizeof(b), fmt, double(x));
@@ -22,7 +23,7 @@ string number(float x, const char* fmt = "%.2f") {
 }
 string seconds(float x) { return x < 1 ? number(x * 1000, "%.0f ms") : number(x) + " s"; }
 string pct(float x) { return number(x * 100, "%+.0f%%"); }
-string destination(int id) {
+string destination(const Track& t, int id) {
   switch (id) {
     case MXMix:
       return "Main / Aux";
@@ -45,6 +46,9 @@ string destination(int id) {
     case kParamPitch:
       return "Pitch";
     default: {
+      if (t.instrument == InstrumentType::Macro &&
+          (id == kParamHarmonics || id == kParamTimbre || id == kParamMorph))
+        return synth_param_label(t.macro.engine, ParamId(id));
       auto info = param_info(ParamId(id));
       return info ? info->name : "?";
     }
@@ -58,10 +62,10 @@ std::vector<int> targets(const Track& t, int src) {
     v.insert(v.end(), {31, 32, 33, MXSpray, MXScatter, MXSpread});
   else if (t.sampler.mode == SamplerMode::Single)
     v.insert(v.end(), {20, 21, 22, 23});
-  if (src == MMacro1 || src == MMacro2) v.insert(v.end(), {MXRate, MXDepth});
+  if (src >= MMacro1 && src <= MMacro4) v.insert(v.end(), {MXRate, MXDepth});
   return v;
 }
-int matrix_rows(int page) { return page == 7 ? 4 : page < 4 ? 7 : 8; }
+int matrix_rows(int page) { return page == 0 ? 8 : 4; }
 MatrixEnv envelope(const Track& t, int page) {
   if (page > 1) return t.matrix.env[page - 2];
   auto& z = t.tone;
@@ -80,6 +84,7 @@ void InstrumentView::open_matrix() {
   matrix_track_ = app_.track();
   app_.engine().matrix_focus(matrix_track_);
   matrix_page_ = matrix_col_ = matrix_field_ = matrix_row_ = matrix_char_ = 0;
+  matrix_name_edit_ = false;
   app_.invalidate_all();
 }
 void InstrumentView::matrix_key(uint32_t key, bool fine) {
@@ -97,6 +102,10 @@ void InstrumentView::matrix_key(uint32_t key, bool fine) {
   auto time = [&](float& x) { x = std::clamp(x * std::pow(2.f, dir * (fine ? .025f : .25f)), .001f, 10.f); };
   app_.invalidate(app_.content_rect());
   if (key == kB) {
+    if (p == 7 && matrix_name_edit_) {
+      matrix_name_edit_ = false;
+      return;
+    }
     if (p || col)
       p = f = col = matrix_char_ = 0;
     else {
@@ -113,6 +122,7 @@ void InstrumentView::matrix_key(uint32_t key, bool fine) {
   if (key == kL) {
     p = (p + (fine ? 7 : 1)) % 8;
     f = col = matrix_char_ = 0;
+    matrix_name_edit_ = false;
     app_.invalidate_all();
     return;
   }
@@ -121,6 +131,7 @@ void InstrumentView::matrix_key(uint32_t key, bool fine) {
     int count = matrix_rows(p);
     row = (row + count + (key == kUp ? -1 : 1)) % count;
     matrix_char_ = col = 0;
+    matrix_name_edit_ = false;
     return;
   }
   if (!p) {
@@ -147,9 +158,16 @@ void InstrumentView::matrix_key(uint32_t key, bool fine) {
     auto e = envelope(t, p);
     if (key == kX)
       e = MatrixEnv{};
-    else if (key == kA)
-      return;
-    else
+    else if (key == kA) {
+      if (f == 0 && p == 1 && t.instrument == InstrumentType::Macro)
+        t.tone.amp_mode ^= 1;
+      else if (f == 2 && p > 1)
+        e.mode = (e.mode + 1) % 3;
+      else if (f == 3)
+        e.retrigger = !e.retrigger;
+      else
+        return;
+    } else
       switch (f) {
         case 0:
           time(e.attack);
@@ -163,22 +181,10 @@ void InstrumentView::matrix_key(uint32_t key, bool fine) {
         case 3:
           time(e.release);
           break;
-        case 4:
-          adjust(e.curve, -1, 1, .1f);
-          break;
-        case 5:
-          if (p == 1) {
-            if (t.instrument == InstrumentType::Macro) t.tone.amp_mode ^= 1;
-          } else
-            e.mode = (e.mode + dir + 3) % 3;
-          break;
-        case 6:
-          e.retrigger = !e.retrigger;
-          break;
       }
     if (p == 1) {
       auto& z = t.tone;
-      if (f != 5 || key == kX) z.amp_mode = 1;
+      if (!(key == kA && f == 0) || key == kX) z.amp_mode = 1;
       z.attack = env_value(e.attack);
       z.decay = env_value(e.decay);
       z.release = env_value(e.release);
@@ -192,10 +198,12 @@ void InstrumentView::matrix_key(uint32_t key, bool fine) {
     if (key == kX)
       l = MatrixLfo{};
     else if (key == kA) {
-      if (f == 1)
+      if (f == 0)
+        l.unipolar = !l.unipolar;
+      else if (f == 1)
         l.sync = l.sync ? 0 : 6;
-      else if (f == 7)
-        col = 1 - col;
+      else if (f == 2)
+        l.retrigger = !l.retrigger;
       else
         return;
     } else
@@ -210,36 +218,15 @@ void InstrumentView::matrix_key(uint32_t key, bool fine) {
             l.hz = std::clamp(l.hz * std::pow(2.f, dir * (fine ? .01f : .125f)), .05f, 20.f);
           break;
         case 2:
-          adjust(l.phase, 0, 1);
-          break;
-        case 3:
-          adjust(l.delay, 0, 10, .1f);
-          break;
-        case 4:
-          adjust(l.fade, 0, 10, .1f);
-          break;
-        case 5:
           l.retrigger = !l.retrigger;
           break;
-        case 6:
-          l.unipolar = !l.unipolar;
-          break;
-        case 7:
-          if (col)
-            adjust(l.width, .01f, .99f);
-          else
-            adjust(l.smooth, 0, 1);
+        case 3:
+          adjust(l.fade, 0, 10, .1f);
           break;
       }
   } else {
-    int j = f / 2;
-    if (f % 2 == 0) {
-      if (key == kX)
-        m.macro[j] = 0;
-      else
-        adjust(m.macro[j], -1, 1);
-    } else {
-      auto& name = m.names[j];
+    if (matrix_name_edit_) {
+      auto& name = m.names[f];
       const string chars = " ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-";
       if (key == kA) {
         matrix_char_ = (matrix_char_ + 1) % 14;
@@ -250,10 +237,21 @@ void InstrumentView::matrix_key(uint32_t key, bool fine) {
         matrix_char_ = int(name.size()) - 1;
       } else {
         if (int(name.size()) <= matrix_char_) name.resize(matrix_char_ + 1, ' ');
-        int at = int(chars.find(name[matrix_char_]));
+        const size_t pos = chars.find(name[matrix_char_]);
+        const int at = pos == string::npos ? 0 : int(pos);
         int n = int(chars.size());
         name[matrix_char_] = chars[(at + dir * (fine ? 5 : 1) + n) % n];
       }
+    } else {
+      if (key == kA) {
+        matrix_name_edit_ = true;
+        matrix_char_ = 0;
+        return;
+      }
+      if (key == kX)
+        m.macro[f] = 0.f;
+      else
+        adjust(m.macro[f], -1.f, 1.f);
     }
   }
   if (!(t == app_.project().tracks[i])) app_.history().change_track(i, t);
@@ -310,7 +308,7 @@ void InstrumentView::draw_matrix(Canvas& c) {
       label(2, row, "0" + std::to_string(j + 1), ink, true);
       label(9, row, sources[a.source], ink);
       if (a.source) {
-        label(32, row, destination(a.dest), ink);
+        label(32, row, destination(t, a.dest), ink);
         label(64, row,
               a.bypass       ? "BYPASS"
               : a.dest == 10 ? number(a.depth * 24, "%+.2f st")
@@ -329,12 +327,13 @@ void InstrumentView::draw_matrix(Canvas& c) {
       }
     }
   } else {
-    src = p <= 6 ? p : MMacro1 + f / 2;
+    src = p <= 6 ? p : MMacro1 + f;
     label(3, 1, tabs[p], th.text, true);
     label(36, 1,
-          p == 7   ? "A  next letter    X  erase"
-          : p >= 4 ? "A  rate: sync / Hz    smooth / width"
-                   : "R + arrows    fine adjustment",
+          p == 7   ? (matrix_name_edit_ ? "L/R char  A next  X del  B done" : "L/R value  A rename  X reset")
+          : p >= 4 ? "A  polarity / sync"
+          : p == 1 ? "A  ADSR/LPG (Attack)  Retrig (Rel)"
+                   : "A  mode (Sus)  retrig (Rel)",
           th.text_secondary, true);
     for (int j = 0; j < matrix_rows(p); j++) {
       string key, value;
@@ -342,42 +341,30 @@ void InstrumentView::draw_matrix(Canvas& c) {
         auto e = envelope(t, p);
         key = envLabels[j];
         string values[] = {
-            seconds(e.attack),
+            seconds(e.attack) + (p == 1 && t.instrument == InstrumentType::Macro && !t.tone.amp_mode ? " (LPG)" : ""),
             seconds(e.decay),
-            pct(e.sustain),
-            seconds(e.release),
-            pct(e.curve),
-            p == 1 && t.instrument == InstrumentType::Macro && !t.tone.amp_mode ? "LPG" : modes[e.mode],
-            e.retrigger ? "Restart" : "Legato"};
+            e.mode ? string(modes[e.mode]) : pct(e.sustain),
+            (e.mode == 1 ? string("--") : seconds(e.release)) + (e.retrigger ? "" : " (Leg)")};
         value = values[j];
-        if (e.mode && j == 2) value = "--";
-        if (e.mode == 1 && j == 3) value = "--";
       } else if (p <= 6) {
         auto& l = m.lfo[p - 4];
         key = lfoLabels[j];
-        string values[] = {waves[l.shape],
-                           l.sync ? string(matrix_sync[l.sync]) : number(l.hz, "%.3f Hz"),
-                           number(l.phase * 360, "%.0f deg"),
-                           seconds(l.delay),
-                           seconds(l.fade),
+        string values[] = {string(waves[l.shape]) + (l.unipolar ? " +" : " +-"),
+                           l.sync ? string(matrix_sync[l.sync]) : number(l.hz, "%.2f Hz"),
                            l.retrigger ? "Each note"
                            : l.sync    ? "Follow song"
                                        : "Free run",
-                           l.unipolar ? "Unipolar" : "Bipolar",
-                           pct(l.smooth)};
+                           seconds(l.fade)};
         value = values[j];
-        if (j == 7 && col) {
-          key = "Width";
-          value = pct(l.width);
-        }
       } else {
-        key = macroLabels[j];
-        value = j % 2 ? m.names[j / 2] : pct(m.macro[j / 2]);
-        if (j == f && j % 2) {
-          value.resize(14, ' ');
-          value.insert(matrix_char_ + 1, "]");
-          value.insert(matrix_char_, "[");
+        string disp = m.names[j];
+        if (matrix_name_edit_ && j == f) {
+          disp.resize(14, ' ');
+          disp.insert(matrix_char_ + 1, "]");
+          disp.insert(matrix_char_, "[");
         }
+        key = "M" + std::to_string(j + 1) + " " + disp;
+        value = pct(m.macro[j]);
       }
       if (j == f) c.fill({area.x, Y(j + 2), area.w * 55 / 100, h}, th.chip_active);
       auto ink = j == f ? th.chip_active_text : th.text;
@@ -387,7 +374,7 @@ void InstrumentView::draw_matrix(Canvas& c) {
     int y = 2;
     for (auto& r : m.routes)
       if (r.source == src) {
-        label(58, y, destination(r.dest), r.bypass ? th.text_secondary : th.text, true);
+        label(58, y, destination(t, r.dest), r.bypass ? th.text_secondary : th.text, true);
         label(85, y++, r.bypass ? "Off" : pct(r.depth), th.text, true);
       }
     if (y == 2) label(58, 2, "No routes", th.text_secondary);

@@ -457,6 +457,11 @@ void App::handle_performance(const InputState& state, uint64_t now) {
     invalidate(content_);
     return;
   }
+  if (in.raw() == (kL | kR) && in.pressed(kL | kR)) {
+    performance_.launch_press = {};
+    commit_performance_macros();
+    return;
+  }
   const Track& focus = project_.tracks[size_t(track)];
   const bool slicer = is_slicer(focus);
   const int slices = slicer ? sample_slice_count(focus) : 0;
@@ -586,7 +591,35 @@ void App::draw_performance(Canvas& c) {
   c.text(body, x, y + u(53), fit_text(body, layout + arp_hint + range, available).c_str(), th.text_secondary);
   const std::string axes = performance_axes_status();
   c.text(body, x, y + u(68), axes.c_str(), performance_.axes.touched ? th.note : th.text_secondary);
-  const int top = y + int(u(76)), gap = int(u(4));
+  const int gap = int(u(4));
+  const unsigned macro_mask = focus.matrix.mask() & ((1u << MMacro1) | (1u << MMacro2) | (1u << MMacro3) | (1u << MMacro4));
+  int top = y + int(u(76));
+  if (macro_mask) {
+    const Rect strip{x, y + int(u(74)), available, int(u(24))};
+    top = y + int(u(102));
+    for (int j = 0; j < 4; ++j) {
+      const Rect mcell{strip.x + j * strip.w / 4, strip.y,
+                       (j + 1) * strip.w / 4 - j * strip.w / 4 - gap, strip.h};
+      c.fill(mcell, th.chip);
+      if (macro_mask & (1u << (MMacro1 + j))) {
+        const float live_v = std::clamp(focus.matrix.macro[size_t(j)] + performance_.axes.sent[size_t(2 + j)], -1.f, 1.f);
+        const std::string mlabel = "M" + std::to_string(j + 1) + " " + focus.matrix.names[size_t(j)];
+        c.text(body, mcell.x + gap, body.baseline_in(mcell.y, mcell.h - std::max(3, int(u(4)))),
+               fit_text(body, mlabel, mcell.w - 2 * gap).c_str(), th.text);
+        const int bh = std::max(3, int(u(4)));
+        const Rect bar{mcell.x + gap, mcell.bottom() - bh - 2, std::max(2, mcell.w - 2 * gap), bh};
+        const int cx = bar.x + bar.w / 2;
+        const int fill_w = int(std::round(std::abs(live_v) * float(bar.w / 2)));
+        if (fill_w > 0)
+          c.fill({live_v >= 0 ? cx : cx - fill_w, bar.y, fill_w, bar.h}, Color::rgb(0x986AC6));
+        c.fill({cx, bar.y, 1, bar.h}, th.text);
+      } else {
+        const std::string mlabel = "M" + std::to_string(j + 1) + " --";
+        c.text(body, mcell.x + gap, body.baseline_in(mcell.y, mcell.h),
+               fit_text(body, mlabel, mcell.w - 2 * gap).c_str(), th.text_secondary);
+      }
+    }
+  }
   const int bottom = content_.bottom() - int(u(73));
   const int width = content_.w - 2 * margin, height = std::max(4, bottom - top);
   for (size_t i = 0; i < kPads.size(); ++i) {

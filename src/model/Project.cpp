@@ -10,7 +10,7 @@ namespace twill {
 
 namespace {
 const std::vector<ParamInfo> kMacroParams = {
-    {kParamEngine, "Engine", 0, 23, 8, true},
+    {kParamEngine, "Engine", 0, 25, 8, true},
     {kParamHarmonics, "Harmonics", 0, 1, 0.5f, false},
     {kParamTimbre, "Timbre", 0, 1, 0.5f, false},
     {kParamMorph, "Morph", 0, 1, 0.5f, false},
@@ -38,7 +38,7 @@ const std::vector<ParamInfo> kSamplerParams = {
     {kParamGrainDensity, "Density", 0, 1, 0.34f, false},
 };
 const std::vector<ParamInfo> kToneParams = {
-    {kParamFilterType, "Filter", 0, 4, 0, true},
+    {kParamFilterType, "Filter", 0, 5, 0, true},
     {kParamCutoff, "Cutoff", 0, 1, 1, false},
     {kParamResonance, "Resonance", 0, 1, 0, false},
     {kParamHpCutoff, "HP cutoff", 0, 1, 0, false},
@@ -87,6 +87,8 @@ constexpr std::array<ParamInfo, kPerformanceTargetCount - 1> kPerformanceParams{
     {kParamPerformancePitchBend, "Pitch bend", -1, 1, 0, false},
     {kParamPerformanceMacro1, "Macro 1", -1, 1, 0, false},
     {kParamPerformanceMacro2, "Macro 2", -1, 1, 0, false},
+    {kParamPerformanceMacro3, "Macro 3", -1, 1, 0, false},
+    {kParamPerformanceMacro4, "Macro 4", -1, 1, 0, false},
 }};
 const char* const kNoteNames[12] = {"C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"};
 }  // namespace
@@ -97,7 +99,7 @@ ParamId performance_param(PerformanceTarget target) {
 }
 
 PerformanceTarget performance_target(ParamId id) {
-  if (id < kParamPerformanceModWheel || id > kParamPerformanceMacro2) return PerformanceTarget::Off;
+  if (id < kParamPerformanceModWheel || id > kParamPerformanceMacro4) return PerformanceTarget::Off;
   for (size_t i = 0; i < kPerformanceParams.size(); ++i)
     if (kPerformanceParams[i].id == id) return PerformanceTarget(i + 1);
   return PerformanceTarget::Off;
@@ -109,8 +111,10 @@ const char* performance_target_name(PerformanceTarget target) {
 }
 
 bool performance_supported(InstrumentType instrument, PerformanceTarget target) {
-  return performance_param(target) != kParamNone &&
-         (instrument == InstrumentType::Macro || instrument == InstrumentType::Sampler || instrument == InstrumentType::MidiOut);
+  if (performance_param(target) == kParamNone) return false;
+  if (target == PerformanceTarget::Macro3 || target == PerformanceTarget::Macro4)
+    return instrument == InstrumentType::Macro || instrument == InstrumentType::Sampler;
+  return instrument == InstrumentType::Macro || instrument == InstrumentType::Sampler || instrument == InstrumentType::MidiOut;
 }
 
 ParamId performance_macro_param(InstrumentType instrument, PerformanceTarget target) {
@@ -302,6 +306,7 @@ std::string format_param(ParamId id, float v) {
     case kParamPerformanceModWheel:
       std::snprintf(b, sizeof b, "%.0f%%", std::max(0.0f, performance_value(v)) * 100); return b;
     case kParamPerformancePitchBend: case kParamPerformanceMacro1: case kParamPerformanceMacro2:
+    case kParamPerformanceMacro3: case kParamPerformanceMacro4:
       std::snprintf(b, sizeof b, "%+.0f%%", performance_value(v) * 100); return b;
     case kParamCompThreshold:
       if (v <= 0) return "Off";
@@ -322,7 +327,7 @@ std::string format_param(ParamId id, float v) {
     case kParamReverse: case kParamLimiter: return v > 0.5f ? "On" : "Off";
     case kParamReverbLofi: return v > 0.5f ? "Lo-fi" : "Clean";
     case kParamFilterType:
-      return v < 0.5f ? "Off" : v < 1.5f ? "Low-pass" : v < 2.5f ? "Band-pass" : v < 3.5f ? "High-pass" : "Low + high-pass";
+      return v < 0.5f ? "Off" : v < 1.5f ? "Low-pass" : v < 2.5f ? "Band-pass" : v < 3.5f ? "High-pass" : v < 4.5f ? "Low + high-pass" : "Low-pass 24";
     case kParamAmpMode: return v < 0.5f ? "Low-pass gate" : "ADSR";
     case kParamRootNote: {
       int n = int(v + 0.5f);
@@ -352,7 +357,9 @@ bool SamplerSettings::operator==(const SamplerSettings& o) const {
   if (mode != o.mode || sample != o.sample || root != o.root || fine != o.fine || start != o.start ||
       end != o.end || loop != o.loop || loop_start != o.loop_start || loop_end != o.loop_end ||
       reverse != o.reverse || slices != o.slices || slice_transients != o.slice_transients || preset != o.preset ||
-      grain_position != o.grain_position || grain_size != o.grain_size || grain_density != o.grain_density)
+      grain_position != o.grain_position || grain_size != o.grain_size || grain_density != o.grain_density ||
+      fit_bars != o.fit_bars || grain_spray != o.grain_spray || grain_scatter != o.grain_scatter ||
+      grain_spread != o.grain_spread)
     return false;
   for (int i = 0; i < kKitSlots; ++i)
     if (!(kit[i] == o.kit[i])) return false;
@@ -571,6 +578,10 @@ Steps steps_of(const Track& t, ParamId id) {
   if (t.instrument != InstrumentType::Macro) return {};
   if (id == kParamHarmonics && (t.macro.engine == 7 || t.macro.engine == 14)) return {kChordNames, kNumChords, 1.02f};
   if (id == kParamTimbre && t.macro.engine == 7) return {kArpPatternNames, kNumArpPatterns, 1};
+  if (id == kParamHarmonics && t.macro.engine == 25) {
+    static const char* const kFm4Algos[4] = {"Stack", "Dual 2+2", "Branch", "Parallel"};
+    return {kFm4Algos, 4, 1.f};
+  }
   return {};
 }
 
@@ -603,11 +614,97 @@ float step_track_param(const Track& t, ParamId id, float v, int step, bool coars
   return std::max(info->min, std::min(info->max, v));
 }
 
+const char* synth_category_name(SynthCategory c) {
+  switch (c) {
+    case SynthCategory::Analog: return "Analog";
+    case SynthCategory::FmHarmonic: return "FM & Harm";
+    case SynthCategory::KeysChord: return "Keys & Chord";
+    case SynthCategory::PhysVocal: return "Phys & Vocal";
+    case SynthCategory::DrumsNoise: return "Drums & Noise";
+  }
+  return "Analog";
+}
+
+SynthCategory synth_engine_category(int engine) {
+  switch (engine) {
+    case 0: case 1: case 8: case 9: case 16: case 24: return SynthCategory::Analog;
+    case 2: case 3: case 4: case 5: case 10: case 12: case 25: return SynthCategory::FmHarmonic;
+    case 6: case 7: case 13: case 14: return SynthCategory::KeysChord;
+    case 11: case 15: case 19: case 20: return SynthCategory::PhysVocal;
+    case 17: case 18: case 21: case 22: case 23: return SynthCategory::DrumsNoise;
+    default: return SynthCategory::Analog;
+  }
+}
+
+const std::vector<int>& synth_category_engines(SynthCategory c) {
+  static const std::vector<int> kAnalog = {24, 8, 0, 9, 1, 16};
+  static const std::vector<int> kFm = {25, 10, 2, 3, 4, 12, 5};
+  static const std::vector<int> kKeys = {13, 14, 6, 7};
+  static const std::vector<int> kPhys = {19, 20, 11, 15};
+  static const std::vector<int> kDrums = {21, 22, 23, 17, 18};
+  switch (c) {
+    case SynthCategory::Analog: return kAnalog;
+    case SynthCategory::FmHarmonic: return kFm;
+    case SynthCategory::KeysChord: return kKeys;
+    case SynthCategory::PhysVocal: return kPhys;
+    case SynthCategory::DrumsNoise: return kDrums;
+  }
+  return kAnalog;
+}
+
+const char* synth_param_label(int engine, ParamId id) {
+  struct Labels { const char* h; const char* t; const char* m; };
+  // Concise, musical labels matching each of the 26 models (index 0-25).
+  static constexpr Labels kLabels[26] = {
+      {"Cutoff", "Resonance", "Wave"},          // 0: Analog + filter
+      {"Distortion", "Modulation", "Shape"},    // 1: Phase distortion
+      {"Patch", "Mod depth", "Env / Decay"},    // 2: 6-op FM bank 1
+      {"Patch", "Mod depth", "Env / Decay"},    // 3: 6-op FM bank 2
+      {"Patch", "Mod depth", "Env / Decay"},    // 4: 6-op FM bank 3
+      {"Terrain", "Path X", "Path Y"},          // 5: Wave terrain
+      {"Chord / Reg", "Register", "Ensemble"},  // 6: String machine
+      {"Chord", "Arp pattern", "Pulse width"},  // 7: Chiptune Arp
+      {"Detune", "Pulse / Saw", "Wave"},        // 8: Virtual analog
+      {"Wave", "Fold", "Asymmetry"},            // 9: Waveshaper
+      {"Ratio", "Index", "Feedback"},           // 10: Two-op FM
+      {"Ratio", "Formant", "Shape"},            // 11: Formant
+      {"Partials", "Brightness", "Tilt"},       // 12: Additive
+      {"Bank", "Wave X", "Wave Y"},             // 13: Wavetable
+      {"Chord", "Inversion", "Wave"},           // 14: Chords
+      {"Formant", "Bank", "Word"},              // 15: Speech
+      {"Spread", "Density", "Detune"},          // 16: Swarm
+      {"Filter type", "Frequency", "Resonance"},// 17: Filtered noise
+      {"Frequency", "Density", "Filter"},       // 18: Particles
+      {"Inharmonic", "Bright", "Decay"},        // 19: Plucked string
+      {"Structure", "Bright", "Damping"},       // 20: Modal resonator
+      {"Attack", "Tone", "Decay"},              // 21: Bass drum
+      {"Snappy", "Tone", "Decay"},              // 22: Snare drum
+      {"Metallic", "Filter", "Decay"},          // 23: Hi-hat
+      {"Detune", "Sub / Mix", "Spread"},        // 24: Hyper saw
+      {"Algorithm", "Mod index", "Ratio / FB"}, // 25: 4-op FM
+  };
+  if (engine >= 0 && engine < 26) {
+    if (id == kParamHarmonics) return kLabels[engine].h;
+    if (id == kParamTimbre) return kLabels[engine].t;
+    if (id == kParamMorph) return kLabels[engine].m;
+  }
+  const ParamInfo* info = param_info(id);
+  return info ? info->name : "?";
+}
+
 std::string param_name(const Track& t, ParamId id) {
   if (id == kParamMidiCcA || id == kParamMidiCcB) return "CC " + std::to_string(t.midi_cc[id - kParamMidiCcA]);
+  if (id >= kParamPerformanceMacro1 && id <= kParamPerformanceMacro4) {
+    const int idx = int(id) - int(kParamPerformanceMacro1);
+    if (t.matrix.mask() & (1u << (MMacro1 + idx)))
+      return std::string(performance_target_name(performance_target(id))) + ": " + t.matrix.names[size_t(idx)];
+  }
   const auto target = performance_target(id);
   if (const ParamId destination = performance_macro_param(t.instrument, target); destination != kParamNone)
     return std::string(performance_target_name(target)) + ": " + param_name(t, destination);
+  if (t.instrument == InstrumentType::Macro &&
+      (id == kParamHarmonics || id == kParamTimbre || id == kParamMorph))
+    return synth_param_label(t.macro.engine, id);
   const ParamInfo* info = param_info(id);
   return info ? info->name : "?";
 }
@@ -870,7 +967,7 @@ bool valid_actions(const std::vector<PerformanceAction>& actions) {
   if (actions.size() > kMaxActions) return false;
   Tick previous = 0;
   for (const auto& a : actions) {
-    if (a.start < previous || a.end <= a.start || a.end > kMaxActionTick || a.filter > PerformanceFilter::LowPass ||
+    if (a.start < previous || a.end <= a.start || a.end > kMaxActionTick || a.filter > PerformanceFilter::Wash ||
         (a.muted_groups & ~3u) || (!a.muted_groups && a.filter == PerformanceFilter::Off)) return false;
     previous = a.end;
   }

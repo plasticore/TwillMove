@@ -415,11 +415,20 @@ void ArrangementView::open_actions() {
   fields.push_back({"Original", [draft, stamp] { return stamp(draft->original.start) + "-" + stamp(draft->original.end); }, nullptr});
   fields.push_back({"Filter", [draft] {
       const auto& a = draft->value;
-      return std::string(a.filter == PerformanceFilter::Off ? "Off" :
-          a.filter == PerformanceFilter::HighPass ? "HP" : "LP") + (a.releasing ? " slow" : "");
+      const char* name = "Off";
+      switch (a.filter) {
+        case PerformanceFilter::HighPass: name = "HP"; break;
+        case PerformanceFilter::LowPass: name = "LP"; break;
+        case PerformanceFilter::Stutter: name = "ST"; break;
+        case PerformanceFilter::TapeStop: name = "TS"; break;
+        case PerformanceFilter::HalfTime: name = "HT"; break;
+        case PerformanceFilter::Wash: name = "WS"; break;
+        default: break;
+      }
+      return std::string(name) + (a.releasing ? " slow" : "");
     }, [draft](int d, bool) {
       auto& a = draft->value;
-      a.filter = PerformanceFilter((int(a.filter) + d + 3) % 3);
+      a.filter = PerformanceFilter((int(a.filter) + d + 7) % 7);
       a.releasing = false;
       draft->deleting = false;
     }});

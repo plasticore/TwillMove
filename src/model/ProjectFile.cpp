@@ -18,6 +18,11 @@ bool has_bus_comp(const Project& p) {
   return uses_bus_comp(p.master_insert) ||
          std::any_of(p.group_inserts.begin(), p.group_inserts.end(), uses_bus_comp);
 }
+bool has_creative_fx(const Project& p) {
+  return uses_creative_fx(p.master_insert) ||
+         std::any_of(p.group_inserts.begin(), p.group_inserts.end(), uses_creative_fx) ||
+         std::any_of(p.tracks.begin(), p.tracks.end(), [](const Track& t) { return uses_creative_fx(t.insert_fx); });
+}
 constexpr size_t route_payload_size(int tracks, bool inserts, bool bus_comp) {
   return size_t(4 + kMixGroupCount * 9 + tracks) +
          (inserts ? kInsertFxFileBytes * size_t(tracks + kMixGroupCount + 1) : 0) +
@@ -135,13 +140,43 @@ bool grain_clip_data(const Project& p) {
   return false;
 }
 
+bool has_kit_fx(const Track& t) {
+  for (const KitSlot& k : t.sampler.kit) {
+    if (k.filter != 0.f || k.drive != 0.f || k.start != 0.f) return true;
+  }
+  return false;
+}
+
+bool valid_kit_fx(const Track& t) {
+  auto in_range = [](float v, float lo, float hi) { return std::isfinite(v) && v >= lo && v <= hi; };
+  for (const KitSlot& k : t.sampler.kit) {
+    if (!in_range(k.filter, -1.f, 1.f) || !in_range(k.drive, 0.f, 1.f) || !in_range(k.start, 0.f, 0.9f))
+      return false;
+  }
+  return true;
+}
+
+bool has_sampler_fx(const Track& t) {
+  const auto& sm = t.sampler;
+  return sm.fit_bars != 0 || sm.grain_spray != 0.f || sm.grain_scatter != 0.f || sm.grain_spread != 0.f;
+}
+
+bool valid_sampler_fx(const Track& t) {
+  auto in_range = [](float v, float lo, float hi) { return std::isfinite(v) && v >= lo && v <= hi; };
+  const auto& sm = t.sampler;
+  return sm.fit_bars <= 4 && in_range(sm.grain_spray, 0.f, 1.f) && in_range(sm.grain_scatter, 0.f, 1.f) &&
+         in_range(sm.grain_spread, 0.f, 1.f);
+}
+
 bool valid_matrix(const Matrix& m) {
   auto range = [](float v, float lo, float hi) { return v >= lo && v <= hi; };
   if (!range(m.amp_curve, -1, 1)) return false;
-  for (int i = 0; i < 2; i++) {
+  for (int i = 0; i < kMatrixMacros; i++) {
     if (m.names[i].empty() || m.names[i].size() > 14 || !range(m.macro[i], -1, 1)) return false;
     for (unsigned char ch : m.names[i])
       if (ch < 32 || ch > 126) return false;
+  }
+  for (int i = 0; i < 2; i++) {
     const auto& e = m.env[i];
     if (e.mode > 2 || !range(e.attack, .001f, 10) || !range(e.decay, .001f, 10) || !range(e.sustain, 0, 1) ||
         !range(e.release, .001f, 10) || !range(e.curve, -1, 1))
@@ -157,12 +192,12 @@ bool valid_matrix(const Matrix& m) {
     if (!((d >= 2 && d <= 6) || d == 10 || (d >= 20 && d <= 24) || (d >= 31 && d <= 33) || (d >= 41 && d <= 43) ||
           d == 49 || d == 100 || d == 101 || (d >= MXMix && d <= MXDepth)))
       return false;
-    if ((d == MXRate || d == MXDepth) && r.source != MMacro1 && r.source != MMacro2) return false;
+    if ((d == MXRate || d == MXDepth) && (r.source < MMacro1 || r.source > MMacro4)) return false;
   }
   return true;
 }
 
-void write_matrix(Writer& w, const Matrix& m) {
+void write_matrix(Writer& w, const Matrix& m, uint16_t version) {
   w.f32(m.amp_curve);
   w.u8(m.amp_restart);
   for (int i = 0; i < 2; i++) {
@@ -186,9 +221,15 @@ void write_matrix(Writer& w, const Matrix& m) {
     w.f32(a.depth);
     w.u8(a.bypass);
   }
+  if (version >= 2) {
+    for (int i = 2; i < kMatrixMacros; ++i) {
+      w.str(m.names[i]);
+      w.f32(m.macro[i]);
+    }
+  }
 }
 
-bool read_matrix(Reader& r, Matrix& m) {
+bool read_matrix(Reader& r, Matrix& m, uint16_t version) {
   bool valid = true;
   auto flag = [&]() {
     auto n = r.u8();
@@ -217,6 +258,17 @@ bool read_matrix(Reader& r, Matrix& m) {
     a.dest = r.u16();
     a.depth = r.f32();
     a.bypass = flag();
+  }
+  if (version >= 2) {
+    for (int i = 2; i < kMatrixMacros; ++i) {
+      m.names[i] = r.str(14);
+      m.macro[i] = r.f32();
+    }
+  } else {
+    m.names[2] = "Macro 3";
+    m.names[3] = "Macro 4";
+    m.macro[2] = 0.f;
+    m.macro[3] = 0.f;
   }
   return valid && r.ok() && r.at_end() && valid_matrix(m);
 }
@@ -392,9 +444,36 @@ std::vector<uint8_t> save_project(const Project& p, const SessionFileLayout* ses
     if (m == Matrix{}) continue;
     if (i >= kMaxTracks || !valid_matrix(m)) return {};
     c = w.begin_chunk("MMTX");
+    const uint16_t mv = m.uses_extended_macros() ? 2 : 1;
+    w.u16(mv);
+    w.u16(uint16_t(i));
+    write_matrix(w, m, mv);
+    w.end_chunk(c);
+  }
+  for (size_t i = 0; i < p.tracks.size(); ++i) {
+    if (!has_kit_fx(p.tracks[i])) continue;
+    if (i >= kMaxTracks || !valid_kit_fx(p.tracks[i])) return {};
+    c = w.begin_chunk("KTFX");
     w.u16(1);
     w.u16(uint16_t(i));
-    write_matrix(w, m);
+    for (const KitSlot& k : p.tracks[i].sampler.kit) {
+      w.f32(k.filter);
+      w.f32(k.drive);
+      w.f32(k.start);
+    }
+    w.end_chunk(c);
+  }
+  for (size_t i = 0; i < p.tracks.size(); ++i) {
+    if (!has_sampler_fx(p.tracks[i])) continue;
+    if (i >= kMaxTracks || !valid_sampler_fx(p.tracks[i])) return {};
+    const auto& sm = p.tracks[i].sampler;
+    c = w.begin_chunk("SMFX");
+    w.u16(1);
+    w.u16(uint16_t(i));
+    w.u8(sm.fit_bars);
+    w.f32(sm.grain_spray);
+    w.f32(sm.grain_scatter);
+    w.f32(sm.grain_spread);
     w.end_chunk(c);
   }
   for (const Clip& cl : p.clips) {
@@ -511,6 +590,19 @@ std::vector<uint8_t> save_project(const Project& p, const SessionFileLayout* ses
     }
     w.end_chunk(c);
   }
+  if (has_creative_fx(p)) {
+    c = w.begin_chunk("IFX2");
+    w.u16(1);
+    w.u16(uint16_t(p.tracks.size()));
+    auto write_fx2 = [&](const InsertFxSettings& fx) {
+      w.u8(fx.fx_mode);
+      for (float v : {fx.fx_a, fx.fx_b, fx.fx_c, fx.fx_mix}) w.f32(v);
+    };
+    for (const Track& t : p.tracks) write_fx2(t.insert_fx);
+    for (const InsertFxSettings& fx : p.group_inserts) write_fx2(fx);
+    write_fx2(p.master_insert);
+    w.end_chunk(c);
+  }
   if (!p.actions.empty()) {
     c = w.begin_chunk("ACTN");
     w.u16(1);
@@ -599,6 +691,8 @@ bool load_project(const uint8_t* data, size_t size, Project& out, std::string& e
   bool have_song = false;
   int action_features = -1;
   bool matrix_seen[kMaxTracks]{};
+  bool ktfx_seen[kMaxTracks] = {};
+  bool smfx_seen[kMaxTracks] = {};
   bool have_grain_tail = false;
   int grain_features = -1;
   int fill_tracks = -1;
@@ -606,6 +700,15 @@ bool load_project(const uint8_t* data, size_t size, Project& out, std::string& e
   std::array<uint8_t, kMaxTracks> routes{};
   std::array<InsertFxSettings, kMaxTracks> track_inserts{};
   bool routing_with_inserts = false, routing_with_bus_comp = false;
+  bool ifx2_seen = false;
+  int ifx2_tracks = -1;
+  struct CreativeFxPayload {
+    uint8_t fx_mode = 0;
+    float fx_a = 0.5f, fx_b = 0.5f, fx_c = 0.f, fx_mix = 1.f;
+  };
+  std::array<CreativeFxPayload, kMaxTracks> track_ifx2{};
+  std::array<CreativeFxPayload, kMixGroupCount> group_ifx2{};
+  CreativeFxPayload master_ifx2{};
   uint16_t proj_version = 0;
 #if TWILL_PLUGINS
   std::vector<std::pair<size_t, PluginSettings>> plugs;  // PLUG chunks, put on their tracks at the end
@@ -742,6 +845,31 @@ bool load_project(const uint8_t* data, size_t size, Project& out, std::string& e
           read_bus(p.master_insert);
         }
       }
+    } else if (std::memcmp(tag, "IFX2", 4) == 0) {
+      const auto version = r.u16();
+      const auto tracks = r.u16();
+      if (!r.ok() || version != 1 || ifx2_seen || tracks > kMaxTracks) {
+        error = "invalid or unsupported IFX2 chunk";
+        return false;
+      }
+      const size_t expected = 4u + size_t(tracks + kMixGroupCount + 1) * 17u;
+      if (len != expected) {
+        error = "invalid IFX2 chunk length";
+        return false;
+      }
+      auto read_fx2 = [&r](CreativeFxPayload& fx) {
+        fx.fx_mode = r.u8();
+        for (float* v : {&fx.fx_a, &fx.fx_b, &fx.fx_c, &fx.fx_mix}) *v = r.f32();
+      };
+      for (int i = 0; i < tracks; ++i) read_fx2(track_ifx2[size_t(i)]);
+      for (int g = 0; g < kMixGroupCount; ++g) read_fx2(group_ifx2[size_t(g)]);
+      read_fx2(master_ifx2);
+      if (!r.ok() || !r.at_end()) {
+        error = "invalid IFX2 chunk payload";
+        return false;
+      }
+      ifx2_seen = true;
+      ifx2_tracks = tracks;
     } else if (std::memcmp(tag, "TRAK", 4) == 0) {
       if (format != kProjectFormatLegacy && p.tracks.size() >= size_t(kMaxTracks)) {
         error = "too many tracks in routed project";
@@ -767,7 +895,7 @@ bool load_project(const uint8_t* data, size_t size, Project& out, std::string& e
       for (float* v : {&m.harmonics, &m.timbre, &m.morph, &m.decay, &m.lpg_colour, &m.fm_amount,
                        &m.timbre_amount, &m.morph_amount})
         *v = r.f32();
-      m.output = MacroOutput(r.u8());
+      m.output = MacroOutput(std::min<uint8_t>(r.u8(), 4));
       uint32_t n = r.u32();
       for (uint32_t i = 0; i < n && r.ok(); ++i) {
         Placement pl;
@@ -801,7 +929,7 @@ bool load_project(const uint8_t* data, size_t size, Project& out, std::string& e
           if (i < kKitSlots) sm.kit[i] = k;
         }
         ToneSettings& tn = t.tone;
-        tn.filter = FilterType(std::min<uint8_t>(r.u8(), 4));
+        tn.filter = FilterType(std::min<uint8_t>(r.u8(), 5));
         for (float* v : {&tn.cutoff, &tn.resonance, &tn.drive, &tn.attack, &tn.decay, &tn.sustain, &tn.release})
           *v = r.f32();
         tn.amp_mode = r.u8() ? 1 : 0;
@@ -865,12 +993,44 @@ bool load_project(const uint8_t* data, size_t size, Project& out, std::string& e
       if (r.ok() && p.tracks.size() < size_t(kMaxTracks)) p.tracks.push_back(std::move(t));
     } else if (std::memcmp(tag, "MMTX", 4) == 0) {
       auto version = r.u16(), index = r.u16();
-      if (version != 1 || index >= p.tracks.size() || index >= kMaxTracks || matrix_seen[index] ||
-          !read_matrix(r, p.tracks[index].matrix)) {
+      if ((version != 1 && version != 2) || index >= p.tracks.size() || index >= kMaxTracks || matrix_seen[index] ||
+          !read_matrix(r, p.tracks[index].matrix, version)) {
         error = "Invalid modulation matrix";
         return false;
       }
       matrix_seen[index] = true;
+    } else if (std::memcmp(tag, "KTFX", 4) == 0) {
+      auto version = r.u16(), index = r.u16();
+      if (version != 1 || index >= p.tracks.size() || index >= kMaxTracks || ktfx_seen[index]) {
+        error = "Invalid kit slot FX";
+        return false;
+      }
+      for (KitSlot& k : p.tracks[index].sampler.kit) {
+        k.filter = r.f32();
+        k.drive = r.f32();
+        k.start = r.f32();
+      }
+      if (!r.ok() || !r.at_end() || !valid_kit_fx(p.tracks[index])) {
+        error = "Invalid kit slot FX";
+        return false;
+      }
+      ktfx_seen[index] = true;
+    } else if (std::memcmp(tag, "SMFX", 4) == 0) {
+      auto version = r.u16(), index = r.u16();
+      if (version != 1 || index >= p.tracks.size() || index >= kMaxTracks || smfx_seen[index]) {
+        error = "Invalid sampler FX";
+        return false;
+      }
+      auto& sm = p.tracks[index].sampler;
+      sm.fit_bars = r.u8();
+      sm.grain_spray = r.f32();
+      sm.grain_scatter = r.f32();
+      sm.grain_spread = r.f32();
+      if (!r.ok() || !r.at_end() || !valid_sampler_fx(p.tracks[index])) {
+        error = "Invalid sampler FX";
+        return false;
+      }
+      smfx_seen[index] = true;
     } else if (std::memcmp(tag, "CLIP", 4) == 0 || (session && std::memcmp(tag, "SCLP", 4) == 0)) {
       Clip cl;
       cl.session_only = std::memcmp(tag, "SCLP", 4) == 0;
@@ -1034,6 +1194,10 @@ bool load_project(const uint8_t* data, size_t size, Project& out, std::string& e
     error = "missing Arrangement actions or required project features";
     return false;
   }
+  if (ifx2_seen && route_tracks < 0) {
+    error = "IFX2 chunk requires ROUT chunk";
+    return false;
+  }
   if (format == kProjectFormatRouting || route_tracks >= 0) {
     if (route_tracks != int(p.tracks.size())) {
       error = "missing mix routing layout or track count mismatch";
@@ -1042,6 +1206,22 @@ bool load_project(const uint8_t* data, size_t size, Project& out, std::string& e
     for (size_t i = 0; i < p.tracks.size(); ++i) {
       p.tracks[i].mix_group = routes[i];
       p.tracks[i].insert_fx = track_inserts[i];
+    }
+    if (ifx2_seen) {
+      if (ifx2_tracks != int(p.tracks.size())) {
+        error = "IFX2 track count mismatch";
+        return false;
+      }
+      auto apply_fx2 = [](InsertFxSettings& dst, const CreativeFxPayload& src) {
+        dst.fx_mode = src.fx_mode;
+        dst.fx_a = src.fx_a;
+        dst.fx_b = src.fx_b;
+        dst.fx_c = src.fx_c;
+        dst.fx_mix = src.fx_mix;
+      };
+      for (size_t i = 0; i < p.tracks.size(); ++i) apply_fx2(p.tracks[i].insert_fx, track_ifx2[i]);
+      for (size_t g = 0; g < p.group_inserts.size(); ++g) apply_fx2(p.group_inserts[g], group_ifx2[g]);
+      apply_fx2(p.master_insert, master_ifx2);
     }
     if (!valid_mix_routing(p) || !valid_insert_fx(p)) {
       error = "invalid track mixer routing or insert destination";

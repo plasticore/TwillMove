@@ -1528,19 +1528,17 @@ Project factory_template(int tracks, std::string name) {
   Project p;
   p.name = std::move(name);
   p.loop = false;
-  // Track 1 is the factory drum kit; the rest are macro oscillators set up for parts, and named for
-  // them: virtual analog (bass), wavetable (chords), formant (lead), plucked string, string machine
-  // (pad), two-op FM (keys), analog + filter.
-  p.tracks.push_back(factory_kit_track());
-  const int engines[7] = {8, 13, 11, 19, 6, 10, 0};
-  const int voices[7] = {1, 3, 1, 3, 3, 3, 1};
-  for (int i = 0; i < 7 && i + 1 < tracks; ++i) {
-    Track t;
-    t.name = kQuickVoices[i + 1];
-    t.colour = uint32_t(i + 1);
-    t.macro.engine = engines[i];
-    t.voices = voices[i];
-    p.tracks.push_back(t);
+  p.mix.master = .88f;
+  p.mix.reverb_size = .56f;
+  p.mix.reverb_tone = .56f;
+  p.mix.delay_time = .625f;
+  p.mix.delay_feedback = .26f;
+  // Start every new project with mix-ready, Macro-wired musical voices rather than bare defaults.
+  for (int i = 0; i < kFactoryRoleCount && i < tracks; ++i) {
+    Track t = factory_voice_track(0, i);
+    t.name = kQuickVoices[i];
+    t.colour = uint32_t(i);
+    p.tracks.push_back(std::move(t));
   }
   return p;
 }
@@ -1656,8 +1654,8 @@ std::vector<float> App::render_offline_frames(const Project& song, bool master, 
       offline[t.plugin.slot] = std::move(inst);
     }
 #endif
-  Engine e(std::max(16, p_.max_voices()));
-  e.set_master_bypass(!master);
+  auto e = std::make_unique<Engine>(std::max(16, p_.max_voices()));
+  e->set_master_bypass(!master);
   auto snapshot = build_snapshot(p, p_.max_tracks(), 1, [this](const std::string& path) { return load_sample(path).get(); },
                                  [this](const std::string& path) { return load_multisample(path); }
 #if TWILL_PLUGINS
@@ -1669,14 +1667,14 @@ std::vector<float> App::render_offline_frames(const Project& song, bool master, 
                                  );
   if (bounce_source >= 0)
     if (const char* why = bounce_render_problem(*snapshot, bounce_source)) { message(why, 4); return {}; }
-  if (!e.submit(std::move(snapshot))) {
+  if (!e->submit(std::move(snapshot))) {
     message("Render rejected: mix snapshot not accepted");
     return {};
   }
-  e.locate(0);
-  e.play();
+  e->locate(0);
+  e->play();
   std::vector<float> out(size_t(frames) * 2);
-  for (int pos = 0; pos < frames; pos += 256) e.render(&out[size_t(pos) * 2], std::min(256, frames - pos));
+  for (int pos = 0; pos < frames; pos += 256) e->render(&out[size_t(pos) * 2], std::min(256, frames - pos));
   return out;
 }
 
@@ -2259,21 +2257,27 @@ void App::set_dark_mode(bool on) {
 
 // --- Sounds ---------------------------------------------------------------------------------
 
-// The Engine row's list: the synth engines, then the sampler's four modes as engines of their own
-// (one set of sampler settings underneath, so stepping between them keeps the sample and the pads),
-// then MIDI out and, where the platform hosts any, Plugin.
+// The Engine row's list: the 24 Plaits engines (0..23), then the sampler's 5 modes (24..28),
+// then MIDI out (29), then the 2 native synth engines (30..31: Hyper saw, 4-op FM), and where the
+// platform hosts any, Plugin (32). Keeping the native synths after MIDI out preserves the existing
+// 21 -> 22 -> 23 -> Sampler (24) -> Slicer (25) -> Drum kit (26) stepping order.
 namespace {
-constexpr int kFirstSampler = PlaitsVoice::kNumEngines;
+constexpr int kPlaitsCount = 24;
+constexpr int kFirstSampler = kPlaitsCount;
 constexpr int kMidiOutSound = kFirstSampler + 5;
+constexpr int kFirstNativeSynth = kMidiOutSound + 1;
+constexpr int kNativeSynthCount = PlaitsVoice::kNumEngines - kPlaitsCount;
+constexpr int kPluginSound = kFirstNativeSynth + kNativeSynthCount;
 }  // namespace
 
 int App::sound_index(const Track& t) {
   switch (t.instrument) {
-    case InstrumentType::Macro: return t.macro.engine;
+    case InstrumentType::Macro:
+      return t.macro.engine < kPlaitsCount ? t.macro.engine : kFirstNativeSynth + (t.macro.engine - kPlaitsCount);
     case InstrumentType::Sampler: return kFirstSampler + std::min(4, int(t.sampler.mode));
     case InstrumentType::MidiOut: return kMidiOutSound;
 #if TWILL_PLUGINS
-    case InstrumentType::Plugin: return kMidiOutSound + 1;
+    case InstrumentType::Plugin: return kPluginSound;
 #endif
   }
   return 0;
@@ -2299,18 +2303,29 @@ const char* App::sound_name(const Track& t) {
   return "?";
 }
 
-void App::step_sound(int track, int step) {
-  if (track < 0 || track >= int(project_.tracks.size())) return;
-  Track t = project_.tracks[size_t(track)];
-  int i = (sound_index(t) + step + kNumSounds) % kNumSounds;
+const char* App::sound_category_name(const Track& t) {
+  switch (t.instrument) {
+    case InstrumentType::Macro: return synth_category_name(synth_engine_category(t.macro.engine));
+    case InstrumentType::Sampler: return "Sampler";
+    case InstrumentType::MidiOut: return "External";
 #if TWILL_PLUGINS
-  // Plugin only where the platform hosts any: passed over otherwise.
-  if (i == kMidiOutSound + 1 && !p_.plugins()) i = (i + (step < 0 ? -1 : 1) + kNumSounds) % kNumSounds;
+    case InstrumentType::Plugin: return "External";
 #endif
-  if (i < kFirstSampler) {
+  }
+  return "Analog";
+}
+
+void App::set_sound(int track, int i) {
+  if (track < 0 || track >= int(project_.tracks.size())) return;
+  i = (i % kNumSounds + kNumSounds) % kNumSounds;
+  Track t = project_.tracks[size_t(track)];
+  if (i < kPlaitsCount) {
     t.instrument = InstrumentType::Macro;
     t.macro.engine = i;
-  } else if (i < kMidiOutSound) {
+  } else if (i >= kFirstNativeSynth && i < kPluginSound) {
+    t.instrument = InstrumentType::Macro;
+    t.macro.engine = kPlaitsCount + (i - kFirstNativeSynth);
+  } else if (i >= kFirstSampler && i < kMidiOutSound) {
     t.instrument = InstrumentType::Sampler;
     t.sampler.mode = SamplerMode(i - kFirstSampler);
     // A drum kit with no drums yet starts as the factory kit: sixteen silent pads say nothing.
@@ -2320,7 +2335,7 @@ void App::step_sound(int track, int step) {
   } else {
     t.instrument = InstrumentType::MidiOut;
 #if TWILL_PLUGINS
-    if (i == kMidiOutSound + 1) t.instrument = InstrumentType::Plugin;
+    if (i == kPluginSound) t.instrument = InstrumentType::Plugin;
 #endif
   }
   if (t.mix_group && !track_supports_mix_group(t)) {
@@ -2335,6 +2350,140 @@ void App::step_sound(int track, int step) {
   if (t.instrument == InstrumentType::MidiOut) return;
   // A kit's first drum (the kick), else middle C.
   audition(track, t.instrument == InstrumentType::Sampler && t.sampler.mode == SamplerMode::Kit ? kKitFirstNote : 60);
+}
+
+void App::step_sound(int track, int step) {
+  if (track < 0 || track >= int(project_.tracks.size())) return;
+  const Track& t = project_.tracks[size_t(track)];
+  int i = (sound_index(t) + step + kNumSounds) % kNumSounds;
+#if TWILL_PLUGINS
+  // Plugin only where the platform hosts any: passed over otherwise.
+  if (i == kPluginSound && !p_.plugins()) i = (i + (step < 0 ? -1 : 1) + kNumSounds) % kNumSounds;
+#endif
+  set_sound(track, i);
+}
+
+void App::open_engine_picker(int track) {
+  if (track < 0 || track >= int(project_.tracks.size())) return;
+  const int current = sound_index(project_.tracks[size_t(track)]);
+  std::vector<InspectorField> fields;
+  int selected = -1;
+  auto add_heading = [&](const char* title) {
+    fields.push_back({title, [] { return std::string(); }, nullptr, nullptr, true});
+  };
+  auto add_entry = [&](const char* name, int idx, std::string hint) {
+    if (idx == current) selected = int(fields.size());
+    fields.push_back({name,
+      [this, track, idx, hint] {
+        if (track >= 0 && track < int(project_.tracks.size()) && sound_index(project_.tracks[size_t(track)]) == idx)
+          return std::string("Active");
+        return hint;
+      },
+      nullptr,
+      [this, track, idx] {
+        set_sound(track, idx);
+        close_inspector();
+      }});
+  };
+  for (int c = 0; c < kSynthCategoryCount; ++c) {
+    const auto cat = SynthCategory(c);
+    add_heading(synth_category_name(cat));
+    for (int eng : synth_category_engines(cat)) {
+      const int idx = eng < kPlaitsCount ? eng : kFirstNativeSynth + (eng - kPlaitsCount);
+      std::string hint = std::string(synth_param_label(eng, kParamHarmonics)) + " / " +
+                         synth_param_label(eng, kParamTimbre);
+      add_entry(PlaitsVoice::engine_name(eng), idx, std::move(hint));
+    }
+  }
+  add_heading("Sampler");
+  add_entry("Sampler", kFirstSampler + int(SamplerMode::Single), "Single shot / loop");
+  add_entry("Slicer", kFirstSampler + int(SamplerMode::Slice), "Transient / grid");
+  add_entry("Drum kit", kFirstSampler + int(SamplerMode::Kit), "16 drum pads");
+  add_entry("Multisampler", kFirstSampler + int(SamplerMode::Multi), "SFZ / DS zones");
+  add_entry("Grain sampler", kFirstSampler + int(SamplerMode::Grain), "Granular cloud");
+  add_heading("External");
+  add_entry("MIDI out", kMidiOutSound, "External synth");
+#if TWILL_PLUGINS
+  if (p_.plugins()) add_entry("Plugin", kPluginSound, "Hosted plugin");
+#endif
+  open_inspector("Engine", std::move(fields), "L2/R2: category  A: choose");
+  if (selected >= 0) select_inspector_row(selected);
+}
+
+bool App::warp_track_sample_to_bpm(int track) {
+  if (track < 0 || track >= int(project_.tracks.size())) {
+    message("Warp: invalid track");
+    return false;
+  }
+  const Track& t = project_.tracks[size_t(track)];
+  if (t.instrument != InstrumentType::Sampler ||
+      (t.sampler.mode != SamplerMode::Single && t.sampler.mode != SamplerMode::Slice)) {
+    message("Warp: requires Sampler or Slicer");
+    return false;
+  }
+  if (t.sampler.fit_bars == 0) {
+    message("Warp: set Fit bars first");
+    return false;
+  }
+  if (t.sampler.sample.empty()) {
+    message("Warp: no sample loaded");
+    return false;
+  }
+  std::string err;
+  auto s = load_sample(t.sampler.sample, &err);
+  if (!s || s->frames < 2) {
+    message("Warp: sample not loaded");
+    return false;
+  }
+  const int begin = std::max(0, std::min(s->frames - 1, int(t.sampler.start * s->frames)));
+  const int end = std::max(begin + 1, std::min(s->frames, int(t.sampler.end * s->frames)));
+  const double target_bars = (t.sampler.fit_bars == 1 ? 0.5 : double(1 << (t.sampler.fit_bars - 2)));
+  const double bar_beats = std::max(1.0, double(project().bar_ticks()) / double(kTicksPerQuarter));
+  const double bpm = std::max(20.0, double(project().tempo));
+  int target_frames = int(std::llround(target_bars * bar_beats * (60.0 / bpm) * Engine::kSampleRate));
+  target_frames = std::max(64, std::min(target_frames, std::max(64, Engine::kSampleRate * 30)));
+
+  auto stretched = Resampler{}.time_stretch_ola(*s, begin, end, target_frames);
+  if (stretched.empty() || int(stretched.size()) != target_frames * 2) {
+    message("Warp: stretch failed");
+    return false;
+  }
+  auto wav = encode_wav16(stretched.data(), target_frames, Engine::kSampleRate);
+
+  std::string stem = t.sampler.sample;
+  if (auto slash = stem.find_last_of("/\\"); slash != std::string::npos) stem = stem.substr(slash + 1);
+  if (auto dot = stem.find_last_of('.'); dot != std::string::npos) stem = stem.substr(0, dot);
+  stem = file_safe(stem);
+  if (stem.empty()) stem = "sample";
+
+  const std::string dir = "samples/Warped";
+  std::vector<Platform::DirEntry> entries;
+  p_.list_dir(dir.c_str(), entries);
+  auto exists_in_dir = [&entries](const std::string& name) {
+    return std::any_of(entries.begin(), entries.end(),
+                       [&name](const Platform::DirEntry& e) { return e.name == name; });
+  };
+  const std::string stem_bpm = stem + "_" + std::to_string(int(std::llround(bpm))) + "bpm";
+  std::string filename = stem_bpm + ".wav";
+  for (int suffix = 2; exists_in_dir(filename); ++suffix) {
+    filename = stem_bpm + "_" + std::to_string(suffix) + ".wav";
+  }
+  std::string out_path = dir + "/" + filename;
+  if (!p_.write_file(out_path.c_str(), wav)) {
+    message("Warp: write failed");
+    return false;
+  }
+
+  Track next = t;
+  next.sampler.sample = out_path;
+  next.sampler.start = 0.f;
+  next.sampler.end = 1.f;
+  next.sampler.fit_bars = 0;
+  history_.change_track(track, next);
+  sync_engine();
+
+  message("Warped copy: " + filename);
+  return true;
 }
 
 // --- Inspector ------------------------------------------------------------------------------

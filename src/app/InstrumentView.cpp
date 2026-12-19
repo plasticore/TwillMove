@@ -18,7 +18,7 @@ namespace twill {
 namespace {
 
 // Sizes, in layout units.
-constexpr float kRowH = 24, kText = 13, kSmall = 11;
+constexpr float kRowH = 24, kText = 13, kSmall = 11, kSoundTabH = 22;
 
 bool ends_with(const std::string& name, const char* ext) {
   std::string lower = name;
@@ -134,11 +134,17 @@ std::vector<InstrumentView::Row> InstrumentView::rows() {
 
   Row inst;
   inst.label = "Engine";  // the synth's engines, then Sampler, then MIDI out
-  inst.value = [&app, track] { return std::string(App::sound_name(app.project().tracks[size_t(track)])); };
+  inst.value = [&app, track] {
+    const Track& tr = app.project().tracks[size_t(track)];
+    if (tr.instrument == InstrumentType::Macro)
+      return std::string(App::sound_category_name(tr)) + " / " + App::sound_name(tr);
+    return std::string(App::sound_name(tr));
+  };
   inst.fraction = [&app, track] {
     return App::sound_index(app.project().tracks[size_t(track)]) / float(App::kNumSounds - 1);
   };
   inst.adjust = [&app, track](int step, bool) { app.step_sound(track, step); };
+  inst.press = [&app, track] { app.open_engine_picker(track); };
   out.push_back(inst);
   // Presets: kits on a kit track, sounds on the others.
   if (has_sound_preset(t)) {
@@ -152,9 +158,189 @@ std::vector<InstrumentView::Row> InstrumentView::rows() {
     save.label = kit ? "Save the kit" : "Save as a sound preset";
     save.value = [] { return std::string("press A"); };
     save.press = [&app, track] { app.save_sound_preset(track); };
-    save.rule_after = true;  // the sound's own settings start below
+    save.rule_after = true;  // macros and sound sections start below
     out.push_back(save);
   }
+  auto push_macro_rows = [&] {
+    if (!has_sound_preset(t)) return;
+    const unsigned macro_mask = t.matrix.mask();
+    for (int j = 0; j < kMatrixMacros; ++j) {
+      const bool routed = (macro_mask & (1u << (MMacro1 + j))) != 0;
+      Row mrow;
+      if (routed) {
+        mrow.label = "M" + std::to_string(j + 1) + " " + t.matrix.names[size_t(j)];
+        mrow.value = [&app, track, j] {
+          char b[16];
+          std::snprintf(b, sizeof b, "%+.0f%%", app.project().tracks[size_t(track)].matrix.macro[size_t(j)] * 100.f);
+          return std::string(b);
+        };
+        mrow.fraction = [&app, track, j] {
+          return (app.project().tracks[size_t(track)].matrix.macro[size_t(j)] + 1.f) * 0.5f;
+        };
+        mrow.adjust = [change, j](int step, bool coarse) {
+          change([=](Track& tr) {
+            float& v = tr.matrix.macro[size_t(j)];
+            v = std::clamp(v + step * (coarse ? 0.2f : 0.05f), -1.f, 1.f);
+          });
+        };
+        mrow.reset = [change, j] { change([j](Track& tr) { tr.matrix.macro[size_t(j)] = 0.f; }); };
+        mrow.press = [&app] { app.open_voice_macros(); };
+      } else if (j < 2) {
+        const auto target = j ? PerformanceTarget::Macro2 : PerformanceTarget::Macro1;
+        const ParamId pid = performance_macro_param(t.instrument, target);
+        mrow = param_row(pid);
+        mrow.label = "M" + std::to_string(j + 1) + " " + param_name(t, pid);
+        mrow.param = kParamNone;  // keep primary osc/filter rows authoritative for find_row
+        mrow.press = [&app] { app.open_voice_macros(); };
+      } else {
+        mrow.label = "M" + std::to_string(j + 1) + " " + t.matrix.names[size_t(j)];
+        mrow.value = [] { return std::string("Not routed (A)"); };
+        mrow.press = [this] { open_matrix(); };
+      }
+      if (j == kMatrixMacros - 1) mrow.rule_after = true;
+      out.push_back(mrow);
+    }
+  };
+  auto push_matrix_row = [&] {
+    if (!has_sound_preset(t)) return;
+    Row matrix;
+    matrix.label = "Mod Matrix";
+    matrix.value = [&app, track] {
+      int n = 0;
+      for (const auto& r : app.project().tracks[size_t(track)].matrix.routes) n += r.source != 0;
+      return std::to_string(n) + " / 8    L1+A";
+    };
+    matrix.press = [this] { open_matrix(); };
+    out.push_back(matrix);
+  };
+  auto push_filter_rows = [&] {
+    out.push_back(param_row(kParamFilterType));
+    if (t.tone.filter == FilterType::LowHighPass) {  // two cutoffs, no resonance
+      out.push_back(param_row(kParamCutoff, "LP cutoff"));
+      out.push_back(param_row(kParamHpCutoff));
+    } else {
+      out.push_back(param_row(kParamCutoff));
+      out.push_back(param_row(kParamResonance));
+    }
+    Row drive = param_row(kParamDrive);
+    drive.rule_after = true;
+    out.push_back(drive);
+  };
+  auto push_env_rows = [&] {
+    if (t.instrument == InstrumentType::Macro && t.tone.amp_mode != 1) {
+      for (ParamId id : {kParamDecay, kParamLpgColour}) out.push_back(param_row(id));
+    } else {
+      for (ParamId id : {kParamAttack, kParamDecayTime, kParamSustain, kParamRelease}) out.push_back(param_row(id));
+    }
+    out.back().rule_after = true;
+  };
+  auto push_track_rows = [&] {
+    Row voices;
+    voices.label = t.instrument == InstrumentType::Sampler && t.sampler.mode == SamplerMode::Kit ? "Voices per drum" : "Voices";
+    voices.value = [&app, track] {
+      const Track& tr = app.project().tracks[size_t(track)];
+      const bool grain = tr.instrument == InstrumentType::Sampler && tr.sampler.mode == SamplerMode::Grain;
+      return voices_label(grain ? std::clamp(tr.voices, 1, kGrainHeldVoices) : tr.voices);
+    };
+    voices.adjust = [&app, track](int step, bool) {
+      const Track& tr = app.project().tracks[size_t(track)];
+      const bool grain = tr.instrument == InstrumentType::Sampler && tr.sampler.mode == SamplerMode::Grain;
+      const int v = grain ? std::clamp(std::clamp(tr.voices, 1, kGrainHeldVoices) + step, 1, kGrainHeldVoices)
+                          : tr.voices + step;
+      app.history().set_track_flags(track, tr.mute, tr.solo, v);
+    };
+    out.push_back(voices);
+    out.push_back(timing);
+    out.push_back(swing);
+    push_matrix_row();
+    // Legacy slots stay visible only on imported tracks that already use them; new sounds use Mod Matrix.
+    const std::vector<ParamId> dests = mod_destinations(t.instrument, t.sampler.mode == SamplerMode::Grain);
+    for (int i = 0; i < kModulators; ++i) {
+      const Modulator& m = t.mods[i];
+      if (m.type == ModType::Off) continue;
+      auto mod_change = [change, i](const std::function<void(Modulator&)>& f) { change([&](Track& tr) { f(tr.mods[i]); }); };
+      Row type;
+      type.label = "Modulator " + std::to_string(i + 1);
+      type.value = [&app, track, i] { return std::string(mod_type_name(app.project().tracks[size_t(track)].mods[i].type)); };
+      type.adjust = [mod_change, dests](int step, bool) {
+        mod_change([&](Modulator& mm) {
+          mm.type = ModType((int(mm.type) + step + 5) % 5);
+          if (mm.dest == kParamNone || std::find(dests.begin(), dests.end(), mm.dest) == dests.end()) mm.dest = dests.size() > 1 ? dests[1] : dests[0];
+        });
+      };
+      type.reset = [mod_change] { mod_change([](Modulator& mm) { mm = Modulator{}; }); };
+      out.push_back(type);
+      Row dest;
+      dest.label = "    to";
+      dest.value = [&app, track, i] {
+        const ParamInfo* info = param_info(app.project().tracks[size_t(track)].mods[i].dest);
+        return std::string(info ? info->name : "-");
+      };
+      dest.adjust = [mod_change, dests](int step, bool) {
+        mod_change([&](Modulator& mm) {
+          auto it = std::find(dests.begin(), dests.end(), mm.dest);
+          int idx = it == dests.end() ? 0 : int(it - dests.begin());
+          mm.dest = dests[size_t((idx + step + int(dests.size())) % int(dests.size()))];
+        });
+      };
+      out.push_back(dest);
+      Row depth;
+      depth.label = "    depth";
+      depth.value = [&app, track, i] {
+        char b[16];
+        std::snprintf(b, sizeof b, "%+.0f%%", app.project().tracks[size_t(track)].mods[i].depth * 100);
+        return std::string(b);
+      };
+      depth.fraction = [&app, track, i] { return (app.project().tracks[size_t(track)].mods[i].depth + 1) / 2; };
+      depth.adjust = [mod_change](int step, bool coarse) {
+        mod_change([&](Modulator& mm) { mm.depth = std::max(-1.0f, std::min(1.0f, mm.depth + step * (coarse ? 0.1f : 0.01f))); });
+      };
+      out.push_back(depth);
+      auto unit_row = [&](const char* label, float Modulator::*member, bool time) {
+        Row r;
+        r.label = label;
+        r.value = [&app, track, i, member, time] {
+          float v = app.project().tracks[size_t(track)].mods[i].*member;
+          if (time) return format_param(kParamAttack, v);
+          return lfo_rate_text(app.project().tracks[size_t(track)].mods[i]);
+        };
+        r.fraction = [&app, track, i, member] { return app.project().tracks[size_t(track)].mods[i].*member; };
+        r.adjust = [mod_change, member](int step, bool coarse) {
+          mod_change([&](Modulator& mm) { mm.*member = std::max(0.0f, std::min(1.0f, mm.*member + step * (coarse ? 0.1f : 0.01f))); });
+        };
+        return r;
+      };
+      if (m.type == ModType::Envelope) {
+        out.push_back(unit_row("    attack", &Modulator::attack, true));
+        out.push_back(unit_row("    decay", &Modulator::decay, true));
+      } else if (m.type == ModType::Lfo) {
+        Row shape;
+        shape.label = "    shape";
+        shape.value = [&app, track, i] { return std::string(lfo_shape_name(app.project().tracks[size_t(track)].mods[i].shape)); };
+        shape.adjust = [mod_change](int step, bool) { mod_change([&](Modulator& mm) { mm.shape = LfoShape((int(mm.shape) + step + 5) % 5); }); };
+        out.push_back(shape);
+        Row rate = unit_row("    rate", &Modulator::rate, false);
+        if (m.sync)
+          rate.adjust = [mod_change](int step, bool) {
+            mod_change([&](Modulator& mm) { mm.rate = std::max(0.0f, std::min(1.0f, std::round(mm.rate * 6 + step) / 6)); });
+          };
+        out.push_back(rate);
+        Row sync;
+        sync.label = "    sync to tempo";
+        sync.value = [&app, track, i] { return std::string(app.project().tracks[size_t(track)].mods[i].sync ? "On" : "Off"); };
+        sync.adjust = [mod_change](int, bool) { mod_change([](Modulator& mm) { mm.sync = !mm.sync; }); };
+        out.push_back(sync);
+        Row phase;
+        phase.label = "    phase";
+        phase.value = [&app, track, i] {
+          const Modulator& mm = app.project().tracks[size_t(track)].mods[i];
+          return std::string(mm.retrigger ? "Each note" : mm.sync ? "Follow song" : "Free run");
+        };
+        phase.adjust = [mod_change](int, bool) { mod_change([](Modulator& mm) { mm.retrigger = !mm.retrigger; }); };
+        out.push_back(phase);
+      }
+    }
+  };
 
 #if TWILL_PLUGINS
   if (t.instrument == InstrumentType::Plugin) {
@@ -251,21 +437,30 @@ std::vector<InstrumentView::Row> InstrumentView::rows() {
   }
 
   if (t.instrument == InstrumentType::Macro) {
-    for (ParamId id : {kParamHarmonics, kParamTimbre, kParamMorph, kParamFmAmount, kParamTimbreAmount,
-                       kParamMorphAmount}) {
-      Row row = param_row(id);
-      out.push_back(row);
+    if (page_ == SoundPage::Macro) {
+      out.clear();
+      push_macro_rows();
+      return out;
     }
-    Row output;
-    output.label = "Output";
-    output.value = [&app, track] {
-      MacroOutput o = app.project().tracks[size_t(track)].macro.output;
-      return std::string(o == MacroOutput::Main ? "Main" : o == MacroOutput::Aux ? "Aux" : "Mix");
-    };
-    output.adjust = [change](int step, bool) {
-      change([step](Track& tr) { tr.macro.output = MacroOutput((int(tr.macro.output) + step + 3) % 3); });
-    };
-    out.push_back(output);
+    if (page_ == SoundPage::Filter) {
+      out.clear();
+      push_filter_rows();
+      return out;
+    }
+    if (page_ == SoundPage::Env) {
+      out.clear();
+      push_env_rows();
+      return out;
+    }
+    if (page_ == SoundPage::Track) {
+      out.clear();
+      push_track_rows();
+      return out;
+    }
+    // SoundPage::Main (OSC): Engine, Load, Save + 6 OSC rows + Mod Matrix.
+    out.push_back(param_row(kParamHarmonics, synth_param_label(t.macro.engine, kParamHarmonics)));
+    out.push_back(param_row(kParamTimbre, synth_param_label(t.macro.engine, kParamTimbre)));
+    out.push_back(param_row(kParamMorph, synth_param_label(t.macro.engine, kParamMorph)));
     if (t.macro.engine == 7) {  // chiptune: how fast a held note's arpeggio steps
       Row arp;
       arp.label = "Arpeggio";
@@ -278,18 +473,293 @@ std::vector<InstrumentView::Row> InstrumentView::rows() {
       };
       arp.reset = [change] { change([](Track& tr) { tr.macro.arp_rate = ArpRate::Sixteenth; }); };
       out.push_back(arp);
+    } else {
+      out.push_back(param_row(kParamTimbreAmount, "Env -> Timbre"));
     }
-    // The amplifier, then its own settings: the low-pass gate's decay and colour, or the ADSR. The
-    // FM, timbre and morph amounts follow whichever it is.
-    out.push_back(param_row(kParamAmpMode));
-    if (t.tone.amp_mode == 1)
-      for (ParamId id : {kParamAttack, kParamDecayTime, kParamSustain, kParamRelease}) out.push_back(param_row(id));
-    else
-      for (ParamId id : {kParamDecay, kParamLpgColour}) out.push_back(param_row(id));
+    Row output;
+    output.label = "Output";
+    output.value = [&app, track] {
+      MacroOutput o = app.project().tracks[size_t(track)].macro.output;
+      static const char* const kOut[] = {"Main", "Aux", "Mix", "Stereo", "Wide"};
+      return std::string(kOut[std::max(0, std::min(4, int(o)))]);
+    };
+    output.fraction = [&app, track] { return int(app.project().tracks[size_t(track)].macro.output) / 4.f; };
+    output.adjust = [change](int step, bool) {
+      change([step](Track& tr) { tr.macro.output = MacroOutput((int(tr.macro.output) + step + 5) % 5); });
+    };
+    output.reset = [change] { change([](Track& tr) { tr.macro.output = MacroOutput::Main; }); };
+    out.push_back(output);
+    Row amp_mode = param_row(kParamAmpMode);
+    amp_mode.rule_after = true;
+    out.push_back(amp_mode);
+    push_matrix_row();
+    return out;
   } else {
-    // The mode is the Engine row's choice (Sampler, Slicer, Drum kit, Multisampler): no row of its own.
+    if (page_ == SoundPage::Filter) {
+      out.clear();
+      push_filter_rows();
+      return out;
+    }
+    if (page_ == SoundPage::Env) {
+      out.clear();
+      push_env_rows();
+      return out;
+    }
+    if (page_ == SoundPage::Track) {
+      out.clear();
+      push_macro_rows();
+      push_track_rows();
+      return out;
+    }
+    if (page_ == SoundPage::Macro) {
+      out.clear();
+      if (t.sampler.mode == SamplerMode::Multi) {
+        out.push_back(param_row(kParamFineTune));
+        Row voices;
+        voices.label = "Voices";
+        voices.value = [&app, track] { return voices_label(app.project().tracks[size_t(track)].voices); };
+        voices.adjust = [&app, track](int step, bool) {
+          const Track& tr = app.project().tracks[size_t(track)];
+          app.history().set_track_flags(track, tr.mute, tr.solo, tr.voices + step);
+        };
+        out.push_back(voices);
+        out.push_back(timing);
+        out.push_back(swing);
+      } else if (t.sampler.mode != SamplerMode::Kit) {
+        for (ParamId id : {kParamRootNote, kParamFineTune, kParamSampleStart, kParamSampleEnd})
+          out.push_back(param_row(id));
+        out.back().rule_after = true;
+        if (t.sampler.mode == SamplerMode::Grain) {
+          for (ParamId id : {kParamGrainPosition, kParamGrainSize, kParamGrainDensity}) out.push_back(param_row(id));
+          out.back().rule_after = true;
+          struct GrainField {
+            const char* label;
+            float SamplerSettings::*member;
+          };
+          for (GrainField f : {GrainField{"Spray", &SamplerSettings::grain_spray},
+                              GrainField{"Scatter", &SamplerSettings::grain_scatter},
+                              GrainField{"Spread", &SamplerSettings::grain_spread}}) {
+            Row r;
+            r.label = f.label;
+            r.value = [&app, track, f] {
+              const float v = app.project().tracks[size_t(track)].sampler.*(f.member);
+              char b[16];
+              std::snprintf(b, sizeof b, "%.0f%%", v * 100.f);
+              return std::string(b);
+            };
+            r.fraction = [&app, track, f] {
+              return app.project().tracks[size_t(track)].sampler.*(f.member);
+            };
+            r.adjust = [change, f](int step, bool coarse) {
+              change([step, coarse, f](Track& tr) {
+                float& v = tr.sampler.*(f.member);
+                v = std::max(0.f, std::min(1.f, v + step * (coarse ? 0.15f : 0.05f)));
+              });
+            };
+            r.reset = [change, f] {
+              change([f](Track& tr) { tr.sampler.*(f.member) = 0.f; });
+            };
+            out.push_back(r);
+          }
+          out.push_back(param_row(kParamReverse));
+          out.back().rule_after = true;
+        } else {
+          out.push_back(param_row(kParamLoopMode));
+          if (t.sampler.loop != LoopMode::Off) {
+            out.push_back(param_row(kParamLoopStart));
+            out.push_back(param_row(kParamLoopEnd));
+          }
+          out.push_back(param_row(kParamReverse));
+          out.back().rule_after = true;
+          if (t.sampler.mode == SamplerMode::Slice) {
+            out.push_back(param_row(kParamSliceMode));
+            out.push_back(param_row(kParamSlices, t.sampler.slice_transients ? "Most slices" : nullptr));
+          }
+          Row fit;
+          fit.label = "Fit bars";
+          fit.value = [&app, track] {
+            static const char* const kFit[] = {"Off", "1/2 bar", "1 bar", "2 bars", "4 bars"};
+            const int fb = std::max(0, std::min(4, int(app.project().tracks[size_t(track)].sampler.fit_bars)));
+            return std::string(kFit[fb]);
+          };
+          fit.fraction = [&app, track] {
+            const int fb = std::max(0, std::min(4, int(app.project().tracks[size_t(track)].sampler.fit_bars)));
+            return fb / 4.f;
+          };
+          fit.adjust = [change](int step, bool) {
+            change([step](Track& tr) {
+              tr.sampler.fit_bars = (tr.sampler.fit_bars + step + 5) % 5;
+            });
+          };
+          fit.reset = [change] { change([](Track& tr) { tr.sampler.fit_bars = 0; }); };
+          out.push_back(fit);
+          if (t.sampler.fit_bars > 0 && !t.sampler.sample.empty()) {
+            Row warp;
+            warp.label = "Warp copy";
+            warp.value = [] { return std::string("> Render"); };
+            warp.press = [&app, track] { app.warp_track_sample_to_bpm(track); };
+            warp.adjust = [&app, track](int step, bool) {
+              if (step > 0) app.warp_track_sample_to_bpm(track);
+            };
+            out.push_back(warp);
+          }
+          out.back().rule_after = true;
+        }
+      } else {
+        Row slot;
+        slot.label = "Slot";
+        slot.value = [this] {
+          return std::to_string(kit_slot_ + 1) + "  (" + note_name(kKitFirstNote + kit_slot_) + ")";
+        };
+        slot.fraction = [this] { return kit_slot_ / float(kKitSlots - 1); };
+        slot.adjust = [this](int step, bool coarse) {
+          kit_slot_ = std::max(0, std::min(kKitSlots - 1, kit_slot_ + step * (coarse ? 4 : 1)));
+        };
+        out.push_back(slot);
+        const int k = kit_slot_;
+        struct SlotField {
+          const char* label;
+          float KitSlot::*member;
+          float lo, hi, step;
+        };
+        for (SlotField f : {SlotField{"Slot tune", &KitSlot::tune, -24, 24, 1},
+                            SlotField{"Slot level", &KitSlot::level, 0, 1, 0.02f},
+                            SlotField{"Slot pan", &KitSlot::pan, -1, 1, 0.05f}}) {
+          Row r;
+          r.label = f.label;
+          r.value = [&app, track, k, f] {
+            float v = app.project().tracks[size_t(track)].sampler.kit[k].*(f.member);
+            char b[24];
+            if (f.member == &KitSlot::tune) std::snprintf(b, sizeof b, "%+.0f st", v);
+            else if (f.member == &KitSlot::pan) std::snprintf(b, sizeof b, "%+.0f", v * 100);
+            else std::snprintf(b, sizeof b, "%.0f%%", v * 100);
+            return std::string(b);
+          };
+          r.fraction = [&app, track, k, f] {
+            return (app.project().tracks[size_t(track)].sampler.kit[k].*(f.member) - f.lo) / (f.hi - f.lo);
+          };
+          r.adjust = [change, k, f](int step, bool coarse) {
+            change([&](Track& tr) {
+              float& v = tr.sampler.kit[k].*(f.member);
+              v = std::max(f.lo, std::min(f.hi, v + step * f.step * (coarse ? (f.member == &KitSlot::tune ? 12 : 5) : 1)));
+            });
+          };
+          out.push_back(r);
+        }
+        out.back().rule_after = true;
+        Row start;
+        start.label = "Slot start";
+        start.value = [&app, track, k] {
+          const float v = app.project().tracks[size_t(track)].sampler.kit[k].start;
+          if (v <= 0.005f) return std::string("0%");
+          char b[24];
+          std::snprintf(b, sizeof b, "%.0f%%", v * 100);
+          return std::string(b);
+        };
+        start.fraction = [&app, track, k] { return app.project().tracks[size_t(track)].sampler.kit[k].start / 0.9f; };
+        start.adjust = [change, k](int step, bool coarse) {
+          change([&](Track& tr) {
+            float& v = tr.sampler.kit[k].start;
+            v = std::max(0.0f, std::min(0.9f, v + step * 0.02f * (coarse ? 5 : 1)));
+          });
+        };
+        start.reset = [change, k] { change([k](Track& tr) { tr.sampler.kit[k].start = 0; }); };
+        out.push_back(start);
+        Row decay;
+        decay.label = "Slot decay";
+        decay.value = [&app, track, k] {
+          const float secs = kit_decay_seconds(app.project().tracks[size_t(track)].sampler.kit[k].decay);
+          if (secs <= 0) return std::string("Full");
+          char b[24];
+          if (secs < 1) std::snprintf(b, sizeof b, "%.0f ms", secs * 1000);
+          else std::snprintf(b, sizeof b, "%.1f s", secs);
+          return std::string(b);
+        };
+        decay.fraction = [&app, track, k] { return app.project().tracks[size_t(track)].sampler.kit[k].decay; };
+        decay.adjust = [change, k](int step, bool coarse) {
+          change([&](Track& tr) {
+            float& v = tr.sampler.kit[k].decay;
+            v = std::max(0.0f, std::min(1.0f, v + step * (coarse ? 0.1f : 0.02f)));
+          });
+        };
+        decay.reset = [change, k] { change([k](Track& tr) { tr.sampler.kit[k].decay = 1; }); };
+        out.push_back(decay);
+        Row filter;
+        filter.label = "Slot filter";
+        filter.value = [&app, track, k] {
+          const float v = app.project().tracks[size_t(track)].sampler.kit[k].filter;
+          if (std::abs(v) < 0.01f) return std::string("Off");
+          if (v < 0) return std::string("LP ") + std::to_string(int(-v * 100)) + "%";
+          return std::string("HP ") + std::to_string(int(v * 100)) + "%";
+        };
+        filter.fraction = [&app, track, k] {
+          return (app.project().tracks[size_t(track)].sampler.kit[k].filter + 1.f) * 0.5f;
+        };
+        filter.adjust = [change, k](int step, bool coarse) {
+          change([&](Track& tr) {
+            float& v = tr.sampler.kit[k].filter;
+            v = std::max(-1.0f, std::min(1.0f, v + step * 0.05f * (coarse ? 4 : 1)));
+          });
+        };
+        filter.reset = [change, k] { change([k](Track& tr) { tr.sampler.kit[k].filter = 0; }); };
+        out.push_back(filter);
+        Row drive;
+        drive.label = "Slot drive";
+        drive.value = [&app, track, k] {
+          const float v = app.project().tracks[size_t(track)].sampler.kit[k].drive;
+          if (v <= 0.005f) return std::string("Off");
+          char b[24];
+          std::snprintf(b, sizeof b, "%.0f%%", v * 100);
+          return std::string(b);
+        };
+        drive.fraction = [&app, track, k] { return app.project().tracks[size_t(track)].sampler.kit[k].drive; };
+        drive.adjust = [change, k](int step, bool coarse) {
+          change([&](Track& tr) {
+            float& v = tr.sampler.kit[k].drive;
+            v = std::max(0.0f, std::min(1.0f, v + step * 0.05f * (coarse ? 4 : 1)));
+          });
+        };
+        drive.reset = [change, k] { change([k](Track& tr) { tr.sampler.kit[k].drive = 0; }); };
+        drive.rule_after = true;
+        out.push_back(drive);
+        Row choke;
+        choke.label = "Choke group";
+        choke.value = [&app, track, k] {
+          int g = app.project().tracks[size_t(track)].sampler.kit[k].choke;
+          return g ? std::to_string(g) : std::string("None");
+        };
+        choke.adjust = [change, k](int step, bool) {
+          change([&](Track& tr) { tr.sampler.kit[k].choke = std::max(0, std::min(4, tr.sampler.kit[k].choke + step)); });
+        };
+        out.push_back(choke);
+        for (SlotField f : {SlotField{"Slot reverb", &KitSlot::send_reverb, 0, 1, 0.02f},
+                            SlotField{"Slot delay", &KitSlot::send_delay, 0, 1, 0.02f},
+                            SlotField{"Slot chorus", &KitSlot::send_chorus, 0, 1, 0.02f}}) {
+          Row r;
+          r.label = f.label;
+          r.value = [&app, track, k, f] {
+            const float v = app.project().tracks[size_t(track)].sampler.kit[k].*(f.member);
+            if (v <= 0) return std::string("Off");
+            char b[24];
+            std::snprintf(b, sizeof b, "%.0f%%", v * 100);
+            return std::string(b);
+          };
+          r.fraction = [&app, track, k, f] { return app.project().tracks[size_t(track)].sampler.kit[k].*(f.member); };
+          r.adjust = [change, k, f](int step, bool coarse) {
+            change([&](Track& tr) {
+              float& v = tr.sampler.kit[k].*(f.member);
+              v = std::max(f.lo, std::min(f.hi, v + step * f.step * (coarse ? 5 : 1)));
+            });
+          };
+          r.reset = [change, k, f] { change([k, f](Track& tr) { tr.sampler.kit[k].*(f.member) = 0; }); };
+          out.push_back(r);
+        }
+        out.back().rule_after = true;
+      }
+      return out;
+    }
+    // SoundPage::Main (SAMPLE): Engine, Load, Save + Source rows + Mod Matrix.
     if (t.sampler.mode == SamplerMode::Multi) {
-      // A multisample: its preset, what's in it, and what of it isn't played.
       Row preset;
       preset.label = "Library preset";
       preset.value = [&app, track] {
@@ -299,7 +769,6 @@ std::vector<InstrumentView::Row> InstrumentView::rows() {
         return name.substr(0, name.find_last_of('.'));
       };
       preset.press = [this, &app, track] {
-        // It loads in the background; the track takes it once it's ready (App::pick_multisample).
         open_browser([&app, track](const std::string& path) { app.pick_multisample(track, path); },
                      app.project().tracks[size_t(track)].sampler.preset, Browse::Presets);
       };
@@ -324,7 +793,9 @@ std::vector<InstrumentView::Row> InstrumentView::rows() {
         };
         out.push_back(zones);
       }
-      out.push_back(param_row(kParamFineTune));
+      Row ft = param_row(kParamFineTune);
+      ft.rule_after = true;
+      out.push_back(ft);
     } else if (t.sampler.mode != SamplerMode::Kit) {
       Row sample;
       sample.label = "Sample";
@@ -337,7 +808,6 @@ std::vector<InstrumentView::Row> InstrumentView::rows() {
         open_browser([change](const std::string& path) {
           change([&](Track& tr) {
             tr.sampler.sample = path;
-            // A note at the end of the name ("Pluck C3") is the sample's root.
             const int root = note_in_name(path);
             if (root >= 0) tr.sampler.root = root;
           });
@@ -357,26 +827,12 @@ std::vector<InstrumentView::Row> InstrumentView::rows() {
       music.value = [] { return std::string("Pre-master"); };
       music.press = [&app, track] { app.open_music_capture(track, -1); };
       out.push_back(music);
-      // The tape resampler, beside the internal record entry it is reached from.
       Row tape;
       tape.label = "Tape";
       tape.value = [] { return std::string("Resampler"); };
       tape.press = [&app] { app.open_tape(); };
+      tape.rule_after = true;
       out.push_back(tape);
-      for (ParamId id : {kParamRootNote, kParamFineTune, kParamSampleStart, kParamSampleEnd})
-        out.push_back(param_row(id));
-      if (t.sampler.mode == SamplerMode::Grain) {
-        for (ParamId id : {kParamGrainPosition, kParamGrainSize, kParamGrainDensity}) out.push_back(param_row(id));
-      } else out.push_back(param_row(kParamLoopMode));
-      if (t.sampler.mode != SamplerMode::Grain && t.sampler.loop != LoopMode::Off) {
-        out.push_back(param_row(kParamLoopStart));
-        out.push_back(param_row(kParamLoopEnd));
-      }
-      out.push_back(param_row(kParamReverse));
-      if (t.sampler.mode == SamplerMode::Slice) {
-        out.push_back(param_row(kParamSliceMode));
-        out.push_back(param_row(kParamSlices, t.sampler.slice_transients ? "Most slices" : nullptr));
-      }
     } else {
       Row slot;
       slot.label = "Slot";
@@ -417,220 +873,12 @@ std::vector<InstrumentView::Row> InstrumentView::rows() {
       tape.label = "Tape";
       tape.value = [] { return std::string("Resampler"); };
       tape.press = [&app] { app.open_tape(); };
+      tape.rule_after = true;
       out.push_back(tape);
-      struct SlotField {
-        const char* label;
-        float KitSlot::*member;
-        float lo, hi, step;
-      };
-      for (SlotField f : {SlotField{"Slot tune", &KitSlot::tune, -24, 24, 1},
-                          SlotField{"Slot level", &KitSlot::level, 0, 1, 0.02f},
-                          SlotField{"Slot pan", &KitSlot::pan, -1, 1, 0.05f}}) {
-        Row r;
-        r.label = f.label;
-        r.value = [&app, track, k, f] {
-          float v = app.project().tracks[size_t(track)].sampler.kit[k].*(f.member);
-          char b[24];
-          if (f.member == &KitSlot::tune) std::snprintf(b, sizeof b, "%+.0f st", v);
-          else if (f.member == &KitSlot::pan) std::snprintf(b, sizeof b, "%+.0f", v * 100);
-          else std::snprintf(b, sizeof b, "%.0f%%", v * 100);
-          return std::string(b);
-        };
-        r.fraction = [&app, track, k, f] {
-          return (app.project().tracks[size_t(track)].sampler.kit[k].*(f.member) - f.lo) / (f.hi - f.lo);
-        };
-        r.adjust = [change, k, f](int step, bool coarse) {
-          change([&](Track& tr) {
-            float& v = tr.sampler.kit[k].*(f.member);
-            v = std::max(f.lo, std::min(f.hi, v + step * f.step * (coarse ? (f.member == &KitSlot::tune ? 12 : 5) : 1)));
-          });
-        };
-        out.push_back(r);
-      }
-      Row choke;
-      choke.label = "Choke group";
-      choke.value = [&app, track, k] {
-        int g = app.project().tracks[size_t(track)].sampler.kit[k].choke;
-        return g ? std::to_string(g) : std::string("None");
-      };
-      choke.adjust = [change, k](int step, bool) {
-        change([&](Track& tr) { tr.sampler.kit[k].choke = std::max(0, std::min(4, tr.sampler.kit[k].choke + step)); });
-      };
-      out.push_back(choke);
-      Row decay;
-      decay.label = "Slot decay";
-      decay.value = [&app, track, k] {
-        const float secs = kit_decay_seconds(app.project().tracks[size_t(track)].sampler.kit[k].decay);
-        if (secs <= 0) return std::string("Full");
-        char b[24];
-        if (secs < 1) std::snprintf(b, sizeof b, "%.0f ms", secs * 1000);
-        else std::snprintf(b, sizeof b, "%.1f s", secs);
-        return std::string(b);
-      };
-      decay.fraction = [&app, track, k] { return app.project().tracks[size_t(track)].sampler.kit[k].decay; };
-      decay.adjust = [change, k](int step, bool coarse) {
-        change([&](Track& tr) {
-          float& v = tr.sampler.kit[k].decay;
-          v = std::max(0.0f, std::min(1.0f, v + step * (coarse ? 0.1f : 0.02f)));
-        });
-      };
-      decay.reset = [change, k] { change([k](Track& tr) { tr.sampler.kit[k].decay = 1; }); };
-      out.push_back(decay);
-      // This drum's own sends, on top of the track's (the Mix screen's): a snare to the reverb, say.
-      for (SlotField f : {SlotField{"Slot reverb", &KitSlot::send_reverb, 0, 1, 0.02f},
-                          SlotField{"Slot delay", &KitSlot::send_delay, 0, 1, 0.02f},
-                          SlotField{"Slot chorus", &KitSlot::send_chorus, 0, 1, 0.02f}}) {
-        Row r;
-        r.label = f.label;
-        r.value = [&app, track, k, f] {
-          const float v = app.project().tracks[size_t(track)].sampler.kit[k].*(f.member);
-          if (v <= 0) return std::string("Off");
-          char b[24];
-          std::snprintf(b, sizeof b, "%.0f%%", v * 100);
-          return std::string(b);
-        };
-        r.fraction = [&app, track, k, f] { return app.project().tracks[size_t(track)].sampler.kit[k].*(f.member); };
-        r.adjust = [change, k, f](int step, bool coarse) {
-          change([&](Track& tr) {
-            float& v = tr.sampler.kit[k].*(f.member);
-            v = std::max(f.lo, std::min(f.hi, v + step * f.step * (coarse ? 5 : 1)));
-          });
-        };
-        r.reset = [change, k, f] { change([k, f](Track& tr) { tr.sampler.kit[k].*(f.member) = 0; }); };
-        out.push_back(r);
-      }
     }
-    for (ParamId id : {kParamAttack, kParamDecayTime, kParamSustain, kParamRelease}) out.push_back(param_row(id));
+    push_matrix_row();
+    return out;
   }
-  out.push_back(param_row(kParamFilterType));
-  if (t.tone.filter == FilterType::LowHighPass) {  // two cutoffs, no resonance
-    out.push_back(param_row(kParamCutoff, "LP cutoff"));
-    out.push_back(param_row(kParamHpCutoff));
-  } else {
-    out.push_back(param_row(kParamCutoff));
-    out.push_back(param_row(kParamResonance));
-  }
-  out.push_back(param_row(kParamDrive));
-  Row voices;
-  voices.label = t.instrument == InstrumentType::Sampler && t.sampler.mode == SamplerMode::Kit ? "Voices per drum" : "Voices";
-  voices.value = [&app, track] {
-    const Track& tr = app.project().tracks[size_t(track)];
-    const bool grain = tr.instrument == InstrumentType::Sampler && tr.sampler.mode == SamplerMode::Grain;
-    return voices_label(grain ? std::clamp(tr.voices, 1, kGrainHeldVoices) : tr.voices);
-  };
-  voices.adjust = [&app, track](int step, bool) {
-    const Track& tr = app.project().tracks[size_t(track)];
-    const bool grain = tr.instrument == InstrumentType::Sampler && tr.sampler.mode == SamplerMode::Grain;
-    const int voices = grain ? std::clamp(std::clamp(tr.voices, 1, kGrainHeldVoices) + step, 1, kGrainHeldVoices)
-                             : tr.voices + step;
-    app.history().set_track_flags(track, tr.mute, tr.solo, voices);
-  };
-  out.push_back(voices);
-  out.push_back(timing);
-  out.push_back(swing);
-
-  if (has_sound_preset(t)) {
-    Row matrix;
-    matrix.label = "Mod Matrix";
-    matrix.value = [&app, track] {
-      int n = 0;
-      for (const auto& r : app.project().tracks[size_t(track)].matrix.routes) n += r.source != 0;
-      return std::to_string(n) + " / 8    L1+A";
-    };
-    matrix.press = [this] { open_matrix(); };
-    out.push_back(matrix);
-  }
-  // Legacy slots still belong to imported tracks and can be edited independently.
-  // Modulators.
-  const std::vector<ParamId> dests = mod_destinations(t.instrument, t.sampler.mode == SamplerMode::Grain);
-  for (int i = 0; i < kModulators; ++i) {
-    const Modulator& m = t.mods[i];
-    auto mod_change = [change, i](const std::function<void(Modulator&)>& f) { change([&](Track& tr) { f(tr.mods[i]); }); };
-    Row type;
-    type.label = "Modulator " + std::to_string(i + 1);
-    type.value = [&app, track, i] { return std::string(mod_type_name(app.project().tracks[size_t(track)].mods[i].type)); };
-    type.adjust = [mod_change, dests](int step, bool) {
-      mod_change([&](Modulator& mm) {
-        mm.type = ModType((int(mm.type) + step + 5) % 5);
-        if (mm.dest == kParamNone || std::find(dests.begin(), dests.end(), mm.dest) == dests.end()) mm.dest = dests.size() > 1 ? dests[1] : dests[0];
-      });
-    };
-    type.reset = [mod_change] { mod_change([](Modulator& mm) { mm = Modulator{}; }); };
-    out.push_back(type);
-    if (m.type == ModType::Off) continue;
-    Row dest;
-    dest.label = "    to";
-    dest.value = [&app, track, i] {
-      const ParamInfo* info = param_info(app.project().tracks[size_t(track)].mods[i].dest);
-      return std::string(info ? info->name : "-");
-    };
-    dest.adjust = [mod_change, dests](int step, bool) {
-      mod_change([&](Modulator& mm) {
-        auto it = std::find(dests.begin(), dests.end(), mm.dest);
-        int idx = it == dests.end() ? 0 : int(it - dests.begin());
-        mm.dest = dests[size_t((idx + step + int(dests.size())) % int(dests.size()))];
-      });
-    };
-    out.push_back(dest);
-    Row depth;
-    depth.label = "    depth";
-    depth.value = [&app, track, i] {
-      char b[16];
-      std::snprintf(b, sizeof b, "%+.0f%%", app.project().tracks[size_t(track)].mods[i].depth * 100);
-      return std::string(b);
-    };
-    depth.fraction = [&app, track, i] { return (app.project().tracks[size_t(track)].mods[i].depth + 1) / 2; };
-    depth.adjust = [mod_change](int step, bool coarse) {
-      mod_change([&](Modulator& mm) { mm.depth = std::max(-1.0f, std::min(1.0f, mm.depth + step * (coarse ? 0.1f : 0.01f))); });
-    };
-    out.push_back(depth);
-    auto unit_row = [&](const char* label, float Modulator::*member, bool time) {
-      Row r;
-      r.label = label;
-      r.value = [&app, track, i, member, time] {
-        float v = app.project().tracks[size_t(track)].mods[i].*member;
-        if (time) return format_param(kParamAttack, v);
-        return lfo_rate_text(app.project().tracks[size_t(track)].mods[i]);
-      };
-      r.fraction = [&app, track, i, member] { return app.project().tracks[size_t(track)].mods[i].*member; };
-      r.adjust = [mod_change, member](int step, bool coarse) {
-        mod_change([&](Modulator& mm) { mm.*member = std::max(0.0f, std::min(1.0f, mm.*member + step * (coarse ? 0.1f : 0.01f))); });
-      };
-      return r;
-    };
-    if (m.type == ModType::Envelope) {
-      out.push_back(unit_row("    attack", &Modulator::attack, true));
-      out.push_back(unit_row("    decay", &Modulator::decay, true));
-    } else if (m.type == ModType::Lfo) {
-      Row shape;
-      shape.label = "    shape";
-      shape.value = [&app, track, i] { return std::string(lfo_shape_name(app.project().tracks[size_t(track)].mods[i].shape)); };
-      shape.adjust = [mod_change](int step, bool) { mod_change([&](Modulator& mm) { mm.shape = LfoShape((int(mm.shape) + step + 5) % 5); }); };
-      out.push_back(shape);
-      Row rate = unit_row("    rate", &Modulator::rate, false);
-      if (m.sync)  // synced rates are steps: 4 bars ... 1/16
-        rate.adjust = [mod_change](int step, bool) {
-          mod_change([&](Modulator& mm) { mm.rate = std::max(0.0f, std::min(1.0f, std::round(mm.rate * 6 + step) / 6)); });
-        };
-      out.push_back(rate);
-      Row sync;
-      sync.label = "    sync to tempo";
-      sync.value = [&app, track, i] { return std::string(app.project().tracks[size_t(track)].mods[i].sync ? "On" : "Off"); };
-      sync.adjust = [mod_change](int, bool) { mod_change([](Modulator& mm) { mm.sync = !mm.sync; }); };
-      out.push_back(sync);
-      // Each note: restarts with every note. Otherwise one LFO for the whole track, running across
-      // notes: free from when playback starts, or (synced) following the song position.
-      Row phase;
-      phase.label = "    phase";
-      phase.value = [&app, track, i] {
-        const Modulator& mm = app.project().tracks[size_t(track)].mods[i];
-        return std::string(mm.retrigger ? "Each note" : mm.sync ? "Follow song" : "Free run");
-      };
-      phase.adjust = [mod_change](int, bool) { mod_change([](Modulator& mm) { mm.retrigger = !mm.retrigger; }); };
-      out.push_back(phase);
-    }
-  }
-  return out;
 }
 
 int InstrumentView::audition_note() const {
@@ -817,6 +1065,38 @@ void InstrumentView::handle_input() {
   if (plugins_open_) return plugins_input();
 #endif
   const InputTracker& in = app_.input();
+  // Bare-tap L1/R1 switches SOUND tabs; chords (e.g. L1+A/X/Y or R1+arrows) cancel the pending tap.
+  if (in.pressed(kL)) {
+    page_prev_pending_ = !in.held(kR);
+    page_next_pending_ = false;
+  }
+  if (in.pressed(kR)) {
+    page_next_pending_ = !in.held(kL);
+    page_prev_pending_ = false;
+  }
+  if (in.pressed(kUp | kDown | kLeft | kRight | kA | kB | kX | kY | kSelect | kStart | kMenu | kL2 | kR2)) {
+    page_prev_pending_ = page_next_pending_ = false;
+  }
+  if (in.released(kL) && page_prev_pending_) {
+    page_prev_pending_ = false;
+    if (has_sound_tabs()) {
+      page_ = SoundPage((int(page_) + kSoundPageCount - 1) % kSoundPageCount);
+      sel_ = 0;
+      top_ = 0;
+      app_.invalidate(app_.content_rect());
+      return;
+    }
+  }
+  if (in.released(kR) && page_next_pending_) {
+    page_next_pending_ = false;
+    if (has_sound_tabs()) {
+      page_ = SoundPage((int(page_) + 1) % kSoundPageCount);
+      sel_ = 0;
+      top_ = 0;
+      app_.invalidate(app_.content_rect());
+      return;
+    }
+  }
   std::vector<Row> list = rows();
   const int n = int(list.size());
   sel_ = std::max(0, std::min(sel_, n - 1));
@@ -861,8 +1141,15 @@ void InstrumentView::open_sound_actions() {
       [this, track] { app_.open_sound_presets(track); }});
     fields.push_back({"Audition", [] { return std::string("Sound browser"); },
       nullptr, [this] { app_.open_collection_browser(); }});
+    fields.push_back({"Choose engine", [this, track] {
+        const auto& tr = app_.project().tracks[size_t(track)];
+        return std::string(App::sound_category_name(tr));
+      }, nullptr, [this, track] { app_.open_engine_picker(track); }});
+    fields.push_back({"Sound macros", [] { return std::string("L1+Y"); }, nullptr,
+      [this] { app_.open_voice_macros(); }});
     fields.push_back({"Edit sound", [] { return std::string("Sound controls"); }, nullptr, [this] {
-      app_.close_inspector(); // Jump to the first editable sound parameter in the existing editor.
+      app_.close_inspector(); // Jump to the first editable sound parameter on the Main tab.
+      set_sound_page(SoundPage::Main);
       const auto list = rows();
       for (int i = 3; i < int(list.size()); ++i) {
         if (list[size_t(i)].adjust) { sel_ = i; app_.invalidate(app_.content_rect()); break; }
@@ -874,6 +1161,11 @@ void InstrumentView::open_sound_actions() {
     }});
     fields.push_back({"Save preset", [] { return std::string("Current sound"); }, nullptr,
       [this, track] { app_.save_sound_preset(track); }});
+  } else {
+    fields.push_back({"Choose engine", [this, track] {
+        const auto& tr = app_.project().tracks[size_t(track)];
+        return std::string(App::sound_category_name(tr));
+      }, nullptr, [this, track] { app_.open_engine_picker(track); }});
   }
   fields.push_back({"Track settings", [] { return std::string("Engine / mixer"); }, nullptr,
     [this, track] {
@@ -912,8 +1204,8 @@ std::vector<Hint> InstrumentView::hints() const {
     return {{"A", "open/pick"}, {"Y", "listen"}, {"B", "up a folder"}, {"X", "cancel"}, {"Left/Right", "top/end"},
             {"R+Up/Down", "by 10"}};
   if (app_.input().held(kL)) return {{"L1+A", "Matrix"}, {"L1+X", "Sounds"}, {"L1+Y", "Sound macros"}};
-  return {{"L1+X", "Sounds"}, {"L1+Y", "Macros"}, {"A", "browse"}, {"B", "reset"}, {"Y", "listen"},
-          {"X", "sound menu"}};
+  return {{"L1/R1", "tab"}, {"L1+X", "Sounds"}, {"L1+Y", "Macros"}, {"A", "open"}, {"B", "reset"}, {"Y", "listen"},
+          {"X", "menu"}};
 }
 
 void InstrumentView::tick() {
@@ -990,9 +1282,25 @@ void InstrumentView::draw(Canvas& c) {
   const Font& fb = Font::get(FontFace::CondensedBold, app_.u(kText + 2));
   const float sp = app_.u(kCapsSpacing);
 
-  // Settings list on the left; the selected row an ink block.
-  const int list_w = content.w * 52 / 100;
-  Rect list_r{content.x, content.y, list_w, content.h};
+  // 5-tab strip above the settings list on the left.
+  const Rect list_r = list_rect();
+  if (has_sound_tabs()) {
+    const Rect tr = sound_tabs_rect();
+    c.fill(tr, th.header);
+    const Font& tf = Font::get(FontFace::CondensedBold, app_.u(kSmall - 1));
+    static const char* const kSynthTabs[kSoundPageCount] = {"OSC", "MACRO", "FILTER", "ENV", "TRACK"};
+    static const char* const kSamplerTabs[kSoundPageCount] = {"SAMPLE", "PLAY", "FILTER", "ENV", "MACRO"};
+    const char* const* names = t.instrument == InstrumentType::Macro ? kSynthTabs : kSamplerTabs;
+    for (int i = 0; i < kSoundPageCount; ++i) {
+      const int x0 = tr.x + tr.w * i / kSoundPageCount;
+      const int x1 = tr.x + tr.w * (i + 1) / kSoundPageCount;
+      const bool active = i == int(page_);
+      if (active) c.fill(Rect{x0, tr.y, x1 - x0, tr.h}, th.chip_active);
+      c.text(tf, x0 + (x1 - x0 - tf.measure(names[i])) / 2, tf.baseline_in(tr.y, tr.h), names[i],
+             active ? th.chip_active_text : th.text_secondary);
+    }
+    c.fill(Rect{tr.x, tr.bottom() - 1, tr.w, std::max(1, int(app_.u(1)))}, th.divider);
+  }
   c.fill(list_r, th.background);
   const int row_h = int(app_.u(kRowH));
   const int visible = std::max(1, (list_r.h - int(app_.u(8))) / row_h);
@@ -1044,9 +1352,17 @@ void InstrumentView::draw(Canvas& c) {
     }
     return;
   }
-  // The envelope while one of its settings is chosen; otherwise the instrument.
+  // The envelope while one of its settings is chosen; otherwise the active tab's visual.
   const ParamId selected = sel_ >= 0 && sel_ < int(list.size()) ? list[size_t(sel_)].param : kParamNone;
-  if (selected == kParamAttack || selected == kParamDecayTime || selected == kParamSustain || selected == kParamRelease) {
+  if (has_sound_tabs() && page_ == SoundPage::Filter) {
+    draw_filter(c, pic, t, selected);
+  } else if (has_sound_tabs() && page_ == SoundPage::Env) {
+    if (t.instrument == InstrumentType::Macro && t.tone.amp_mode == 0) draw_lpg(c, pic, t, selected);
+    else draw_adsr(c, pic, t, selected);
+  } else if (has_sound_tabs() && ((t.instrument == InstrumentType::Macro && page_ == SoundPage::Macro) ||
+                                  (t.instrument == InstrumentType::Sampler && page_ == SoundPage::Track))) {
+    draw_macro_dashboard(c, pic, t);
+  } else if (selected == kParamAttack || selected == kParamDecayTime || selected == kParamSustain || selected == kParamRelease) {
     draw_adsr(c, pic, t, selected);
   } else if (selected == kParamFilterType || selected == kParamCutoff || selected == kParamResonance ||
              selected == kParamHpCutoff) {
@@ -1077,38 +1393,114 @@ void InstrumentView::draw(Canvas& c) {
 
 void InstrumentView::draw_macro(Canvas& c, const Rect& r, const Track& t) {
   const Theme& th = app_.theme();
-  const Font& big = Font::get(FontFace::CondensedBold, app_.u(26));
+  const Font& big = Font::get(FontFace::CondensedBold, app_.u(24));
   const Font& label = Font::get(FontFace::CondensedSemiBold, app_.u(kText));
   const Font& value = Font::get(FontFace::CondensedBold, app_.u(kText + 2));
   const float sp = app_.u(0.6f);
   const int x = r.x + int(app_.u(16));
   const int w = r.w - int(app_.u(32));
-  int y = r.y + int(app_.u(26));
-  char num[16];
-  std::snprintf(num, sizeof num, "ENGINE %d", t.macro.engine + 1);
+  int y = r.y + int(app_.u(22));
+  std::string cat = caps(synth_category_name(synth_engine_category(t.macro.engine)));
+  char num[48];
+  std::snprintf(num, sizeof num, "%s  ·  #%d", cat.c_str(), t.macro.engine + 1);
   c.text(label, x, y, num, th.text_secondary, sp);
-  y += int(app_.u(30));
+  y += int(app_.u(26));
   // The engine's name, large, shrinking to fit.
   std::string name = caps(PlaitsVoice::engine_name(t.macro.engine));
   const Font* nf = &big;
-  if (nf->measure(name.c_str()) > w) nf = &Font::get(FontFace::CondensedBold, app_.u(20));
+  if (nf->measure(name.c_str()) > w) nf = &Font::get(FontFace::CondensedBold, app_.u(19));
   while (name.size() > 1 && nf->measure(name.c_str()) > w) name.pop_back();
   c.text(*nf, x, y, name.c_str(), th.track_ink(int(t.colour)));
-  y += int(app_.u(32));
-  // The three main controls, large: a thick bar in the track's colour with an ink mark at the value.
+  y += int(app_.u(28));
+  // The three main oscillator controls with engine-specific semantic names.
   const Color col = app_.track_colour(app_.track());
-  for (auto [name_c, v] : {std::pair<const char*, float>{"HARMONICS", t.macro.harmonics},
-                           {"TIMBRE", t.macro.timbre}, {"MORPH", t.macro.morph}}) {
-    c.text(label, x, y, name_c, th.text_secondary, sp);
-    char vb[16];
-    std::snprintf(vb, sizeof vb, "%.2f", v);
-    c.text(value, x + w - value.measure(vb), y, vb, th.text);
-    Rect bar{x, y + int(app_.u(6)), w, int(app_.u(10))};
+  for (auto [pid, v] : {std::pair<ParamId, float>{kParamHarmonics, t.macro.harmonics},
+                        {kParamTimbre, t.macro.timbre}, {kParamMorph, t.macro.morph}}) {
+    const std::string lbl = caps(synth_param_label(t.macro.engine, pid));
+    c.text(label, x, y, lbl.c_str(), th.text_secondary, sp);
+    std::string vb = format_track_param(t, pid, v);
+    c.text(value, x + w - value.measure(vb.c_str()), y, vb.c_str(), th.text);
+    Rect bar{x, y + int(app_.u(5)), w, int(app_.u(9))};
     c.fill(bar, th.grid_step);
-    c.fill(Rect{bar.x, bar.y, int(bar.w * v), bar.h}, col);
+    c.fill(Rect{bar.x, bar.y, int(bar.w * std::clamp(v, 0.f, 1.f)), bar.h}, col);
     const int mw = std::max(2, int(app_.u(2)));
-    c.fill(Rect{bar.x + int(bar.w * v) - mw / 2, bar.y - int(app_.u(2)), mw, bar.h + int(app_.u(4))}, th.text);
-    y += int(app_.u(44));
+    c.fill(Rect{bar.x + int(bar.w * std::clamp(v, 0.f, 1.f)) - mw / 2, bar.y - int(app_.u(2)), mw, bar.h + int(app_.u(4))}, th.text);
+    y += int(app_.u(38));
+  }
+  // Show active Mod Matrix macros right on the sound card so users immediately see their sound-shaping controls.
+  const unsigned mask = t.matrix.mask();
+  if ((mask & ((1u << MMacro1) | (1u << MMacro2))) && y + int(app_.u(76)) < r.bottom()) {
+    c.hline(x, x + w, y - int(app_.u(6)), th.divider);
+    y += int(app_.u(8));
+    for (int j = 0; j < 2; ++j) {
+      if (!(mask & (1u << (MMacro1 + j)))) continue;
+      const float mv = std::clamp(t.matrix.macro[size_t(j)], -1.f, 1.f);
+      const std::string ml = "M" + std::to_string(j + 1) + "  " + caps(t.matrix.names[size_t(j)]);
+      char mb[16];
+      std::snprintf(mb, sizeof mb, "%+.0f%%", mv * 100.f);
+      c.text(label, x, y, ml.c_str(), th.text_secondary, sp);
+      c.text(value, x + w - value.measure(mb), y, mb, th.text);
+      Rect bar{x, y + int(app_.u(5)), w, int(app_.u(8))};
+      c.fill(bar, th.grid_step);
+      const int mid = bar.x + bar.w / 2;
+      const int span = int(std::abs(mv) * (bar.w / 2));
+      if (span > 0) c.fill(Rect{mv >= 0 ? mid : mid - span, bar.y, span, bar.h}, Color::rgb(0x986AC6));
+      c.fill(Rect{mid - 1, bar.y - int(app_.u(1)), 2, bar.h + int(app_.u(2))}, th.text);
+      y += int(app_.u(34));
+    }
+  }
+}
+
+void InstrumentView::draw_macro_dashboard(Canvas& c, const Rect& r, const Track& t) {
+  const Theme& th = app_.theme();
+  const Font& title = Font::get(FontFace::CondensedBold, app_.u(kText + 4));
+  const Font& label = Font::get(FontFace::CondensedSemiBold, app_.u(kSmall));
+  const Font& value = Font::get(FontFace::CondensedBold, app_.u(kText));
+  const Font& tiny = Font::get(FontFace::Regular, app_.u(kSmall - 1));
+  const float sp = app_.u(0.5f);
+  const int x = r.x + int(app_.u(14));
+  const int w = r.w - int(app_.u(28));
+  int y = r.y + int(app_.u(18));
+  c.text(title, x, y, "SOUND MACROS", th.text, sp);
+  y += int(app_.u(16));
+  c.text(tiny, x, y, "PLAY: STICKS  /  L1+R1 LOCK", th.text_secondary);
+  y += int(app_.u(12));
+  const unsigned mask = t.matrix.mask();
+  const int card_h = std::max(int(app_.u(38)), (r.bottom() - y - int(app_.u(12))) / kMatrixMacros);
+  for (int j = 0; j < kMatrixMacros; ++j) {
+    const int cy = y + j * card_h;
+    const bool routed = (mask & (1u << (MMacro1 + j))) != 0;
+    const float mv = std::clamp(t.matrix.macro[size_t(j)], -1.f, 1.f);
+    const std::string ml = "M" + std::to_string(j + 1) + "  " + caps(t.matrix.names[size_t(j)]);
+    char mb[16];
+    if (routed) std::snprintf(mb, sizeof mb, "%+.0f%%", mv * 100.f);
+    else std::snprintf(mb, sizeof mb, "--");
+    c.text(label, x, cy + int(app_.u(11)), ml.c_str(), routed ? th.text : th.text_secondary, sp);
+    c.text(value, x + w - value.measure(mb), cy + int(app_.u(11)), mb, routed ? th.text : th.text_secondary);
+    Rect bar{x, cy + int(app_.u(15)), w, int(app_.u(7))};
+    c.fill(bar, th.grid_step);
+    const int mid = bar.x + bar.w / 2;
+    if (routed) {
+      const int span = int(std::abs(mv) * (bar.w / 2));
+      if (span > 0) c.fill(Rect{mv >= 0 ? mid : mid - span, bar.y, span, bar.h}, Color::rgb(0x986AC6));
+    }
+    c.fill(Rect{mid - 1, bar.y - int(app_.u(1)), 2, bar.h + int(app_.u(2))}, th.text);
+    std::string dests;
+    for (const auto& rt : t.matrix.routes) {
+      if (rt.source != MMacro1 + j || rt.bypass) continue;
+      if (!dests.empty()) dests += " · ";
+      const char* nm = nullptr;
+      if (t.instrument == InstrumentType::Macro &&
+          (rt.dest == kParamHarmonics || rt.dest == kParamTimbre || rt.dest == kParamMorph)) {
+        nm = synth_param_label(t.macro.engine, ParamId(rt.dest));
+      } else if (const ParamInfo* info = param_info(ParamId(rt.dest))) {
+        nm = info->name;
+      }
+      dests += nm ? caps(nm) : "?";
+    }
+    if (dests.empty()) dests = "Assign in Mod Matrix (L1+A)";
+    const std::string fitted = fit_text(tiny, dests, float(w));
+    c.text(tiny, x, cy + int(app_.u(32)), fitted.c_str(), th.text_secondary);
   }
 }
 
@@ -1359,6 +1751,11 @@ void InstrumentView::draw_filter(Canvas& c, const Rect& r, const Track& t, Param
     switch (type) {
       case FilterType::Off: break;
       case FilterType::LowPass: m = section(f, fc, q, 0); break;
+      case FilterType::LowPass24: {
+        const float q24 = std::max(0.7071f, std::sqrt(q));
+        m = section(f, fc, q24, 0) * section(f, fc, q24, 0);
+        break;
+      }
       case FilterType::BandPass: m = section(f, fc, q, 1); break;
       case FilterType::HighPass: m = section(f, fc, q, 2); break;
       case FilterType::LowHighPass: m = section(f, fc, 0.7071f, 0) * section(f, fh, 0.7071f, 2); break;
@@ -1770,9 +2167,23 @@ void InstrumentView::draw_plugin(Canvas& c, const Rect& r, const Track& t) {
 // --- The pointer ------------------------------------------------------------------------------
 // Where things are, as draw() lays them out.
 
+bool InstrumentView::has_sound_tabs() const {
+#if TWILL_PLUGINS
+  if (plugins_open_) return false;
+#endif
+  return !recorder_open_ && !browser_open_ && has_sound_preset(app_.project().tracks[size_t(app_.track())]);
+}
+
+Rect InstrumentView::sound_tabs_rect() const {
+  if (!has_sound_tabs()) return Rect{};
+  const Rect content = app_.content_rect();
+  return Rect{content.x, content.y, content.w * 52 / 100, int(app_.u(kSoundTabH))};
+}
+
 Rect InstrumentView::list_rect() const {
   const Rect content = app_.content_rect();
-  return Rect{content.x, content.y, content.w * 52 / 100, content.h};
+  const int th = has_sound_tabs() ? int(app_.u(kSoundTabH)) : 0;
+  return Rect{content.x, content.y + th, content.w * 52 / 100, content.h - th};
 }
 
 Rect InstrumentView::picture_rect() const {
@@ -1810,6 +2221,9 @@ int InstrumentView::find_row(const char* label) {
   const std::vector<Row> list = current_rows();
   for (size_t i = 0; i < list.size(); ++i)
     if (list[i].label == label) return int(i);
+  for (size_t i = 0; i < list.size(); ++i)
+    if (list[i].param != kParamNone)
+      if (const ParamInfo* info = param_info(list[i].param); info && std::strcmp(info->name, label) == 0) return int(i);
   return -1;
 }
 
@@ -1876,15 +2290,17 @@ void InstrumentView::pointer(const Gesture& g) {
     if (y == 0) {
       matrix_page_ = std::clamp((g.x - r.x) * 8 / r.w, 0, 7);
       matrix_field_ = matrix_col_ = 0;
-    } else if (y >= 2 && y <= 9) {
-      if (matrix_page_) {
-        matrix_field_ = y - 2;
-        matrix_key(g.x < r.x + r.w / 2 ? kLeft : kRight, g.shift);
-      } else {
-        matrix_row_ = y - 2;
-        matrix_col_ = (g.x - r.x) * 100 / r.w < 29 ? 1 : (g.x - r.x) * 100 / r.w < 63 ? 2 : 0;
-        if (g.taps > 1) matrix_key(kRight, g.shift);
-      }
+      matrix_name_edit_ = false;
+      matrix_char_ = 0;
+    } else if (matrix_page_ == 0 && y >= 2 && y < 10) {
+      matrix_row_ = y - 2;
+      matrix_col_ = (g.x - r.x) * 100 / r.w < 29 ? 1 : (g.x - r.x) * 100 / r.w < 63 ? 2 : 0;
+      if (g.taps > 1) matrix_key(kRight, g.shift);
+    } else if (matrix_page_ > 0 && y >= 2 && y < 6) {
+      matrix_field_ = y - 2;
+      matrix_name_edit_ = false;
+      matrix_char_ = 0;
+      matrix_key(g.x < r.x + r.w / 2 ? kLeft : kRight, g.shift);
     } else
       matrix_key(kY, false);
     app_.invalidate(r);
@@ -1923,6 +2339,15 @@ void InstrumentView::pointer_list(const Gesture& g) {
       press_was_selected_ = press_acted_ = false;
       slide_ = Slide::Off;
       if (!content.contains(g.x, g.y)) return;
+      if (has_sound_tabs() && sound_tabs_rect().contains(g.x, g.y)) {
+        const Rect tr = sound_tabs_rect();
+        const int idx = std::clamp((g.x - tr.x) * kSoundPageCount / std::max(1, tr.w), 0, kSoundPageCount - 1);
+        page_ = SoundPage(idx);
+        sel_ = 0;
+        top_ = 0;
+        app_.invalidate(content);
+        return;
+      }
       // The recorder's picture: one big button (A; in Keep?, Y: play). While the speakers card is
       // up, a press records anyway (a right-click: stops the song first, as B).
       if (recorder_open_ && recorder_) {

@@ -137,6 +137,7 @@ class EditHistory {
   // Replace only the intersection with [begin,end); null clears that slice.
   bool edit_action(size_t index, PerformanceAction expected, Tick begin, Tick end,
                    std::optional<PerformanceAction> replacement, uint64_t revision, std::string& why);
+  bool set_actions(std::vector<PerformanceAction> next, const char* label = "Record perform FX");
   bool resize_fill_row(int row, uint8_t bars);
   bool erase_fill_clip(SessionSlotKey key);
   bool set_song(uint64_t expected_epoch, const std::vector<SongSection>& sections);

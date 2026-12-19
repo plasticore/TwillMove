@@ -9,6 +9,8 @@
 
 namespace twill {
 
+struct SampleData;
+
 class Resampler {
  public:
   // Ready to turn `in_rate` into `out_rate` (allocates; call from wherever the rates are learned,
@@ -24,6 +26,9 @@ class Resampler {
 
   static constexpr int kHalfTaps = 16;  // taps either side of the point between input frames
   static constexpr int kPhases = 256;   // table rows, between one input frame and the next
+
+  // Offline pitch-preserving WSOLA time-stretch of [begin, end) into `target_frames` interleaved stereo floats.
+  std::vector<float> time_stretch_ola(const SampleData& src, int begin, int end, int target_frames);
 
  private:
   int in_rate_ = 0, out_rate_ = 0;

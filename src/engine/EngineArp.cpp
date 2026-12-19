@@ -19,7 +19,8 @@ Binding binding(const Snapshot& s, SessionSlotKey key, ClipId id) {
     const auto& t = s.tracks[ti];
     if (t.track_id != key.track || !t.audible) return {};
     if (t.instrument != InstrumentType::Macro &&
-        !(t.instrument == InstrumentType::Sampler && t.sampler.mode == SamplerMode::Single &&
+        !(t.instrument == InstrumentType::Sampler &&
+          (t.sampler.mode == SamplerMode::Single || t.sampler.mode == SamplerMode::Grain) &&
           t.sample && t.sample->frames >= 2)) return {};
     if (key.scene) {
       for (int r = 0; r < SessionGrid::kScenes; ++r)

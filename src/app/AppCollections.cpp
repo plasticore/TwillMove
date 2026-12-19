@@ -406,7 +406,7 @@ void App::open_voice_macros() {
   const auto identity = t.mix_track_id;
   const int index = track_;
   std::vector<InspectorField> fields;
-  for (int i = 0; i < 2; ++i) {
+  for (int i = 0; i < kMatrixMacros; ++i) {
     if (t.matrix.mask() & (1u << (MMacro1 + i))) {
       auto set = [this, index, identity, i](int dir, bool coarse) {
         if (track_ != index || index >= int(project_.tracks.size()) ||
@@ -415,7 +415,7 @@ void App::open_voice_macros() {
           return;
         }
         auto tr = project_.tracks[index];
-        auto& v = tr.matrix.macro[i];
+        auto& v = tr.matrix.macro[size_t(i)];
         v = dir ? std::clamp(v + dir * (coarse ? .2f : .05f), -1.f, 1.f) : 0;
         history_.change_track(index, tr);
         if (!engine_->playing()) {
@@ -423,14 +423,31 @@ void App::open_voice_macros() {
           listen(index);
         }
       };
-      fields.push_back({"M" + std::to_string(i + 1) + " " + t.matrix.names[i],
+      fields.push_back({"M" + std::to_string(i + 1) + " " + t.matrix.names[size_t(i)],
                         [this, index, i] {
-                          return std::to_string(int(std::round(project_.tracks[index].matrix.macro[i] * 100))) +
+                          if (index < 0 || index >= int(project_.tracks.size())) return std::string("-");
+                          return std::to_string(int(std::round(project_.tracks[size_t(index)].matrix.macro[size_t(i)] * 100))) +
                                  "%";
                         },
                         set, [set] { set(0, false); }});
+      std::string targets;
+      for (const auto& r : t.matrix.routes) {
+        if (r.source != MMacro1 + i || r.bypass) continue;
+        std::string dn = r.dest == MXMix ? "Main/Aux"
+                       : r.dest == MXRate ? "LFO1 rate"
+                       : r.dest == MXDepth ? "LFO1 depth"
+                       : r.dest == MXSpray ? "Spray"
+                       : r.dest == MXScatter ? "Scatter"
+                       : r.dest == MXSpread ? "Spread"
+                       : param_name(t, ParamId(r.dest));
+        if (!targets.empty()) targets += ", ";
+        targets += dn;
+      }
+      if (!targets.empty())
+        fields.push_back({"Drives: " + targets, [] { return std::string(); }, nullptr, nullptr, true});
       continue;
     }
+    if (i >= 2) continue;
     const auto target = i ? PerformanceTarget::Macro2 : PerformanceTarget::Macro1;
     const auto param = performance_macro_param(t.instrument, target);
     const std::string label = voice ? (i ? voice->macro2 : voice->macro1) : param_name(t, param);
@@ -459,7 +476,7 @@ void App::open_voice_macros() {
     fields.push_back({"Lane: " + param_name(t, performance_param(target)), [] { return std::string(); }, nullptr, nullptr, true});
   }
   fields.push_back({"L/R: set    A: center", [] { return std::string(); }, nullptr, nullptr, true});
-  fields.push_back({"PLAY: R2 + arrows / sticks", [] { return std::string(); }, nullptr, nullptr, true});
+  fields.push_back({"PLAY: sticks  L1+R1: lock macros", [] { return std::string(); }, nullptr, nullptr, true});
   fields.push_back({"REC: Macro 1 / Macro 2 lanes", [] { return std::string(); }, nullptr, nullptr, true});
   open_inspector("Sound macros", std::move(fields), "B: close");
 }

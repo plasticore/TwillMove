@@ -90,9 +90,10 @@ class GroupMixer {
       if (route_can_feed(routes_[track], g + 1)) inserts[g].mark_audition();
   }
 
-  void process_track_insert(int track, InsertProcessor& insert, float* dry, int n) const {
+  void process_track_insert(int track, InsertProcessor& insert, float* dry, int n,
+                            const InsertContext& ctx = {}) const {
     const auto& route = routes_[track];
-    process_gated(insert, dry, n, [&](int frame) {
+    process_gated(insert, dry, n, ctx, [&](int frame) {
       for (int path = 0; path <= kMixGroupCount; ++path)
         if (route.send.value(path, frame) > 0.f && (!path || group_gate_open(path - 1, frame))) return true;
       return false;
@@ -101,14 +102,15 @@ class GroupMixer {
 
   void finish(Buses out, int n, std::array<float, kMixGroupCount>& peaks,
               std::array<InsertProcessor, kMixGroupCount>& inserts,
-              const std::array<const float*, kMixGroupCount>& performance_mute = {}) {
+              const std::array<const float*, kMixGroupCount>& performance_mute = {},
+              const InsertContext& ctx = {}) {
     for (int g = 0; g < kMixGroupCount; ++g) {
       auto& insert = inserts[g];
       if (!touched_[g] && insert.active()) groups_[g].clear(n);
       const auto in = groups_[g].view();
       // Group dry insert comes before group balance/level. The three shared pre-insert
       // sends must not be returned to it or processed a second time.
-      const bool inserted = insert.active() && process_gated(insert, in.dry, n, [&](int frame) {
+      const bool inserted = insert.active() && process_gated(insert, in.dry, n, ctx, [&](int frame) {
         if (!group_gate_open(g, frame)) return false;
         for (int t = 0; t < count_; ++t)
           if (routes_[t].send.value(g + 1, frame) > 0.f) return true;
@@ -182,14 +184,14 @@ class GroupMixer {
   // Inaudibility follows the *same sample* of the same C1 ramp as dry and wet. Reset DSP
   // histories only once a path is closed; a block split cannot alter the first muted sample.
   template<class Gate>
-  static bool process_gated(InsertProcessor& insert, float* dry, int n, Gate&& gate) {
+  static bool process_gated(InsertProcessor& insert, float* dry, int n, const InsertContext& ctx, Gate&& gate) {
     bool audible = false;
     for (int from = 0; from < n;) {
       const bool open = gate(from);
       int to = from + 1;
       while (to < n && gate(to) == open) ++to;
       if (open) {
-        insert.process(dry + 2 * from, to - from);
+        insert.process(dry + 2 * from, to - from, {ctx.beat_phase, from == 0 && ctx.kick_trigger});
         audible = true;
       } else {
         insert.clear();

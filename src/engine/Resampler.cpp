@@ -1,4 +1,5 @@
 #include "engine/Resampler.h"
+#include "engine/Sample.h"
 
 #include <algorithm>
 #include <cmath>
@@ -85,6 +86,82 @@ void Resampler::process(float* out, int frames, Pull pull, void* user) {
     have_ -= drop;
     pos_ -= double(drop);
   }
+}
+
+std::vector<float> Resampler::time_stretch_ola(const SampleData& src, int begin, int end, int target_frames) {
+  if (target_frames <= 0 || src.frames <= 0) return {};
+  begin = std::clamp(begin, 0, src.frames);
+  end = std::clamp(end, 0, src.frames);
+  const int src_len = end - begin;
+  if (src_len <= 0) return std::vector<float>(size_t(target_frames) * 2, 0.0f);
+
+  constexpr int kWin = 1024;
+  constexpr int kHop = 512;
+  constexpr int kSearch = 128;
+
+  std::vector<float> win(kWin);
+  for (int i = 0; i < kWin; ++i) {
+    win[size_t(i)] = 0.5f * (1.0f - float(std::cos(2.0 * kPi * double(i) / double(kWin))));
+  }
+
+  std::vector<float> out(size_t(target_frames) * 2, 0.0f);
+  std::vector<float> norm(size_t(target_frames), 0.0f);
+
+  const double ratio = double(src_len) / double(target_frames);
+  const int num_hops = (target_frames + kHop - 1) / kHop;
+  int prev_src_pos = begin;
+
+  for (int h = 0; h < num_hops; ++h) {
+    const int out_pos = h * kHop;
+    const int nominal = begin + int(std::llround(double(out_pos) * ratio));
+    int best_src = std::clamp(nominal, begin, std::max(begin, end - 1));
+
+    if (h > 0 && src_len > kWin) {
+      const int max_start = end - kWin;
+      const int s_lo = std::clamp(nominal - kSearch, begin, max_start);
+      const int s_hi = std::clamp(nominal + kSearch, begin, max_start);
+      const int ref_start = std::clamp(prev_src_pos + kHop, begin, max_start);
+      float best_corr = -1e30f;
+      best_src = std::clamp(nominal, begin, max_start);
+
+      for (int cand = s_lo; cand <= s_hi; ++cand) {
+        float corr = 0.0f;
+        for (int i = 0; i < kHop; ++i) {
+          const float rl = src.left(ref_start + i);
+          const float rr = src.right(ref_start + i);
+          const float cl = src.left(cand + i);
+          const float cr = src.right(cand + i);
+          corr += rl * cl + rr * cr;
+        }
+        if (corr > best_corr) {
+          best_corr = corr;
+          best_src = cand;
+        }
+      }
+    }
+
+    for (int i = 0; i < kWin; ++i) {
+      const int oi = out_pos + i;
+      if (oi >= target_frames) break;
+      const int si = best_src + i;
+      if (si < begin || si >= end) break;
+      const float w = win[size_t(i)];
+      out[size_t(oi) * 2] += src.left(si) * w;
+      out[size_t(oi) * 2 + 1] += src.right(si) * w;
+      norm[size_t(oi)] += w;
+    }
+    prev_src_pos = best_src;
+  }
+
+  for (int i = 0; i < target_frames; ++i) {
+    const float n = norm[size_t(i)];
+    if (n > 1e-6f) {
+      const float inv = 1.0f / n;
+      out[size_t(i) * 2] *= inv;
+      out[size_t(i) * 2 + 1] *= inv;
+    }
+  }
+  return out;
 }
 
 }  // namespace twill
