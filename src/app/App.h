@@ -208,6 +208,14 @@ class App {
   void open_sound_presets(int track, std::string bank = {});
   std::vector<std::string> atlas_banks(bool kit);
   void open_collection_browser();
+  // Bitwig-style Startup Hub / Projects dashboard.
+  bool startup_open() const { return startup_.open; }
+  void open_startup();
+  void close_startup();
+  void refresh_startup_projects();
+  int startup_tab() const { return startup_.tab; }
+  int startup_selection() const { return startup_.sel; }
+  size_t startup_project_count() const { return startup_.projects.size(); }
   void open_voice_macros();
   void save_sound_preset(int track);  // asks for a name, starting from the track's
   static constexpr const char* kSoundsFolder = "sounds";
@@ -1047,6 +1055,32 @@ class App {
   uint32_t inspector_shoulder_ = 0;
   bool inspector_shoulder_chord_ = false;
   std::function<void()> inspector_back_;
+  // Bitwig-style Startup Hub state.
+  void handle_startup();
+  void draw_startup(Canvas& c);
+  void activate_startup_item();
+  void open_startup_item_menu();
+  bool duplicate_project_file(const std::string& name);
+  bool delete_project_file(const std::string& name);
+  struct StartupProjectEntry {
+    std::string name;
+    float tempo = 0;
+    int tracks = 0;
+    int clips = 0;
+    int key = 0;
+    ScaleType scale = ScaleType::Minor;
+    size_t bytes = 0;
+    bool valid = false;
+  };
+  struct StartupUi {
+    bool open = false;
+    int tab = 0;           // 0=Home, 1=Projects, 2=New, 3=System
+    int sel = 0;
+    int scroll = 0;
+    bool new_demo = true;  // Demo vs Starter in New tab
+    std::vector<StartupProjectEntry> projects;
+  };
+  StartupUi startup_;
   int inspector_page_size() const;
   int inspector_page_row(int row) const;
   int inspector_local_row(int row) const;

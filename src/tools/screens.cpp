@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "app/App.h"
+#include "model/ProjectFile.h"
 #include "gfx/Canvas.h"
 #include "platform/null/NullPlatform.h"
 
@@ -147,6 +148,22 @@ int main(int argc, char** argv) {
     for (int i = 0; i < 6; ++i) d.step(0);
     ok = d.shot(out + "/screenshot-synth.png") && ok;
 
+    d.app.stop();
+    return ok ? 0 : 1;
+  }
+  if (argc >= 3 && std::string(argv[2]) == "--startup") {
+    Driver d(true);
+    // Seed 2 realistic saved projects so Home / Projects / Detail panes look rich.
+    const auto saved = twill::save_project(d.app.project());
+    d.platform.write_file("projects/Midnight Groove.twill", saved);
+    d.platform.write_file("projects/LoFi Sketches.twill", saved);
+    d.app.open_startup();
+    for (int i = 0; i < 4; ++i) d.step(0);
+    bool ok = d.shot(out + "/screenshot-startup-home.png");
+    d.tap(kR);
+    d.tap(kR);
+    for (int i = 0; i < 4; ++i) d.step(0);
+    ok = d.shot(out + "/screenshot-startup-new.png") && ok;
     d.app.stop();
     return ok ? 0 : 1;
   }

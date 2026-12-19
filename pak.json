@@ -1,6 +1,6 @@
 {
   "name": "Twill Move",
-  "version": "v1.0.2",
+  "version": "v1.0.3",
   "type": "TOOL",
   "description": "Local independent groovebox fork. Songs, samples and renders stay in TwillMove/ at the root of the SD card.",
   "author": "Twill Move local project; based on Twill Studio by Liminal Kid",

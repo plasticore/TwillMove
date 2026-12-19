@@ -122,6 +122,7 @@ add_library(twill_core STATIC
   src/app/FactorySounds.cpp
   src/app/FactoryCollections.cpp
   src/app/AppCollections.cpp
+  src/app/AppStartup.cpp
   src/app/InstrumentView.cpp
   src/app/MatrixView.cpp
   src/app/MixerView.cpp

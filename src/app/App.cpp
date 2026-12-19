@@ -2779,7 +2779,7 @@ void App::handle_global() {
     inspector_shoulder_chord_ = false;
   }
   const bool live_now = view_ == View::Session && !song_open_ && in.held(kR) && in.pressed(kR2) && !in.pressed(kL2);
-  if (!name_edit_ && !live_now && (in.pressed(kL2) || in.pressed(kR2))) {
+  if (!startup_.open && !name_edit_ && !live_now && (in.pressed(kL2) || in.pressed(kR2))) {
     if (session_roll() && in.pressed(kL2) && !in.pressed(kR2)) {
       if (fill_roll()) return_fill_scenes();
       else show(View::Session);      // return to the original focused cell, not the previous top tab
@@ -2787,6 +2787,7 @@ void App::handle_global() {
     } else step_view(in.pressed(kR2) ? 1 : -1);
     return;
   }
+  if (startup_.open && !in.held(kSelect)) return;
   if (view_ == View::Session && !in.held(kSelect)) return;
   // Do not retarget an open Song rename or fire edits through the detached-copy name panel.
   if (song_name_entry_ >= 0 || (name_edit_ && name_portable_export_)) return;
@@ -3165,6 +3166,10 @@ bool App::frame(const InputState& state, Canvas& canvas) {
       // runs, so a view's "close a stopped-only panel once playback starts" rule must not reach it.
       if (tape_panel()) handle_inspector();
       else if (name_edit_) handle_name_edit();
+      else if (startup_.open) {
+        if (inspector_open()) handle_inspector();
+        else handle_startup();
+      }
       else if (view_ == View::Session && inspector_open() && input_.held(kR) && input_.pressed(kStart)) {
         close_inspector();
         engine_->stop();
@@ -3508,7 +3513,8 @@ void App::draw(Canvas& c) {
       c.set_clip(strip);
       if (!strip.intersect(top_bar_).empty()) draw_top_bar(c);
       if (!strip.intersect(content_).empty()) {
-        if (recall_.open) draw_recall(c);
+        if (startup_.open) draw_startup(c);
+        else if (recall_.open) draw_recall(c);
         else if (perf_macro_.open) draw_performance_macro(c);
         else if (performance_open()) {
           if (performance_.control) draw_session(c);
@@ -3729,6 +3735,8 @@ void App::draw_hint_bar(Canvas& c) {
     hints = {{"A", "save copy"}, {"B", "cancel"}, {"Up/Down", "character"}, {"Y", "delete"}};
   } else if (recall_.open) {
     hints = {{"A", "add clip"}, {"B", "cancel"}, {"X", "snap"}, {"L1+Start", "replay"}};
+  } else if (startup_.open && !inspector_open()) {
+    hints = {{"L1/R1", "tabs"}, {"A", "open"}, {"Y", startup_.tab == 2 ? "demo/starter" : "duplicate"}, {"X", "actions"}, {"B", "resume"}};
   } else if (perf_macro_.open) {
     hints = {{"R2+Y", "exit"}, {"L1", "tap launch"}, {"Start", "scene"}, {"R1+Start", "stop"}};
   } else if (performance_open()) {

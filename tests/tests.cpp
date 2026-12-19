@@ -4963,12 +4963,12 @@ void test_ui_settings_order() {
   ui.tap(twill::kMenu);
   std::string got;
   for (const twill::InspectorField& f : ui.app.inspector_fields()) got += (got.empty() ? "" : ", ") + f.label;
-  const std::string want = "Song, Name, New project, Load, Save, Drafts, Render to WAV, Render stems, Music, Tempo, Time signature, Swing, "
+  const std::string want = "Song, Startup, Name, New project, Load, Save, Drafts, Render to WAV, Render stems, Music, Tempo, Time signature, Swing, "
                            "Swing on, Key, Scale, MIDI, Record from MIDI, MIDI clock, MIDI devices, Settings, Theme, New song "
                            "names, Output boost, Audio buffer, Help, Controls, About, Quit Twill";
   CHECK_MSG(got == want, "%s", got.c_str());
   CHECK(ui.app.inspector_title() == "Main menu");
-  CHECK(ui.app.inspector_fields()[size_t(ui.app.inspector_selection())].label == "Name");  // past the heading
+  CHECK(ui.app.inspector_fields()[size_t(ui.app.inspector_selection())].label == "Startup");  // past the heading
 }
 
 // Output boost: louder live playback (peaks still under the limiter's ceiling), kept in
@@ -7722,6 +7722,42 @@ void test_s3_duck_and_creative_insert_fx() {
   }
 }
 
+void test_startup_hub() {
+  using namespace twill;
+  UiDriver ui;
+  // Seed two saved projects in projects/.
+  const auto bytes = save_project(ui.app.project());
+  ui.platform.write_file("projects/Alpha Beat.twill", bytes);
+  ui.platform.write_file("projects/Beta Pad.twill", bytes);
+
+  // Open Startup Hub from Main Menu (Menu / X -> Startup).
+  ui.tap(kMenu);
+  CHECK(ui.go_to_row("Startup"));
+  ui.tap(kA);
+  CHECK(ui.app.startup_open());
+  CHECK(ui.app.startup_tab() == 0);
+  CHECK(ui.app.startup_project_count() == 2);
+
+  // Switch tabs with L1 / R1 and L2 / R2.
+  ui.tap(kR);
+  CHECK(ui.app.startup_tab() == 1);
+  // Duplicate first saved project with Y.
+  ui.tap(kY);
+  CHECK(ui.app.startup_project_count() == 3);
+
+  // Switch to NEW tab with R1 and toggle Demo/Starter with Right.
+  ui.tap(kR);
+  CHECK(ui.app.startup_tab() == 2);
+  ui.tap(kRight);
+
+  // Switch back to HOME with L2 + L2, press B to resume workspace.
+  ui.tap(kL2);
+  ui.tap(kL2);
+  CHECK(ui.app.startup_tab() == 0);
+  ui.tap(kB);
+  CHECK(!ui.app.startup_open());
+}
+
 void test_ui_menu_tabs() {
   using namespace twill;
   UiDriver ui;
@@ -9189,6 +9225,7 @@ int main(int argc, char** argv) {
       {"ui_midi_project_change_releases_old_route", test_ui_midi_project_change_releases_old_route},
       {"ui_inspector_scrolls", test_ui_inspector_scrolls},
       {"ui_menu_tabs", test_ui_menu_tabs},
+      {"startup_hub", test_startup_hub},
       {"synth_categories_caps_and_macros", test_synth_categories_caps_and_macros},
       {"s1_four_macros_and_sound_tabs", test_s1_four_macros_and_sound_tabs},
       {"s2_stereo_lp24_kit_fx_and_collections", test_s2_stereo_lp24_kit_fx_and_collections},

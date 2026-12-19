@@ -252,9 +252,11 @@ int main(int argc, char** argv) {
 #elif defined(TWILL_NATIVE_SESSION_OPTION)
   twill::App app(platform, session_enabled);
   app.start();
+  if (!screenshot) app.open_startup();
 #else
   twill::App app(platform);
   app.start();
+  if (!screenshot) app.open_startup();
 #endif
   while (!screenshot && platform.micros() - splash_start < kSplashMicros) {
     platform.present(canvas.pixels(), canvas.stride(), {twill::Rect{0, 0, canvas.width(), canvas.height()}});
@@ -262,7 +264,7 @@ int main(int argc, char** argv) {
   }
   // Test hook: TWILL_VIEW=roll starts in the piano roll.
   if (const char* v = std::getenv("TWILL_VIEW"))
-    if (std::string(v) == "roll") app.show(twill::App::View::PianoRoll);
+    if (std::string(v) == "roll") { app.close_startup(); app.show(twill::App::View::PianoRoll); }
 
   Loop loop(platform, app, canvas, screenshot);
   for (;;) {

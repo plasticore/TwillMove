@@ -233,6 +233,7 @@ void ArrangementView::open_main_menu() {
     fields.push_back(h);
   };
   heading("Song");
+  fields.push_back({"Startup", [] { return std::string("projects hub"); }, nullptr, [&app] { app.open_startup(); }});
   app.add_song_fields(fields);
   app.add_render_fields(fields);
   heading("Music");
