@@ -655,7 +655,7 @@ class App {
   Platform& p_;
   std::unique_ptr<AppPortableState> portable_;
   std::unique_ptr<AppCaptureState> capture_;
-  Theme theme_;
+  Theme theme_ = Theme::dark_theme();
   Project project_;
   SessionGrid session_grid_;
   bool file_had_session_ = false;  // preserve a loaded layout even when its Session tab is disabled
@@ -1044,6 +1044,8 @@ class App {
   std::vector<InspectorTab> inspector_tabs_;
   std::vector<Rect> inspector_tab_rects_;
   int inspector_tab_ = 0;
+  uint32_t inspector_shoulder_ = 0;
+  bool inspector_shoulder_chord_ = false;
   std::function<void()> inspector_back_;
   int inspector_page_size() const;
   int inspector_page_row(int row) const;

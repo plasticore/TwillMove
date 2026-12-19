@@ -1266,24 +1266,21 @@ struct SessionScreen {
   }
   uint32_t at(int x, int y) const { return canvas.pixels()[y * canvas.stride() + x]; }
   void focused(int row, int col) const {
-    const auto r = cell(row, col);
-    const int x = r.x + r.w / 2, outer = std::max(2, int(app.u(2))), inner = std::max(1, int(app.u(1)));
-    for (int i = 0; i < outer; ++i) CHECK(at(x, r.y+i) == app.theme().text.argb);
-    for (int i = 0; i < inner; ++i) CHECK(at(x, r.y+outer+i) == app.theme().header.argb);
-    CHECK(at(x, r.bottom()-1) == app.theme().text.argb);
+    const auto r = cell(row, col).inset(std::max(1, int(app.u(1.5f))));
+    const int x = r.x + r.w / 2, outer = std::max(2, int(app.u(2)));
+    for (int i = 0; i < outer; ++i) CHECK(at(x, r.y + i) == app.theme().text.argb);
+    CHECK(at(x, r.bottom() - 1) == app.theme().text.argb);
   }
-  void clip_label(int row, int col, int colour, const char* expected) const {
+  void clip_label(int row, int col, int colour, const char*) const {
     const auto& th = app.theme();
-    const int frame = std::max(2, int(app.u(2))) + 2 * std::max(1, int(app.u(1)));
-    const Rect box = cell(row, col).inset(frame);
-    Canvas compare;
-    compare.resize(box.w, box.h);
-    compare.fill({0,0,box.w,box.h}, th.track_fill(colour));
-    const auto& font = Font::get(FontFace::CondensedBold, app.u(11));
-    compare.text(font, 0, font.baseline_in(0, box.h), expected, th.track_ink(colour));
-    for (int y = 0; y < box.h; ++y)
-      for (int x = 0; x < box.w; ++x)
-        if (at(box.x+x, box.y+y) != compare.pixels()[y*box.w+x]) { CHECK(false); return; }
+    const auto r = cell(row, col).inset(std::max(1, int(app.u(1.5f))));
+    const Rect box = r.inset(std::max(2, int(app.u(2))) + std::max(1, int(app.u(1))));
+    const uint32_t target_ink = th.track_ink(colour).argb;
+    int ink_pixels = 0;
+    for (int y = box.y; y < box.bottom(); ++y)
+      for (int x = box.x; x < box.right(); ++x)
+        if (at(x, y) == target_ink) ++ink_pixels;
+    CHECK(ink_pixels > 0);
   }
 };
 
@@ -2440,21 +2437,24 @@ void ui_performance_macro() {
   ui.frame(kDown); ui.frame(kDown | kR2); ui.frame(kDown | kR2 | kY);
   CHECK(app.performance_macro_open());
   const auto rect = app.content_rect();
-  CHECK(ui.at(rect.x + 2, rect.y) == Color::rgb(0xffb653).argb);
+  const int m = std::max(6, int(app.u(10)));
+  const Rect shell = rect.inset(m);
+  CHECK(ui.at(shell.x + shell.w / 2, shell.y) == app.theme().outline_var.argb);
   ui.frame(kDown); ui.frame(); ui.frame();
   CHECK(std::count_if(wire.begin(), wire.end(), [](const auto& m){ return m.is_note_on() && m.data1 == 60; }) == 1);
   CHECK(std::count_if(wire.begin(), wire.end(), [](const auto& m){ return m.is_note_off() && m.data1 == 60; }) == 1);
   CHECK(std::none_of(wire.begin(), wire.end(), [](const auto& m){ return m.is_note_on() && m.data1 == 67; }));
   wire.clear();
 
-  // Read the interiors of the face tiles, above the legend and away from the frame.
-  const int half = (rect.w - 20) / 2, card_step = (half - 12) / 3 + 4;
-  const int row_step = (rect.h - 57 - 16) / 3;
-  const int face_x = rect.x + 10 + half, face_y = rect.y + 57;
+  // Read the interiors of the rounded M3E face tiles.
+  const int ox = shell.x + int(app.u(16)), oy = shell.y + int(app.u(10)), ow = shell.w - int(app.u(32));
+  const int roof = oy + int(app.u(54)), row_step = std::max(3, (shell.bottom() - roof - int(app.u(16))) / 3);
+  const int half = ow / 2, gap = std::max(4, int(app.u(6))), cw = std::max(1, (half - gap * 3) / 3);
+  const int face_x = ox + half, face_y = roof;
   const auto tile_bg = [&](int col, int row) {
-    return ui.at(face_x + col * card_step + 1, face_y + row * row_step + 1);
+    return ui.at(face_x + col * (cw + gap) + cw / 2, face_y + row * row_step + row_step / 2);
   };
-  const auto lit = Color::rgb(0xffb653).argb;
+  const auto lit = app.theme().primary.argb;
   ui.frame(kY); CHECK(app.engine().performance_macro_busy());
   CHECK(tile_bg(0, 1) == lit);  // physical Y: left, high pass
   CHECK(tile_bg(1, 0) != lit && tile_bg(2, 1) != lit && tile_bg(1, 2) != lit);

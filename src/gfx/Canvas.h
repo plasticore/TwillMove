@@ -27,6 +27,9 @@ class Canvas {
   void fill(const Rect& r, Color c);                       // blends if c has alpha < 255
   void fill_rounded(const Rect& r, float radius, Color c);  // antialiased corners
   void stroke_rect(const Rect& r, int thickness, Color c);
+  void stroke_rounded(const Rect& r, float radius, int thickness, Color c);
+  void stroke_rounded_dashed(const Rect& r, float radius, int thickness, Color c, int dash = 8, int gap = 6);
+  void fill_circle(float cx, float cy, float radius, Color c);
   void hline(int x0, int x1, int y, Color c) { fill(Rect{x0, y, x1 - x0, 1}, c); }
   void vline(int x, int y0, int y1, Color c) { fill(Rect{x, y0, 1, y1 - y0}, c); }
   void line(float x0, float y0, float x1, float y1, Color c);  // antialiased, 1 px wide

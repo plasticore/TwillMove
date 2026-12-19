@@ -111,6 +111,124 @@ void Canvas::stroke_rect(const Rect& r, int t, Color c) {
   fill(Rect{r.right() - t, r.y + t, t, r.h - 2 * t}, c);
 }
 
+void Canvas::stroke_rounded(const Rect& r, float radius, int t, Color c) {
+  if (r.empty() || t <= 0) return;
+  radius = std::min(radius, std::min(r.w, r.h) * 0.5f);
+  if (radius < 0.5f) {
+    stroke_rect(r, t, c);
+    return;
+  }
+  const Rect cr = r.intersect(clip_);
+  if (cr.empty()) return;
+  mark_dirty(cr);
+  const float inner_r = std::max(0.0f, radius - float(t));
+  const int ir = int(std::ceil(radius));
+  const int x_end = cr.right();
+  const int y_end = cr.bottom();
+  // Fast straight bands for left/right vertical borders between corner rows.
+  const int mid_y0 = r.y + ir;
+  const int mid_y1 = r.bottom() - ir;
+  if (mid_y1 > mid_y0) {
+    fill(Rect{r.x, mid_y0, t, mid_y1 - mid_y0}, c);
+    fill(Rect{r.right() - t, mid_y0, t, mid_y1 - mid_y0}, c);
+  }
+  // Top and bottom bands (includes rounded corners and horizontal spans).
+  for (int y = cr.y; y < y_end; ++y) {
+    if (y >= mid_y0 && y < mid_y1) continue;
+    uint32_t* row = &pixels_[size_t(y) * width_];
+    const float py = y + 0.5f;
+    float dy = 0.0f;
+    if (py < r.y + radius) dy = (r.y + radius) - py;
+    else if (py > r.bottom() - radius) dy = py - (r.bottom() - radius);
+    const bool in_horiz = (py < r.y + t) || (py > r.bottom() - t);
+    for (int x = cr.x; x < x_end; ++x) {
+      const bool in_corner = (x < r.x + ir || x >= r.right() - ir);
+      if (!in_corner) {
+        if (in_horiz) blend(row[x], c, 255);
+        continue;
+      }
+      const float px = x + 0.5f;
+      float dx = 0.0f;
+      if (px < r.x + radius) dx = (r.x + radius) - px;
+      else if (px > r.right() - radius) dx = px - (r.right() - radius);
+      const float dist = std::sqrt(dx * dx + dy * dy);
+      const float d_out = dist - radius;
+      const float cov_out = d_out <= -0.5f ? 1.0f : d_out >= 0.5f ? 0.0f : (0.5f - d_out);
+      const float d_in = dist - inner_r;
+      const float cov_in = inner_r <= 0.0f ? (dist >= 0.0f ? 1.0f : 0.0f)
+                           : d_in <= -0.5f ? 0.0f : d_in >= 0.5f ? 1.0f : (0.5f + d_in);
+      const int cov = int(std::min(cov_out, cov_in) * 255.0f);
+      if (cov > 0) blend(row[x], c, cov);
+    }
+  }
+}
+
+void Canvas::stroke_rounded_dashed(const Rect& r, float radius, int t, Color c, int dash, int gap) {
+  if (r.empty() || t <= 0) return;
+  const int period = std::max(2, dash + gap);
+  radius = std::min(radius, std::min(r.w, r.h) * 0.5f);
+  const Rect cr = r.intersect(clip_);
+  if (cr.empty()) return;
+  mark_dirty(cr);
+  const float inner_r = std::max(0.0f, radius - float(t));
+  const int x_end = cr.right();
+  const int y_end = cr.bottom();
+  const int ir = int(std::ceil(radius));
+  for (int y = cr.y; y < y_end; ++y) {
+    uint32_t* row = &pixels_[size_t(y) * width_];
+    const float py = y + 0.5f;
+    float dy = 0.0f;
+    if (py < r.y + radius) dy = (r.y + radius) - py;
+    else if (py > r.bottom() - radius) dy = py - (r.bottom() - radius);
+    const bool horiz_band = (py < r.y + t) || (py > r.bottom() - t);
+    for (int x = cr.x; x < x_end; ++x) {
+      const bool edge_x = (x < r.x + t || x >= r.right() - t);
+      const bool in_corner = (x < r.x + ir || x >= r.right() - ir) && (y < r.y + ir || y >= r.bottom() - ir);
+      if (!horiz_band && !edge_x && !in_corner) continue;
+      int cov = 255;
+      if (in_corner) {
+        const float px = x + 0.5f;
+        float dx = 0.0f;
+        if (px < r.x + radius) dx = (r.x + radius) - px;
+        else if (px > r.right() - radius) dx = px - (r.right() - radius);
+        const float dist = std::sqrt(dx * dx + dy * dy);
+        const float d_out = dist - radius;
+        const float cov_out = d_out <= -0.5f ? 1.0f : d_out >= 0.5f ? 0.0f : (0.5f - d_out);
+        const float d_in = dist - inner_r;
+        const float cov_in = inner_r <= 0.0f ? 1.0f : d_in <= -0.5f ? 0.0f : d_in >= 0.5f ? 1.0f : (0.5f + d_in);
+        cov = int(std::min(cov_out, cov_in) * 255.0f);
+        if (cov <= 0) continue;
+      }
+      // Simple diagonal/perimeter dash pattern that stays crisp around rounded corners.
+      if (((x - r.x) + (y - r.y)) % period >= dash) continue;
+      blend(row[x], c, cov);
+    }
+  }
+}
+
+void Canvas::fill_circle(float cx, float cy, float radius, Color c) {
+  if (radius <= 0.0f) return;
+  const Rect bounds{int(std::floor(cx - radius - 1)), int(std::floor(cy - radius - 1)),
+                    int(std::ceil(radius * 2 + 2)), int(std::ceil(radius * 2 + 2))};
+  const Rect cr = bounds.intersect(clip_);
+  if (cr.empty()) return;
+  mark_dirty(cr);
+  const int x_end = cr.right();
+  const int y_end = cr.bottom();
+  for (int y = cr.y; y < y_end; ++y) {
+    uint32_t* row = &pixels_[size_t(y) * width_];
+    const float dy = (y + 0.5f) - cy;
+    const float dy2 = dy * dy;
+    for (int x = cr.x; x < x_end; ++x) {
+      const float dx = (x + 0.5f) - cx;
+      const float d = std::sqrt(dx * dx + dy2) - radius;
+      if (d >= 0.5f) continue;
+      const int cov = d <= -0.5f ? 255 : int((0.5f - d) * 255.0f);
+      if (cov > 0) blend(row[x], c, cov);
+    }
+  }
+}
+
 void Canvas::line(float x0, float y0, float x1, float y1, Color c) {
   // Xiaolin Wu's algorithm.
   bool steep = std::fabs(y1 - y0) > std::fabs(x1 - x0);

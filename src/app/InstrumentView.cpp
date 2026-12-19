@@ -1286,20 +1286,21 @@ void InstrumentView::draw(Canvas& c) {
   const Rect list_r = list_rect();
   if (has_sound_tabs()) {
     const Rect tr = sound_tabs_rect();
-    c.fill(tr, th.header);
+    c.fill(tr, th.background);
     const Font& tf = Font::get(FontFace::CondensedBold, app_.u(kSmall - 1));
     static const char* const kSynthTabs[kSoundPageCount] = {"OSC", "MACRO", "FILTER", "ENV", "TRACK"};
     static const char* const kSamplerTabs[kSoundPageCount] = {"SAMPLE", "PLAY", "FILTER", "ENV", "MACRO"};
     const char* const* names = t.instrument == InstrumentType::Macro ? kSynthTabs : kSamplerTabs;
+    const int pad = std::max(2, int(app_.u(3)));
     for (int i = 0; i < kSoundPageCount; ++i) {
-      const int x0 = tr.x + tr.w * i / kSoundPageCount;
-      const int x1 = tr.x + tr.w * (i + 1) / kSoundPageCount;
+      const int x0 = tr.x + tr.w * i / kSoundPageCount + pad;
+      const int x1 = tr.x + tr.w * (i + 1) / kSoundPageCount - pad;
+      const Rect chip{x0, tr.y + pad, std::max(1, x1 - x0), std::max(1, tr.h - 2 * pad)};
       const bool active = i == int(page_);
-      if (active) c.fill(Rect{x0, tr.y, x1 - x0, tr.h}, th.chip_active);
-      c.text(tf, x0 + (x1 - x0 - tf.measure(names[i])) / 2, tf.baseline_in(tr.y, tr.h), names[i],
-             active ? th.chip_active_text : th.text_secondary);
+      c.fill_rounded(chip, chip.h * 0.5f, active ? th.primary : th.surface_high);
+      c.text(tf, chip.x + (chip.w - tf.measure(names[i])) / 2, tf.baseline_in(chip.y, chip.h), names[i],
+             active ? th.on_primary : th.text_secondary);
     }
-    c.fill(Rect{tr.x, tr.bottom() - 1, tr.w, std::max(1, int(app_.u(1)))}, th.divider);
   }
   c.fill(list_r, th.background);
   const int row_h = int(app_.u(kRowH));
@@ -1311,26 +1312,30 @@ void InstrumentView::draw(Canvas& c) {
   for (int i = top_; i < int(list.size()) && i < top_ + visible; ++i, y += row_h) {
     const Row& row = list[size_t(i)];
     const bool sel = i == sel_ && !row.dim;
-    Rect rr{list_r.x + int(app_.u(4)), y, list_r.w - int(app_.u(8)), row_h};
-    if (sel) c.fill(Rect{rr.x, rr.y + 1, rr.w, rr.h - 2}, th.chip_active);
-    const int base = f.baseline_in(y, row_h - (row.fraction ? int(app_.u(3)) : 0));
+    Rect rr{list_r.x + int(app_.u(6)), y + int(app_.u(1)), list_r.w - int(app_.u(12)), row_h - int(app_.u(2))};
+    if (sel) c.fill_rounded(rr, rr.h * 0.5f, th.primary_container);
+    const bool show_bar = row.fraction && row.param != kParamEngine;
+    const int base = f.baseline_in(rr.y, rr.h - (show_bar ? int(app_.u(5)) : 0));
     const std::string label = caps(row.label);
-    const Color label_col = sel ? th.chip_active_text : row.dim ? th.divider : th.text_secondary;
-    const float label_end = c.text(f, rr.x + app_.u(8), base, label.c_str(), label_col, sp);
-    std::string v = fit_text(fb, row.value ? row.value() : "", rr.right() - app_.u(8) - (label_end + app_.u(10)));
-    c.text(fb, rr.right() - app_.u(8) - fb.measure(v.c_str()), base, v.c_str(),
-           sel ? th.chip_active_text : row.dim ? th.text_secondary : th.text);
-    if (row.fraction) {
+    const Color label_col = sel ? th.on_primary_container : row.dim ? th.outline_var : th.text_secondary;
+    const float label_end = c.text(f, rr.x + app_.u(10), base, label.c_str(), label_col, sp);
+    std::string v = fit_text(fb, row.value ? row.value() : "", rr.right() - app_.u(10) - (label_end + app_.u(10)));
+    c.text(fb, rr.right() - app_.u(10) - fb.measure(v.c_str()), base, v.c_str(),
+           sel ? th.on_primary_container : row.dim ? th.text_secondary : th.text);
+    if (show_bar) {
       const float fr = std::max(0.0f, std::min(1.0f, row.fraction()));
-      const int bw = int(app_.u(64));
-      Rect bar{rr.right() - int(app_.u(8)) - bw, y + row_h - int(app_.u(5)), bw, std::max(2, int(app_.u(2)))};
-      c.fill(bar, sel ? th.text_secondary : th.grid_bar);
-      c.fill(Rect{bar.x, bar.y, int(bw * fr), bar.h}, col);
+      const int bw = int(app_.u(72));
+      const int bh = std::max(3, int(app_.u(3.5f)));
+      const Rect bar{rr.right() - int(app_.u(10)) - bw, rr.bottom() - bh - int(app_.u(2)), bw, bh};
+      c.fill_rounded(bar, bh * 0.5f, sel ? th.surface_highest : th.surface_high);
+      const int fw = int(bw * fr);
+      if (fw > 1) c.fill_rounded(Rect{bar.x, bar.y, fw, bh}, bh * 0.5f, sel ? th.primary : col);
     }
-    if (row.rule_after) c.fill(Rect{rr.x, y + row_h - 1, rr.w, std::max(1, int(app_.u(1)))}, th.text);
+    if (row.rule_after)
+      c.fill(Rect{rr.x + int(app_.u(8)), y + row_h - 1, rr.w - int(app_.u(16)), std::max(1, int(app_.u(1)))}, th.outline_var);
   }
   if (y < list_r.bottom()) c.fill(Rect{list_r.x, y, list_r.w, list_r.bottom() - y}, th.background);
-  c.fill(Rect{list_r.right(), content.y, std::max(1, int(app_.u(1))), content.h}, th.text);
+  c.fill(Rect{list_r.right(), content.y, std::max(1, int(app_.u(1))), content.h}, th.outline_var);
 
   // Picture on the right.
   const int rule = std::max(1, int(app_.u(1)));
@@ -1393,26 +1398,39 @@ void InstrumentView::draw(Canvas& c) {
 
 void InstrumentView::draw_macro(Canvas& c, const Rect& r, const Track& t) {
   const Theme& th = app_.theme();
-  const Font& big = Font::get(FontFace::CondensedBold, app_.u(24));
-  const Font& label = Font::get(FontFace::CondensedSemiBold, app_.u(kText));
-  const Font& value = Font::get(FontFace::CondensedBold, app_.u(kText + 2));
-  const float sp = app_.u(0.6f);
-  const int x = r.x + int(app_.u(16));
-  const int w = r.w - int(app_.u(32));
-  int y = r.y + int(app_.u(22));
+  const Font& big = Font::get(FontFace::CondensedBold, app_.u(23));
+  const Font& label = Font::get(FontFace::CondensedSemiBold, app_.u(kText - 1));
+  const Font& value = Font::get(FontFace::CondensedBold, app_.u(kText + 1));
+  const float sp = app_.u(0.5f);
+  const int x = r.x + int(app_.u(14));
+  const int w = r.w - int(app_.u(28));
+  int y = r.y + int(app_.u(12));
+
+  // M3 Expressive Engine Hero Card.
+  const Rect hero{x, y, w, int(app_.u(76))};
+  c.fill_rounded(hero, app_.u(18), th.primary_container);
   std::string cat = caps(synth_category_name(synth_engine_category(t.macro.engine)));
   char num[48];
   std::snprintf(num, sizeof num, "%s / #%d", cat.c_str(), t.macro.engine + 1);
-  c.text(label, x, y, num, th.text_secondary, sp);
-  y += int(app_.u(26));
-  // The engine's name, large, shrinking to fit.
+  c.text(label, hero.x + int(app_.u(14)), hero.y + int(app_.u(20)), num, th.on_primary_container.with_alpha(200), sp);
   std::string name = caps(PlaitsVoice::engine_name(t.macro.engine));
   const Font* nf = &big;
-  if (nf->measure(name.c_str()) > w) nf = &Font::get(FontFace::CondensedBold, app_.u(19));
-  while (name.size() > 1 && nf->measure(name.c_str()) > w) name.pop_back();
-  c.text(*nf, x, y, name.c_str(), th.track_ink(int(t.colour)));
-  y += int(app_.u(28));
-  // The three main oscillator controls with engine-specific semantic names.
+  if (nf->measure(name.c_str()) > hero.w - int(app_.u(28))) nf = &Font::get(FontFace::CondensedBold, app_.u(19));
+  while (name.size() > 1 && nf->measure(name.c_str()) > hero.w - int(app_.u(28))) name.pop_back();
+  c.text(*nf, hero.x + int(app_.u(14)), hero.y + int(app_.u(46)), name.c_str(), th.on_primary_container);
+  // Tonal status chips inside the hero card.
+  const char* mode_chip = t.macro.output == MacroOutput::Stereo ? "STEREO"
+                        : t.macro.output == MacroOutput::Wide ? "WIDE"
+                        : t.macro.output == MacroOutput::Aux ? "AUX"
+                        : t.macro.output == MacroOutput::Mix ? "MIX" : "MAIN";
+  const Rect mc{hero.x + int(app_.u(14)), hero.bottom() - int(app_.u(22)), int(app_.u(52)), int(app_.u(16))};
+  draw_m3_chip(c, Font::get(FontFace::CondensedBold, app_.u(9)), mc, mode_chip, th.primary, th.on_primary);
+  const char* flt_chip = t.tone.filter == FilterType::LowPass24 ? "LP24" : t.tone.filter == FilterType::LowPass ? "LP12" : "FLT";
+  const Rect fc{mc.right() + int(app_.u(6)), mc.y, int(app_.u(42)), mc.h};
+  draw_m3_chip(c, Font::get(FontFace::CondensedBold, app_.u(9)), fc, flt_chip, th.surface_high, th.text);
+  y = hero.bottom() + int(app_.u(22));
+
+  // The three main oscillator controls using M3E thick pill sliders.
   const Color col = app_.track_colour(app_.track());
   for (auto [pid, v] : {std::pair<ParamId, float>{kParamHarmonics, t.macro.harmonics},
                         {kParamTimbre, t.macro.timbre}, {kParamMorph, t.macro.morph}}) {
@@ -1420,17 +1438,13 @@ void InstrumentView::draw_macro(Canvas& c, const Rect& r, const Track& t) {
     c.text(label, x, y, lbl.c_str(), th.text_secondary, sp);
     std::string vb = format_track_param(t, pid, v);
     c.text(value, x + w - value.measure(vb.c_str()), y, vb.c_str(), th.text);
-    Rect bar{x, y + int(app_.u(5)), w, int(app_.u(9))};
-    c.fill(bar, th.grid_step);
-    c.fill(Rect{bar.x, bar.y, int(bar.w * std::clamp(v, 0.f, 1.f)), bar.h}, col);
-    const int mw = std::max(2, int(app_.u(2)));
-    c.fill(Rect{bar.x + int(bar.w * std::clamp(v, 0.f, 1.f)) - mw / 2, bar.y - int(app_.u(2)), mw, bar.h + int(app_.u(4))}, th.text);
+    const Rect bar{x, y + int(app_.u(6)), w, int(app_.u(12))};
+    draw_m3_slider(c, bar, std::clamp(v, 0.f, 1.f), col, th.surface_highest, th.text, app_.u(0.95f), false);
     y += int(app_.u(38));
   }
-  // Show active Mod Matrix macros right on the sound card so users immediately see their sound-shaping controls.
   const unsigned mask = t.matrix.mask();
   if ((mask & ((1u << MMacro1) | (1u << MMacro2))) && y + int(app_.u(76)) < r.bottom()) {
-    c.hline(x, x + w, y - int(app_.u(6)), th.divider);
+    c.hline(x, x + w, y - int(app_.u(6)), th.outline_var);
     y += int(app_.u(8));
     for (int j = 0; j < 2; ++j) {
       if (!(mask & (1u << (MMacro1 + j)))) continue;
@@ -1440,12 +1454,8 @@ void InstrumentView::draw_macro(Canvas& c, const Rect& r, const Track& t) {
       std::snprintf(mb, sizeof mb, "%+.0f%%", mv * 100.f);
       c.text(label, x, y, ml.c_str(), th.text_secondary, sp);
       c.text(value, x + w - value.measure(mb), y, mb, th.text);
-      Rect bar{x, y + int(app_.u(5)), w, int(app_.u(8))};
-      c.fill(bar, th.grid_step);
-      const int mid = bar.x + bar.w / 2;
-      const int span = int(std::abs(mv) * (bar.w / 2));
-      if (span > 0) c.fill(Rect{mv >= 0 ? mid : mid - span, bar.y, span, bar.h}, Color::rgb(0x986AC6));
-      c.fill(Rect{mid - 1, bar.y - int(app_.u(1)), 2, bar.h + int(app_.u(2))}, th.text);
+      const Rect bar{x, y + int(app_.u(6)), w, int(app_.u(11))};
+      draw_m3_slider(c, bar, (mv + 1.f) * 0.5f, th.tertiary, th.surface_highest, th.text, app_.u(0.9f), true);
       y += int(app_.u(34));
     }
   }

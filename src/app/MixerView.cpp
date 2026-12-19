@@ -1024,15 +1024,15 @@ void MixerView::draw(Canvas& c) {
   const int line = std::max(1, int(app_.u(1)));
   c.fill(content, th.background);
 
-  // Row labels, on a sheet like the arrangement's track headers.
-  c.fill(l.labels, th.panel);
-  const int inset = std::max(1, int(app_.u(3)));
+  // Row labels on a tonal surface sheet.
+  c.fill(l.labels, th.surface_low);
+  const int inset = std::max(2, int(app_.u(4)));
   const Rect groups{l.labels.x + inset, l.top + inset, l.labels.w - 2 * inset, l.name_h - 2 * inset};
-  if (groups_focused_) c.fill(groups, th.chip_active);
-  else c.stroke_rect(groups, line, th.grid_bar);
+  c.fill_rounded(groups, groups.h * 0.5f, groups_focused_ ? th.primary : th.surface_high);
   const std::string groups_label = fit_text(label_f, "GROUPS", groups.w - 2 * inset);
   c.text(label_f, groups.x + (groups.w - label_f.measure(groups_label.c_str())) / 2,
-         label_f.baseline_in(groups.y, groups.h), groups_label.c_str(), groups_focused_ ? th.chip_active_text : th.text);
+         label_f.baseline_in(groups.y, groups.h), groups_label.c_str(),
+         groups_focused_ ? th.on_primary : th.text);
   auto row_y = [&](int row) { return this->row_y(l, row); };
   auto row_h = [&](int row) { return row_height(l, row); };
   for (int row = 0; row < kNumRows; ++row) {
@@ -1040,24 +1040,37 @@ void MixerView::draw(Canvas& c) {
     const std::string name = caps(kRowNames[row]);
     c.text(label_f, l.labels.x + app_.u(8), label_f.baseline_in(y, row_h(row)), name.c_str(), th.text_secondary, sp);
   }
-  c.vline(l.labels.right() - 1, content.y, content.bottom(), th.grid_bar);
+  c.vline(l.labels.right() - 1, content.y, content.bottom(), th.outline_var);
 
   const int n = strips();
   meters_.resize(p.tracks.size(), 0.0f);
   for (int s = 0; s < n; ++s) {
     const Rect sr = strip_rect(l, s);
     const bool master = is_master(s);
-    const Color col = master ? th.text : app_.track_colour(s);
-    const int pad = int(app_.u(4));
-    // Name, under a bar of the track's colour. A name too wide for a narrow strip gets a smaller
-    // size first; only then is it cut short.
+    const bool active_strip = (!groups_focused_ && s == strip_);
+    const Rect card = sr.inset(std::max(1, int(app_.u(2))));
+    c.fill_rounded(Rect{card.x, content.y + int(app_.u(4)), card.w, content.h - int(app_.u(8))}, app_.u(12),
+                   active_strip ? th.surface_high : th.surface_low);
+    const Color col = master ? th.primary : app_.track_colour(s);
+    const int pad = int(app_.u(5));
     const auto& insert = master ? p.master_insert : p.tracks[size_t(s)].insert_fx;
-    const char* badge = insert.type == InsertFxType::Empty ? "" : insert.bypass ? "BP" : "FX";
-    const int badge_w = *badge ? int(std::ceil(small.measure(badge))) + pad : 0;
-    const int colour_w = sr.w - 2 * pad - badge_w;
-    c.fill(Rect{sr.x + pad, l.top + int(app_.u(4)), std::max(0, colour_w), int(app_.u(4))}, col);
-    if (*badge && colour_w >= 0)
-      c.text(small, sr.right() - badge_w, l.top + int(app_.u(10)), badge, insert.bypass ? th.text_secondary : th.cursor);
+    const char* badge = insert.type == InsertFxType::Empty ? "" : insert.bypass ? "BP" :
+                        insert.type == InsertFxType::Duck ? "DUCK" :
+                        insert.type == InsertFxType::LoFi ? "LOFI" :
+                        insert.type == InsertFxType::Saturator ? "SAT" :
+                        insert.type == InsertFxType::ModFx ? "MOD" :
+                        insert.type == InsertFxType::DualFilter ? "FLT" :
+                        insert.type == InsertFxType::EQ ? "EQ" : "CMP";
+    const int badge_w = *badge ? int(std::ceil(small.measure(badge))) + int(app_.u(8)) : 0;
+    const int colour_w = sr.w - 2 * pad - badge_w - (*badge ? int(app_.u(2)) : 0);
+    if (colour_w > 4)
+      c.fill_rounded(Rect{sr.x + pad, l.top + int(app_.u(6)), colour_w, std::max(3, int(app_.u(4)))}, app_.u(2), col);
+    if (*badge) {
+      const Rect bp{sr.right() - pad - badge_w, l.top + int(app_.u(3)), badge_w, int(app_.u(12))};
+      draw_m3_chip(c, Font::get(FontFace::CondensedBold, app_.u(8)), bp, badge,
+                   insert.bypass ? th.surface_highest : th.primary_container,
+                   insert.bypass ? th.text_secondary : th.on_primary_container);
+    }
     std::string name = caps(master ? "Master" : p.tracks[size_t(s)].name);
     if (!master && p.tracks[size_t(s)].mix_group) {
       const int id = p.tracks[size_t(s)].mix_group;
@@ -1069,58 +1082,49 @@ void MixerView::draw(Canvas& c) {
     while (name.size() > 1 && nf->measure(name.c_str()) > sr.w - pad) name.pop_back();
     c.text(*nf, sr.x + (sr.w - nf->measure(name.c_str())) / 2, l.top + l.name_h - int(app_.u(6)), name.c_str(), th.text);
 
-    // Level: a flat bar in the track's colour, with the meter beside it.
+    // Level: thick rounded fader + segmented M3E meter.
     const float lvl = master ? p.mix.master / 1.5f : p.tracks[size_t(s)].level;
     const float meter = master ? master_meter_ : meters_[size_t(s)];
     const int ly = row_y(kLevel) + int(app_.u(4)), lh = row_h(kLevel) - int(app_.u(22));
-    const int fw = std::max(6, int(app_.u(9))), mw = std::max(3, int(app_.u(3)));
-    const int fx = sr.x + sr.w / 2 - fw + int(app_.u(1)), mx = fx + fw + int(app_.u(3));
-    c.fill(Rect{fx, ly, fw, lh}, th.grid_step);
+    const int fw = std::max(8, int(app_.u(10))), mw = std::max(4, int(app_.u(4)));
+    const int fx = sr.x + sr.w / 2 - fw + int(app_.u(1)), mx = fx + fw + int(app_.u(4));
+    c.fill_rounded(Rect{fx, ly, fw, lh}, fw * 0.5f, th.surface_highest);
     const int fh = int(lh * std::min(1.0f, lvl));
-    c.fill(Rect{fx, ly + lh - fh, fw, fh}, col);
-    c.fill(Rect{mx, ly, mw, lh}, th.grid_step);
-    const int mh = int(lh * std::min(1.0f, meter));
-    c.fill(Rect{mx, ly + lh - mh, mw, mh}, meter > 0.98f ? th.cursor : th.text_secondary);
+    if (fh > 1) c.fill_rounded(Rect{fx, ly + lh - fh, fw, fh}, fw * 0.5f, col);
+    draw_m3_meter(c, Rect{mx, ly, mw, lh}, meter, th.success, th.warning, th.error, th.surface_highest, app_.u(1), true);
     char b[16];
     std::snprintf(b, sizeof b, "%.0f", lvl * (master ? 150 : 100));
     c.text(value_f, sr.x + (sr.w - value_f.measure(b)) / 2, ly + lh + int(app_.u(15)), b, th.text);
 
-    // Small rows: sliders (a groove, a fill in the track's colour, a thin thumb), then M and S.
+    // Small rows: rounded pill sliders, then pill M and S toggles.
     for (int row = kPan; row < kNumRows; ++row) {
       const int y = row_y(row);
-      const Rect cell{sr.x + int(app_.u(2.5f)), y + int(app_.u(4)), sr.w - int(app_.u(5)), l.row_h - int(app_.u(8))};
+      const Rect cell{sr.x + int(app_.u(4)), y + int(app_.u(4)), sr.w - int(app_.u(8)), l.row_h - int(app_.u(8))};
       if (master && row > kDelay) continue;
       if (!master && (row == kMute || row == kSolo)) {
         const Track& t = p.tracks[size_t(s)];
         const bool on = row == kMute ? t.mute : t.solo;
-        const int bw = std::min(int(app_.u(32)), sr.w - int(app_.u(10)));
+        const int bw = std::min(int(app_.u(34)), sr.w - int(app_.u(10)));
         const Rect box{sr.x + (sr.w - bw) / 2, y + int(app_.u(3)), bw, l.row_h - int(app_.u(6))};
-        const Color box_col = row == kSolo && on ? th.cursor : th.text;
-        if (on) c.fill(box, box_col);
-        else c.stroke_rect(box, line, th.text);
+        const Color box_col = row == kSolo && on ? th.primary : th.error;
+        if (on) c.fill_rounded(box, box.h * 0.5f, box_col);
+        else {
+          c.fill_rounded(box, box.h * 0.5f, th.surface_highest);
+          c.stroke_rounded(box, box.h * 0.5f, line, th.outline_var);
+        }
         const char* txt = row == kMute ? "M" : "S";
         c.text(ms_f, box.x + (box.w - ms_f.measure(txt)) / 2, ms_f.baseline_in(box.y, box.h), txt,
-               on ? th.chip_active_text : th.text);
+               on ? (row == kSolo ? th.on_primary : Color::rgb(0x121318)) : th.text);
         continue;
       }
       const ParamId id = param_at(s, row);
       const ParamInfo* info = param_info(id);
       const float v = master ? p.mix.get(id) : p.track_param(s, id);
-      // The master's rows have a label above the slider, so its slider sits low in the cell.
-      const int bar_h = std::max(3, int(app_.u(4)));
+      const int bar_h = std::max(5, int(app_.u(6)));
       const int bar_y = master ? cell.bottom() - bar_h - int(app_.u(1)) : cell.y + (cell.h - bar_h) / 2;
-      const Rect bar{cell.x, bar_y, cell.w, bar_h};
-      c.fill(bar, th.grid_step);
-      const int x = bar.x + int((v - info->min) / (info->max - info->min) * bar.w);
-      if (info->min < 0) {  // centred (pan, EQ): filled from the middle, which is marked
-        const int mid = bar.x + bar.w / 2;
-        c.fill(Rect{std::min(mid, x), bar.y, std::abs(x - mid) + 1, bar.h}, col);
-        c.vline(mid, bar.y - int(app_.u(3)), bar.bottom() + int(app_.u(3)), th.grid_bar);
-      } else {
-        c.fill(Rect{bar.x, bar.y, x - bar.x, bar.h}, col);
-      }
-      const int tw = std::max(2, int(app_.u(2)));
-      c.fill(Rect{x - tw / 2, bar.y + bar.h / 2 - int(app_.u(4.5f)), tw, int(app_.u(9))}, th.text_secondary);
+      const Rect bar{cell.x, bar_y, cell.w, bar_h + int(app_.u(2))};
+      const float fr = (v - info->min) / std::max(1e-5f, info->max - info->min);
+      draw_m3_slider(c, bar, fr, col, th.surface_highest, th.text, app_.u(0.65f), info->min < 0);
     }
     if (master) {
       const float fits = sr.w - 2 * pad;

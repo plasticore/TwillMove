@@ -5272,17 +5272,17 @@ void test_fit_text() {
 
 void test_ui_dark_mode_setting() {
   UiDriver ui;
-  CHECK(!ui.app.dark_mode());
-  ui.tap(twill::kMenu);   // settings
+  CHECK(ui.app.dark_mode());  // M3 Expressive Studio Indigo Dark is the default
+  ui.tap(twill::kMenu);       // settings
   CHECK(ui.go_to_row("Theme"));
-  ui.tap(twill::kRight);  // dark
-  CHECK(ui.app.dark_mode());
+  ui.tap(twill::kRight);      // light
+  CHECK(!ui.app.dark_mode());
   CHECK(ui.platform.files.count("settings.txt") == 1);
   ui.tap(twill::kB);
   // A new start of the app reads it back.
   twill::App again(ui.platform);
   again.start();
-  CHECK(again.dark_mode());
+  CHECK(!again.dark_mode());
   again.stop();
 }
 
@@ -7752,6 +7752,16 @@ void test_ui_menu_tabs() {
   CHECK(ui.app.inspector_tab() == 0 && ui.app.inspector_selection() == 2);
   ui.tap(kR2);
   CHECK(ui.app.inspector_selection() == 8);
+  // L1 / R1 taps also switch menu tabs; R1+Right coarse-adjust chord must NOT switch tabs.
+  ui.tap(kL);
+  CHECK(ui.app.inspector_tab() == 0 && ui.app.inspector_selection() == 2);
+  ui.tap(kR);
+  CHECK(ui.app.inspector_tab() == 1 && ui.app.inspector_selection() == 8);
+  ui.step(kR);
+  ui.step(kR | kRight);
+  ui.step(kR);
+  ui.step(0);
+  CHECK(ui.app.inspector_tab() == 1 && ui.app.inspector_selection() == 8);
   ui.tap(kB);
   ui.tap(kR2);
   CHECK(!ui.app.inspector_open() && ui.app.view() == App::View::PianoRoll);

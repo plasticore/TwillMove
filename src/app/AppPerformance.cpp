@@ -530,25 +530,25 @@ void App::handle_performance(const InputState& state, uint64_t now) {
 void App::draw_performance(Canvas& c) {
   using FF = FontFace;
   const int track = performance_track();
-  if (track < 0) { c.fill(content_, theme_.header); return; }
+  if (track < 0) { c.fill(content_, theme_.background); return; }
   const Track& focus = project_.tracks[size_t(track)];
   const bool kit = is_kit(focus);
   const bool slice = is_slicer(focus);
   const int slices = slice ? sample_slice_count(focus) : 0;
   const int slice_start = first_slice(performance_.slice_bank, slices);
   const auto& th = theme_;
-  const auto& title = Font::get(FF::CondensedBold, u(17));
-  const auto& body = Font::get(FF::CondensedSemiBold, u(12));
+  const auto& title = Font::get(FF::CondensedBold, u(16));
+  const auto& body = Font::get(FF::CondensedSemiBold, u(11));
   const auto& padtext = Font::get(FF::CondensedBold, u(19));
-  const int margin = int(u(9)), x = content_.x + margin, y = content_.y;
-  c.fill(content_, th.header);
+  const int margin = int(u(10)), x = content_.x + margin, y = content_.y;
+  c.fill(content_, th.background);
   const int available = content_.w - 2 * margin;
   const bool accent = input_.held(kL2) && !input_.held(kR);
   const std::string dynamic = accent ? "ACCENT 127" : performance_.soft ? "SOFT 56" : "NORMAL 100";
-  std::string heading = "PLAY   /   " + dynamic + "   /   SNAP 1/16: " +
+  std::string heading = "PLAY  /  " + dynamic + "  /  SNAP 1/16: " +
                         std::to_string(performance_.strength) + "%";
   if ((performance_.armed || performance_.written) && !arp_matches_input(performance_.focus))
-    heading += "   /   " + std::to_string(performance_.written) + " WRITTEN";
+    heading += "  /  " + std::to_string(performance_.written) + " WRITTEN";
   c.text(title, x, y + u(20), fit_text(title, heading, available).c_str(), th.text);
   const int column = session_grid_.column_for_track(performance_.focus.track);
   const auto stamp = engine_->session_capture(column);
@@ -573,7 +573,7 @@ void App::draw_performance(Canvas& c) {
       else if (const auto* clip = project_.find_clip(slot->clip)) target += " " + duration(clip->loopLengthTicks());
     }
   }
-  c.text(body, x, y + u(37), fit_text(body, target, available).c_str(), performance_.armed ? th.cursor : th.text);
+  c.text(body, x, y + u(37), fit_text(body, target, available).c_str(), performance_.armed ? th.error : th.text);
   const std::string layout = kit ? (performance_.kit_bank ? "KIT: PADS 9-16" : "KIT: PADS 1-8")
       : slice ? (slices ? "SLICER: SLICES " + std::to_string(slice_start + 1) + "-" +
                           std::to_string(std::min(slice_start + kSliceBankSize, slices)) + " / " + std::to_string(slices)
@@ -590,37 +590,34 @@ void App::draw_performance(Canvas& c) {
       scale_name(project_.scale) + " (FIXED PADS)" : std::string{};
   c.text(body, x, y + u(53), fit_text(body, layout + arp_hint + range, available).c_str(), th.text_secondary);
   const std::string axes = performance_axes_status();
-  c.text(body, x, y + u(68), axes.c_str(), performance_.axes.touched ? th.note : th.text_secondary);
-  const int gap = int(u(4));
+  c.text(body, x, y + u(68), axes.c_str(), performance_.axes.touched ? th.primary : th.text_secondary);
+  const int gap = std::max(4, int(u(6)));
   const unsigned macro_mask = focus.matrix.mask() & ((1u << MMacro1) | (1u << MMacro2) | (1u << MMacro3) | (1u << MMacro4));
   int top = y + int(u(76));
   if (macro_mask) {
-    const Rect strip{x, y + int(u(74)), available, int(u(24))};
-    top = y + int(u(102));
+    const Rect strip{x, y + int(u(74)), available, int(u(26))};
+    top = y + int(u(105));
     for (int j = 0; j < 4; ++j) {
       const Rect mcell{strip.x + j * strip.w / 4, strip.y,
                        (j + 1) * strip.w / 4 - j * strip.w / 4 - gap, strip.h};
-      c.fill(mcell, th.chip);
-      if (macro_mask & (1u << (MMacro1 + j))) {
+      const bool active_m = (macro_mask & (1u << (MMacro1 + j))) != 0;
+      c.fill_rounded(mcell, u(10), active_m ? th.surface_high : th.surface_low);
+      if (active_m) {
         const float live_v = std::clamp(focus.matrix.macro[size_t(j)] + performance_.axes.sent[size_t(2 + j)], -1.f, 1.f);
         const std::string mlabel = "M" + std::to_string(j + 1) + " " + focus.matrix.names[size_t(j)];
-        c.text(body, mcell.x + gap, body.baseline_in(mcell.y, mcell.h - std::max(3, int(u(4)))),
-               fit_text(body, mlabel, mcell.w - 2 * gap).c_str(), th.text);
-        const int bh = std::max(3, int(u(4)));
-        const Rect bar{mcell.x + gap, mcell.bottom() - bh - 2, std::max(2, mcell.w - 2 * gap), bh};
-        const int cx = bar.x + bar.w / 2;
-        const int fill_w = int(std::round(std::abs(live_v) * float(bar.w / 2)));
-        if (fill_w > 0)
-          c.fill({live_v >= 0 ? cx : cx - fill_w, bar.y, fill_w, bar.h}, Color::rgb(0x986AC6));
-        c.fill({cx, bar.y, 1, bar.h}, th.text);
+        c.text(body, mcell.x + int(u(6)), body.baseline_in(mcell.y, mcell.h - int(u(6))),
+               fit_text(body, mlabel, mcell.w - int(u(12))).c_str(), th.text);
+        const Rect bar{mcell.x + int(u(6)), mcell.bottom() - int(u(7)), std::max(4, mcell.w - int(u(12))), int(u(4))};
+        draw_m3_slider(c, bar, (live_v + 1.0f) * 0.5f, j < 2 ? th.primary : th.tertiary, th.surface_highest,
+                       th.text, u(0.8f), true);
       } else {
         const std::string mlabel = "M" + std::to_string(j + 1) + " --";
-        c.text(body, mcell.x + gap, body.baseline_in(mcell.y, mcell.h),
-               fit_text(body, mlabel, mcell.w - 2 * gap).c_str(), th.text_secondary);
+        c.text(body, mcell.x + int(u(6)), body.baseline_in(mcell.y, mcell.h),
+               fit_text(body, mlabel, mcell.w - int(u(12))).c_str(), th.text_secondary);
       }
     }
   }
-  const int bottom = content_.bottom() - int(u(73));
+  const int bottom = content_.bottom() - int(u(74));
   const int width = content_.w - 2 * margin, height = std::max(4, bottom - top);
   for (size_t i = 0; i < kPads.size(); ++i) {
     const int row = int(i) / 4, col = int(i) % 4;
@@ -630,27 +627,50 @@ void App::draw_performance(Canvas& c) {
     const bool enabled = !slice || slice_start + int(i) < slices;
     const int pitch = held.down ? held.pitch
                     : slice ? focus.sampler.root + slice_start + int(i) : performance_pitch(track, i);
-    const Color ink = held.down ? th.chip_active_text : enabled ? th.text : th.text_secondary;
-    c.fill(cell, held.down ? th.chip_active : th.chip);
+    const float rad = held.down ? std::min(u(24), cell.h * 0.48f) : std::min(u(14), cell.h * 0.24f);
+    const Color bg = held.down ? th.primary : enabled ? th.surface_high : th.surface_low;
+    const Color ink = held.down ? th.on_primary : enabled ? th.text : th.text_secondary;
+    c.fill_rounded(cell, rad, bg);
+    if (!held.down && enabled) c.stroke_rounded(cell, rad, std::max(1, int(u(1))), th.outline_var);
     const std::string key = std::to_string(i + 1) + "  " + kPads[i].name;
     const int slot = pitch - kKitFirstNote;
     const std::string note = kit && slot >= 0 && slot < kKitSlots ? drum_label(focus.sampler.kit[size_t(slot)].sample, slot)
                                  : slice ? (held.down || enabled ? "SLICE " + std::to_string(pitch - focus.sampler.root + 1) : "--")
                                          : pitch_name(pitch);
     const auto label = key + (held.down ? "  v" + std::to_string(held.velocity) : std::string{});
-    c.text(body, cell.x + gap, body.baseline_in(cell.y, cell.h / 2),
-           fit_text(body, label, cell.w - 2 * gap).c_str(), ink);
-    const auto& nf = padtext.measure(note.c_str()) <= cell.w - 2 * gap ? padtext : body;
-    c.text(nf, cell.x + gap, nf.baseline_in(cell.y + cell.h / 2, cell.h / 2),
-           fit_text(nf, note, cell.w - 2 * gap).c_str(), ink);
+    c.text(body, cell.x + int(u(10)), body.baseline_in(cell.y, cell.h / 2),
+           fit_text(body, label, cell.w - int(u(20))).c_str(), held.down ? ink : th.text_secondary);
+    const auto& nf = padtext.measure(note.c_str()) <= cell.w - int(u(20)) ? padtext : body;
+    c.text(nf, cell.x + int(u(10)), nf.baseline_in(cell.y + cell.h / 2, cell.h / 2),
+           fit_text(nf, note, cell.w - int(u(20))).c_str(), ink);
   }
-  const std::string controls = std::string(kit ? "R1+UP/DOWN: KIT BANK     "
-                                         : slice ? (slices > kSliceBankSize ? "R1+UP/DOWN: SLICE BANK     " : "")
-                                                 : "R1+UP/DOWN: OCTAVE     ") +
+  const int pucks_w = int(u(136));
+  const int text_w = width - pucks_w - int(u(12));
+  const std::string controls = std::string(kit ? "R1+UP/DOWN: KIT BANK   "
+                                         : slice ? (slices > kSliceBankSize ? "R1+UP/DOWN: SLICE BANK   " : "")
+                                                 : "R1+UP/DOWN: OCTAVE   ") +
       (arp_matches_input(performance_.focus) ? "L1+A: ARM ARP TAKE" : "L1+A: REC ARM");
-  c.text(body, x, bottom + u(15), controls.c_str(), th.text);
-  c.text(body, x, bottom + u(31), "L2: SOFT / HOLD: ACCENT     R1+L2: REC SNAP", th.text);
-  c.text(body, x, bottom + u(47), "L1 TAP: LAUNCH TARGET     R1+START: STOP ALL", th.text_secondary);
-  c.text(body, x, bottom + u(63), recall_hint(track).c_str(), th.note);
+  c.text(body, x, bottom + u(15), fit_text(body, controls, text_w).c_str(), th.text);
+  c.text(body, x, bottom + u(31), fit_text(body, "L2: SOFT / HOLD: ACCENT   R1+L2: REC SNAP", text_w).c_str(), th.text);
+  c.text(body, x, bottom + u(47), fit_text(body, "L1 TAP: LAUNCH TARGET   R1+START: STOP ALL", text_w).c_str(), th.text_secondary);
+  c.text(body, x, bottom + u(63), fit_text(body, recall_hint(track), text_w).c_str(), th.primary);
+
+  // Dual Hall Stick 2D circular puck visualizers (M1/M2 left, M3/M4 right).
+  const float pr = u(24);
+  const float cy = float(bottom + int(u(34)));
+  const float cx0 = float(content_.right() - margin - int(u(96)));
+  const float cx1 = float(content_.right() - margin - int(u(34)));
+  const auto draw_puck = [&](float cx, const char* lbl, float ax, float ay, Color col) {
+    c.fill_circle(cx, cy, pr, th.surface_high);
+    c.stroke_rounded(Rect{int(cx - pr), int(cy - pr), int(pr * 2), int(pr * 2)}, pr, std::max(1, int(u(1))), th.outline_var);
+    c.hline(int(cx - pr + u(5)), int(cx + pr - u(5)), int(cy), th.outline_var);
+    c.vline(int(cx), int(cy - pr + u(5)), int(cy + pr - u(5)), th.outline_var);
+    const float px = cx + std::clamp(ax, -1.f, 1.f) * (pr - u(8));
+    const float py = cy - std::clamp(ay, -1.f, 1.f) * (pr - u(8));
+    c.fill_circle(px, py, u(6.5f), col);
+    c.text(body, cx - body.measure(lbl) * 0.5f, int(cy + pr + u(12)), lbl, th.text_secondary);
+  };
+  draw_puck(cx0, "L-STICK", performance_.axes.filtered[0], performance_.axes.filtered[1], th.primary);
+  draw_puck(cx1, "R-STICK", performance_.axes.filtered[2], performance_.axes.filtered[3], th.tertiary);
 }
 }  // namespace twill

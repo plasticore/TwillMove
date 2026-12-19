@@ -317,64 +317,78 @@ void App::draw_performance_macro(Canvas& c) {
   const auto& body = Font::get(FontFace::CondensedSemiBold, u(12));
   const auto& key = Font::get(FontFace::CondensedBold, u(12));
   const auto& text = Font::get(FontFace::CondensedBold, u(14));
-  const Color amber = Color::rgb(0xffb653), dark = Color::rgb(0x231707);
   const auto& r = content_;
-  const Color amber_ink = theme_.dark ? amber : Color::rgb(0x754408);
-  const int margin = std::max(4, int(u(8))), frame = std::max(2, int(u(2)));
-  const int x = r.x + margin + frame, y = r.y + margin, w = r.w - 2 * (margin + frame);
-  c.fill(r, theme_.header);
-  c.fill({r.x, r.y, r.w, frame}, amber);
-  c.fill({r.x, r.bottom() - frame, r.w, frame}, amber);
-  c.fill({r.x, r.y, frame, r.h}, amber);
-  c.fill({r.right() - frame, r.y, frame, r.h}, amber);
-  c.text(title, x, y + u(17), "PERF MACRO", amber_ink);
+  const auto& th = theme_;
+  const int margin = std::max(6, int(u(10)));
+  const Rect shell = r.inset(margin);
+  c.fill(r, th.background);
+  c.fill_rounded(shell, u(20), th.surface_low);
+  c.stroke_rounded(shell, u(20), std::max(1, int(u(1.5f))), th.outline_var);
+
+  const int x = shell.x + int(u(16)), y = shell.y + int(u(10)), w = shell.w - int(u(32));
+  c.text(title, x, y + u(17), "PERF MACRO", th.primary);
   const char* exit = "R2+Y EXIT";
-  c.text(body, x + w - body.measure(exit), y + u(17), exit, theme_.text);
+  const float ew = body.measure(exit) + u(14);
+  const Rect exit_pill{x + w - int(ew), y + int(u(3)), int(ew), int(u(18))};
+  c.fill_rounded(exit_pill, exit_pill.h * 0.5f, th.surface_high);
+  c.text(body, exit_pill.x + u(7), body.baseline_in(exit_pill.y, exit_pill.h), exit, th.text);
+
   const std::string bank_hint = m.fx_bank == 0 ? "R1:FX 1/2" : "R1:FX 2/2";
   const char* rec_hint = m.rec_actions ? "REC FX" : "R1+X:REC";
-  const Color rec_ink = m.rec_actions ? Color::rgb(0xff5252) : theme_.text_secondary;
-  const int rec_w = body.measure(rec_hint);
-  c.text(body, x + w - rec_w, y + u(34), rec_hint, rec_ink);
-  c.text(body, x + w - rec_w - int(u(10)) - body.measure(bank_hint.c_str()), y + u(34),
-         bank_hint.c_str(), theme_.text_secondary);
+  const int rec_w = int(body.measure(rec_hint) + u(14));
+  const Rect rec_pill{x + w - rec_w, y + int(u(25)), rec_w, int(u(18))};
+  c.fill_rounded(rec_pill, rec_pill.h * 0.5f, m.rec_actions ? th.error_container : th.surface_high);
+  c.text(body, rec_pill.x + u(7), body.baseline_in(rec_pill.y, rec_pill.h), rec_hint,
+         m.rec_actions ? th.error : th.text_secondary);
+  const int bank_w = int(body.measure(bank_hint.c_str()) + u(14));
+  const Rect bank_pill{rec_pill.x - int(u(6)) - bank_w, y + int(u(25)), bank_w, int(u(18))};
+  c.fill_rounded(bank_pill, bank_pill.h * 0.5f, th.tertiary_container);
+  c.text(body, bank_pill.x + u(7), body.baseline_in(bank_pill.y, bank_pill.h),
+         bank_hint.c_str(), th.on_tertiary_container);
+
   const int track = session_grid_.track_index(project_, session_grid_.column_for_track(m.target.track));
-  const auto fill_name = armed_fill_ < 0 ? std::string("FILL --") : "FILL " + std::to_string(armed_fill_+1);
+  const auto fill_name = armed_fill_ < 0 ? std::string("FILL --") : "FILL " + std::to_string(armed_fill_ + 1);
   const auto stat = (track >= 0 ? "TR " + std::to_string(track + 1) : std::string("NO TRACK")) +
                     "  /  " + fill_name + (m.shown_fill.mask ? " PLAYING" : armed_fill_ < 0 ? "" : " ARMED");
-  c.text(body, x, y + u(34), stat.c_str(), theme_.text_secondary);
+  c.text(body, x, y + u(37), stat.c_str(), th.text_secondary);
 
-  const int roof = y + u(49), height = std::max(3, (r.bottom() - roof - margin * 2) / 3);
-  const int half = w / 2, gap = std::max(2, int(u(4))), cw = std::max(1, (half - gap * 3) / 3);
+  const int roof = y + int(u(54)), height = std::max(3, (shell.bottom() - roof - int(u(16))) / 3);
+  const int half = w / 2, gap = std::max(4, int(u(6))), cw = std::max(1, (half - gap * 3) / 3);
   const auto card = [&](int hand, int col, int row, const char* button, const char* label,
-                        const char* kind, bool on, bool mapped = true) {
+                        const char* kind, bool on, Color bg_idle, Color fg_idle, bool mapped = true) {
     const Rect box{x + hand * half + col * (cw + gap), roof + row * height, cw, std::max(1, height - gap)};
-    c.fill(box, !mapped ? theme_.header : on ? amber : theme_.chip);
-    c.fill({box.x, box.bottom() - frame, box.w, frame}, mapped ? amber : theme_.chip);
-    const Color ink = !mapped ? theme_.text_secondary : on ? dark : theme_.text;
-    c.set_clip(c.clip().intersect(box));  // never overlap neighboring pads on a narrow display
-    c.text(key, box.x + gap, box.y + u(13), button, ink);
-    c.text(text, box.x + gap, box.y + u(30), label, ink);
-    if (height > int(u(51))) c.text(body, box.x + gap, box.bottom() - gap, kind, ink);
+    const float rad = on ? std::min(u(24), box.h * 0.48f) : std::min(u(14), box.h * 0.28f);
+    const Color bg = !mapped ? th.surface_low : on ? th.primary : bg_idle;
+    const Color ink = !mapped ? th.text_secondary : on ? th.on_primary : fg_idle;
+    c.fill_rounded(box, rad, bg);
+    if (mapped && !on) c.stroke_rounded(box, rad, std::max(1, int(u(1))), th.outline_var);
+    c.set_clip(c.clip().intersect(box));
+    c.text(key, box.x + u(10), box.y + u(16), button, ink);
+    c.text(text, box.x + u(10), box.y + u(34), label, ink);
+    if (height > int(u(51))) c.text(body, box.x + u(10), box.bottom() - u(8), kind, ink);
   };
-  // The text renderer clips each tile with the enclosing draw strip; keep that clip for all pads.
   const auto strip = c.clip();
-  const auto tile = [&](int hand, int col, int row, const char* key, const char* name,
-                        const char* kind, bool on, bool mapped = true) {
-    card(hand, col, row, key, name, kind, on, mapped);
+  const auto tile = [&](int hand, int col, int row, const char* k, const char* name,
+                        const char* kind, bool on, Color bg_idle, Color fg_idle, bool mapped = true) {
+    card(hand, col, row, k, name, kind, on, bg_idle, fg_idle, mapped);
     c.set_clip(strip);
   };
-  tile(0, 1, 0, "UP", "SOLO TRK", "HOLD", m.solo);
-  tile(0, 0, 1, "LEFT", "MUTE B", "TGL", bool(m.groups & 2));
-  tile(0, 2, 1, "RIGHT", fill_name.c_str(), "HOLD", m.shown_fill.mask != 0, armed_fill_ >= 0);
-  tile(0, 1, 2, "DOWN", "MUTE A", "TGL", bool(m.groups & 1));
-  // Match the Brick Pro's Nintendo-style legends, not the Xbox face-button diamond.
+  tile(0, 1, 0, "UP", "SOLO TRK", "HOLD", m.solo, th.surface_high, th.text);
+  tile(0, 0, 1, "LEFT", "MUTE B", "TGL", bool(m.groups & 2), th.surface_high, th.text);
+  tile(0, 2, 1, "RIGHT", fill_name.c_str(), "HOLD", m.shown_fill.mask != 0, th.surface_high, th.text, armed_fill_ >= 0);
+  tile(0, 1, 2, "DOWN", "MUTE A", "TGL", bool(m.groups & 1), th.surface_high, th.text);
+  // Nintendo-style face-button diamond matching Brick Pro, colour-coded by FX family.
   const bool b0 = m.fx_bank == 0;
-  tile(1, 1, 0, "X", "STUTTER", "HOLD", m.filter == PerformanceFilter::Stutter);
+  tile(1, 1, 0, "X", "STUTTER", "HOLD", m.filter == PerformanceFilter::Stutter,
+       th.primary_container, th.on_primary_container);
   tile(1, 0, 1, "Y", b0 ? "HIGH PASS" : "HALF TIME", "HOLD",
-       m.filter == (b0 ? PerformanceFilter::HighPass : PerformanceFilter::HalfTime));
+       m.filter == (b0 ? PerformanceFilter::HighPass : PerformanceFilter::HalfTime),
+       th.secondary_container, th.on_secondary_container);
   tile(1, 2, 1, "A", b0 ? "LOW PASS" : "WASH", "HOLD",
-       m.filter == (b0 ? PerformanceFilter::LowPass : PerformanceFilter::Wash));
-  tile(1, 1, 2, "B", "TAPE STOP", "HOLD", m.filter == PerformanceFilter::TapeStop);
+       m.filter == (b0 ? PerformanceFilter::LowPass : PerformanceFilter::Wash),
+       th.secondary_container, th.on_secondary_container);
+  tile(1, 1, 2, "B", "TAPE STOP", "HOLD", m.filter == PerformanceFilter::TapeStop,
+       th.tertiary_container, th.on_tertiary_container);
 }
 
 }  // namespace twill

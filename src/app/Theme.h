@@ -1,131 +1,160 @@
-// Colour tokens (design §7). The look is paper and ink: cream paper, near-black ink, firm rules and
-// muted track colours, with clips as a pale fill of their track's colour and notes in a deep shade
-// of it. The defaults are the light theme; dark_theme() is the same design in cool graphite with
-// off-white ink, chosen in the app's settings.
+// Material 3 Expressive (Android 16) colour tokens — Studio Indigo palette.
+// Dark mode is the default for low-glare handheld play; light() provides the matching light scheme.
 #pragma once
 #include "gfx/Color.h"
 
 namespace twill {
 
 struct Theme {
-  Color background = Color::rgb(0xF5EFE1);  // the paper
-  Color panel = Color::rgb(0xFAF6EC);       // a sheet lying on the paper: panels, track headers
-  Color header = Color::rgb(0xF5EFE1);      // the top bar and rulers
-  Color divider = Color::rgb(0xD3C9B3);
-  Color text = Color::rgb(0x151412);        // the ink
-  Color text_secondary = Color::rgb(0x71695A);
+  // Core M3 Expressive tonal hierarchy (Studio Indigo).
+  Color surface_low = Color::rgb(0xF1F1FA);
+  Color surface_high = Color::rgb(0xE7E8F3);
+  Color surface_highest = Color::rgb(0xDCDEEC);
+  Color outline_var = Color::rgb(0xC6CADB);
+  Color primary = Color::rgb(0x3D5AFE);
+  Color on_primary = Color::rgb(0xFFFFFF);
+  Color primary_container = Color::rgb(0xDCE3FF);
+  Color on_primary_container = Color::rgb(0x0D1E73);
+  Color secondary = Color::rgb(0x545D7E);
+  Color secondary_container = Color::rgb(0xDCE2FF);
+  Color on_secondary_container = Color::rgb(0x141C36);
+  Color tertiary = Color::rgb(0x7A4C76);
+  Color tertiary_container = Color::rgb(0xFFD8F7);
+  Color on_tertiary_container = Color::rgb(0x2F0E2E);
+  Color error = Color::rgb(0xBA1A1A);
+  Color error_container = Color::rgb(0xFFDAD6);
+  Color success = Color::rgb(0x1B8754);
 
-  Color row_white = Color::rgb(0xF5EFE1);
-  Color row_black = Color::rgb(0xEFE8D7);
-  Color key_white = Color::rgb(0xFBF7EE);
-  Color key_white_shade = Color::rgb(0xF1EBDD);  // just above a white key's bottom edge
-  Color key_white_edge = Color::rgb(0xA39A8A);   // the lines between keys
-  Color key_black = Color::rgb(0x151412);
-  Color key_black_front = Color::rgb(0x2E2C28);  // the sloped front end
-  Color key_black_highlight = Color::rgb(0x4A4741);
-  Color key_black_edge = Color::rgb(0x000000);
-  Color key_shadow = Color::rgb(0x000000).with_alpha(30);
-  // The roll's left column when it lists names instead of keys (kit sounds, notes of a scale).
-  Color name_column = Color::rgb(0xFAF6EC);
-  Color name_column_line = Color::rgb(0xD3C9B3);
-  Color grid_step = Color::rgb(0xE3DBC8);
-  Color grid_beat = Color::rgb(0xD3C9B3);
-  Color grid_bar = Color::rgb(0xA99D84);
+  // Legacy-named surface aliases mapped to M3E tokens for full codebase compatibility.
+  Color background = Color::rgb(0xFAF9FF);  // surface
+  Color panel = Color::rgb(0xF1F1FA);       // surfaceContainerLow
+  Color header = Color::rgb(0xE7E8F3);      // surfaceContainerHigh (floating nav bar)
+  Color divider = Color::rgb(0xC6CADB);     // outlineVariant
+  Color text = Color::rgb(0x191B24);        // onSurface
+  Color text_secondary = Color::rgb(0x4B4F62);  // onSurfaceVariant
 
-  Color note = Color::rgb(0x2C4C9E);       // the accent: links and highlights
-  Color note_edge = Color::rgb(0x1F3A7D);
-  Color cursor = Color::rgb(0xC8423A);     // messages, rubber-band selection
-  Color warning = Color::rgb(0xC4501A);    // e.g. "Voices full"
-  Color tape_live = Color::rgb(0xD9861A);  // the tape's live overdub layer, over the recorded one
-  Color playhead = Color::rgb(0x151412).with_alpha(18);
-  Color playhead_line = Color::rgb(0x151412);
+  Color row_white = Color::rgb(0xFAF9FF);
+  Color row_black = Color::rgb(0xF1F1FA);
+  Color key_white = Color::rgb(0xF7F7FC);
+  Color key_white_shade = Color::rgb(0xE8EAF4);
+  Color key_white_edge = Color::rgb(0xAEB3C8);
+  Color key_black = Color::rgb(0x191B24);
+  Color key_black_front = Color::rgb(0x2C3042);
+  Color key_black_highlight = Color::rgb(0x454A63);
+  Color key_black_edge = Color::rgb(0x0D0E14);
+  Color key_shadow = Color::rgb(0x0D0E14).with_alpha(36);
+  Color name_column = Color::rgb(0xF1F1FA);
+  Color name_column_line = Color::rgb(0xC6CADB);
+  Color grid_step = Color::rgb(0xE7E8F3);
+  Color grid_beat = Color::rgb(0xD3D6E6);
+  Color grid_bar = Color::rgb(0xA4AAC4);
 
-  Color chip = Color::rgb(0xEFE8D7);         // a quiet highlight, e.g. the current track's header
-  Color chip_active = Color::rgb(0x151412);  // a selected row or the current tab: an ink block
-  Color chip_active_text = Color::rgb(0xF5EFE1);
+  Color note = Color::rgb(0x3D5AFE);       // primary
+  Color note_edge = Color::rgb(0x2641D9);
+  Color cursor = Color::rgb(0x3D5AFE);     // primary focus accent
+  Color warning = Color::rgb(0xC85A17);
+  Color tape_live = Color::rgb(0xD9861A);
+  Color playhead = Color::rgb(0x3D5AFE).with_alpha(26);
+  Color playhead_line = Color::rgb(0x3D5AFE);
 
-  // The hint bar is ink in both themes, with its buttons drawn as paper keycaps.
-  Color hint_bar = Color::rgb(0x151412);
-  Color hint_text = Color::rgb(0xF5EFE1);
-  Color keycap = Color::rgb(0xF5EFE1);
-  Color keycap_text = Color::rgb(0x151412);
+  Color chip = Color::rgb(0xE7E8F3);             // surfaceContainerHigh
+  Color chip_active = Color::rgb(0x3D5AFE);      // primary pill
+  Color chip_active_text = Color::rgb(0xFFFFFF); // onPrimary
 
-  int shadow_strength = 56;  // darkest alpha of the soft shadows panels and headers cast
-  Color selection_fill = Color::rgb(0xC8423A).with_alpha(36);
-  Color clip_end_shade = Color::rgb(0x151412).with_alpha(14);
-  // Three distinct values, as well as key-column marks, keep scale rows legible on a small LCD.
-  Color scale_root = Color::rgb(0xBECFE7);
-  Color scale_member = Color::rgb(0xFAF6EB);
-  Color scale_outside = Color::rgb(0xDEDBD1);
-  Color tint_base = Color::rgb(0xF5EFE1);  // track colours are mixed towards this for pale fills
+  // Floating bottom keycap dock.
+  Color hint_bar = Color::rgb(0xDCDEEC);
+  Color hint_text = Color::rgb(0x191B24);
+  Color keycap = Color::rgb(0x191B24);
+  Color keycap_text = Color::rgb(0xFAF9FF);
+
+  int shadow_strength = 48;
+  Color selection_fill = Color::rgb(0x3D5AFE).with_alpha(36);
+  Color clip_end_shade = Color::rgb(0x191B24).with_alpha(16);
+  Color scale_root = Color::rgb(0xC6D2FF);
+  Color scale_member = Color::rgb(0xF1F1FA);
+  Color scale_outside = Color::rgb(0xE2E4EF);
+  Color tint_base = Color::rgb(0xFAF9FF);
 
   bool dark = false;
   static Theme light() { return Theme(); }
   static Theme dark_theme() {
     Theme t;
     t.dark = true;
-    t.background = Color::rgb(0x1B1B1D);
-    t.panel = Color::rgb(0x26262A);
-    t.header = Color::rgb(0x1F1F21);
-    t.divider = Color::rgb(0x36363A);
-    t.text = Color::rgb(0xECEBE7);
-    t.text_secondary = Color::rgb(0x9B9993);
-    t.row_white = Color::rgb(0x1B1B1D);
-    t.row_black = Color::rgb(0x1F1F22);
-    // The keys stay a piano's: light keys, a shade dimmer, and black ones.
-    t.key_white = Color::rgb(0xD6D4CF);
-    t.key_white_shade = Color::rgb(0xC6C4BE);
-    t.key_white_edge = Color::rgb(0x6A6964);
-    t.key_black = Color::rgb(0x0E0E10);
-    t.key_black_front = Color::rgb(0x252527);
-    t.key_black_highlight = Color::rgb(0x3E3E41);
+    t.surface_low = Color::rgb(0x1A1B22);
+    t.surface_high = Color::rgb(0x252731);
+    t.surface_highest = Color::rgb(0x303340);
+    t.outline_var = Color::rgb(0x3A3E4F);
+    t.primary = Color::rgb(0x9AB0FF);
+    t.on_primary = Color::rgb(0x0F246B);
+    t.primary_container = Color::rgb(0x23397A);
+    t.on_primary_container = Color::rgb(0xDCE3FF);
+    t.secondary = Color::rgb(0xBDC4E2);
+    t.secondary_container = Color::rgb(0x39425B);
+    t.on_secondary_container = Color::rgb(0xDCE2FF);
+    t.tertiary = Color::rgb(0xE5B4DE);
+    t.tertiary_container = Color::rgb(0x5C3658);
+    t.on_tertiary_container = Color::rgb(0xFFD8F7);
+    t.error = Color::rgb(0xFF7B72);
+    t.error_container = Color::rgb(0x5E201E);
+    t.success = Color::rgb(0x56D39A);
+
+    t.background = Color::rgb(0x121318);
+    t.panel = Color::rgb(0x1A1B22);
+    t.header = Color::rgb(0x252731);
+    t.divider = Color::rgb(0x3A3E4F);
+    t.text = Color::rgb(0xE5E5EE);
+    t.text_secondary = Color::rgb(0xAAAEBF);
+    t.row_white = Color::rgb(0x121318);
+    t.row_black = Color::rgb(0x171820);
+    t.key_white = Color::rgb(0xD2D4E0);
+    t.key_white_shade = Color::rgb(0xBEC2D2);
+    t.key_white_edge = Color::rgb(0x5C6075);
+    t.key_black = Color::rgb(0x0E0F14);
+    t.key_black_front = Color::rgb(0x222430);
+    t.key_black_highlight = Color::rgb(0x3B3F52);
     t.key_black_edge = Color::rgb(0x000000);
-    t.key_shadow = Color::rgb(0x000000).with_alpha(90);
-    t.name_column = Color::rgb(0x26262A);
-    t.name_column_line = Color::rgb(0x36363A);
-    t.grid_step = Color::rgb(0x2A2A2E);
-    t.grid_beat = Color::rgb(0x36363A);
-    t.grid_bar = Color::rgb(0x58585D);
-    t.note = Color::rgb(0x8FAAE8);
-    t.note_edge = Color::rgb(0x6F8ED6);
-    t.cursor = Color::rgb(0xF0726A);
-    t.warning = Color::rgb(0xFF8B4F);
+    t.key_shadow = Color::rgb(0x000000).with_alpha(96);
+    t.name_column = Color::rgb(0x1A1B22);
+    t.name_column_line = Color::rgb(0x3A3E4F);
+    t.grid_step = Color::rgb(0x21232D);
+    t.grid_beat = Color::rgb(0x2E3140);
+    t.grid_bar = Color::rgb(0x4C5169);
+    t.note = Color::rgb(0x9AB0FF);
+    t.note_edge = Color::rgb(0x7490F0);
+    t.cursor = Color::rgb(0x9AB0FF);
+    t.warning = Color::rgb(0xFFB366);
     t.tape_live = Color::rgb(0xF0A63C);
-    t.playhead = Color::rgb(0xECEBE7).with_alpha(18);
-    t.playhead_line = Color::rgb(0xECEBE7);
-    t.chip = Color::rgb(0x2A2A2E);
-    t.chip_active = Color::rgb(0xECEBE7);
-    t.chip_active_text = Color::rgb(0x1B1B1D);
-    t.hint_bar = Color::rgb(0x0E0E10);
-    t.hint_text = Color::rgb(0xECEBE7);
-    t.keycap = Color::rgb(0xECEBE7);
-    t.keycap_text = Color::rgb(0x1B1B1D);
-    t.shadow_strength = 128;
-    t.selection_fill = Color::rgb(0xF0726A).with_alpha(60);
-    t.clip_end_shade = Color::rgb(0x000000).with_alpha(70);
-    t.scale_root = Color::rgb(0x394C69);
-    t.scale_member = Color::rgb(0x2A3038);
-    t.scale_outside = Color::rgb(0x18191B);
-    t.tint_base = Color::rgb(0x1B1B1D);
+    t.playhead = Color::rgb(0x9AB0FF).with_alpha(28);
+    t.playhead_line = Color::rgb(0x9AB0FF);
+    t.chip = Color::rgb(0x252731);
+    t.chip_active = Color::rgb(0x9AB0FF);
+    t.chip_active_text = Color::rgb(0x0F246B);
+    t.hint_bar = Color::rgb(0x252731);
+    t.hint_text = Color::rgb(0xE5E5EE);
+    t.keycap = Color::rgb(0xE5E5EE);
+    t.keycap_text = Color::rgb(0x121318);
+    t.shadow_strength = 120;
+    t.selection_fill = Color::rgb(0x9AB0FF).with_alpha(56);
+    t.clip_end_shade = Color::rgb(0x000000).with_alpha(78);
+    t.scale_root = Color::rgb(0x263A6E);
+    t.scale_member = Color::rgb(0x1C1E28);
+    t.scale_outside = Color::rgb(0x101116);
+    t.tint_base = Color::rgb(0x121318);
     return t;
   }
 
-  // One colour per track, muted to sit on paper: blue, orange, green, purple, red, teal, pink, gold
-  // (the same hues as before the paper look, so a project's tracks keep their colours). Each comes
-  // as the swatch, a pale fill and a deep shade for notes on the pale fill.
-  static constexpr uint32_t kTrackColours[8] = {0x6F8ED6, 0xE58A55, 0x7DAE88, 0xA88AD6,
-                                                0xD9625F, 0x58B0A5, 0xDE88AC, 0xE2B649};
-  static constexpr uint32_t kTrackPale[8] = {0xC2D0F0, 0xF5CDB3, 0xC8DEC9, 0xDACDF0,
-                                             0xF2C0BD, 0xB7E0DA, 0xF3CBDA, 0xF4DD9C};
-  static constexpr uint32_t kTrackDeep[8] = {0x2C4C9E, 0xA04E1C, 0x2C6539, 0x57379A,
-                                             0x9E2B2A, 0x1C6A60, 0x9C365F, 0x7F5C0C};
+  // Expressive track hues aligned with the 8-track Twill Move palette.
+  static constexpr uint32_t kTrackColours[8] = {0x7B9EFF, 0xFF9B6B, 0x6ED6A5, 0xC299FF,
+                                                0xFF7B72, 0x5CC9BE, 0xF294BC, 0xF2CA52};
+  static constexpr uint32_t kTrackPale[8] = {0xC7D4FF, 0xFFD5BE, 0xC2F0DA, 0xE2D1FF,
+                                             0xFFCBC7, 0xBBECE7, 0xFAD3E3, 0xFAEBBA};
+  static constexpr uint32_t kTrackDeep[8] = {0x2342A8, 0x9C4416, 0x176443, 0x5A319F,
+                                             0x9E2620, 0x14655E, 0x942F5C, 0x7A5908};
   static int wrap(int t) { return ((t % 8) + 8) % 8; }
   Color track(int t) const { return Color::rgb(kTrackColours[wrap(t)]); }
-  // A clip's fill: pale on paper; in the dark, a dark tint of the colour.
   Color track_fill(int t) const {
-    return dark ? background.mix(track(t), 77) : Color::rgb(kTrackPale[wrap(t)]);
+    return dark ? surface_low.mix(track(t), 62) : Color::rgb(kTrackPale[wrap(t)]);
   }
-  // Notes and other marks drawn on a clip's fill: deep on paper, pale in the dark.
   Color track_ink(int t) const {
     return Color::rgb(dark ? kTrackPale[wrap(t)] : kTrackDeep[wrap(t)]);
   }

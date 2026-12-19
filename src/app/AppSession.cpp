@@ -887,7 +887,7 @@ void App::pointer_session(const Gesture& g) {
 
 void App::draw_session(Canvas& c) {
   const auto& th = theme_;
-  c.fill(content_, th.header);
+  c.fill(content_, th.background);
   const auto& title = Font::get(FontFace::CondensedBold, u(15));
   const auto& body = Font::get(FontFace::CondensedSemiBold, u(11));
   const auto& cell_font = Font::get(FontFace::CondensedBold, u(11));
@@ -902,8 +902,12 @@ void App::draw_session(Canvas& c) {
   const auto song = engine_->song_state();
   const std::string mode = engine_->session_take().status.load() != SessionTake::Idle ?
       "TAKE: " + take_field().value() : song.active ? (song.entry >= 0 ? "SONG: SECTION " + std::to_string(song.entry + 1) : "SONG: STARTING")
-                                       : engine_->playing() ? "TRANSPORT: PLAYING" : "TRANSPORT: STOPPED";
-  c.text(body, content_.right() - u(8) - body.measure(mode.c_str()), y + int(u(17)), mode.c_str(), th.text);
+                                       : engine_->playing() ? "PLAYING" : "STOPPED";
+  const float mw = body.measure(mode.c_str()) + u(14);
+  const Rect mp{content_.right() - int(u(8)) - int(mw), y + int(u(2)), int(mw), int(u(15))};
+  c.fill_rounded(mp, mp.h * 0.5f, engine_->playing() ? th.primary_container : th.surface_high);
+  c.text(body, mp.x + u(7), body.baseline_in(mp.y, mp.h), mode.c_str(),
+         engine_->playing() ? th.on_primary_container : th.text_secondary);
   const char* keys = control && arp_matches_input(performance_.focus)
       ? (arp_.latch ? (arp_.retained ? "Y: LATCH (HELD)" : "Y: LATCH (ON)") : "Y: LATCH (OFF)")
       : control ? "L1+A: REC ARM   L1 TAP: LAUNCH" : "L1+Y: PLAY PADS   R1+START: STOP ALL";
@@ -915,10 +919,9 @@ void App::draw_session(Canvas& c) {
     while (!label.empty() && font.measure(label.c_str()) > width) label.pop_back();
     return label;
   };
-  const int inset = int(u(4));
+  const int inset = int(u(5));
   const int focus_outer = std::max(2, int(u(2)));
-  const int focus_inner = std::max(1, int(u(1)));
-  const int focus_thickness = focus_outer + focus_inner;
+  const int focus_thickness = focus_outer + std::max(1, int(u(1)));
   for (int col = 0; col < SessionGrid::kColumns; ++col) {
     const Rect heading = session_cell(0, col);
     const int track = session_grid_.track_index(project_, col);
@@ -926,39 +929,42 @@ void App::draw_session(Canvas& c) {
     const auto& column = session_grid_.columns[col];
     const auto clips = track >= 0 ? numbered_session_column(project_, column) : NumberedSessionColumn{};
     const int track_palette = track >= 0 ? int(project_.tracks[size_t(track)].colour) : 0;
+    const Color tcol = track >= 0 ? track_colour(track) : th.text_secondary;
     std::string name = std::to_string(col + 1);
     int tx = heading.x + inset;
     if (track >= 0) {
       name += " " + project_.tracks[track].name;
-      const int swatch = int(u(5));
-      c.fill(Rect{tx, y + int(u(43)), swatch, swatch}, track_colour(track));
-      tx += swatch + inset;
+      const float rdot = u(3.2f);
+      c.fill_circle(float(tx) + rdot, float(y + int(u(44))), rdot, tcol);
+      tx += int(rdot * 2) + int(u(4));
     }
     name = fitted(name, body, heading.right() - tx - inset);
-    c.text(body, tx, y + int(u(48)), name.c_str(), th.text);
+    c.text(body, tx, y + int(u(48)), name.c_str(), col == session_column_ ? th.primary : th.text);
     if (track >= 0) {
       std::string route = route_name(state);
       if (state.queued >= 0) route += std::string(">") + queued_route_name(state);
       route = fitted(route, status_font, heading.w - 2 * inset);
       c.text(status_font, heading.x + inset, y + int(u(60)), route.c_str(),
-             state.queued >= 0 ? th.warning : state.muted ? th.text_secondary : th.text);
+             state.queued >= 0 ? th.warning : state.muted ? th.text_secondary : th.text_secondary);
     }
     if (col == session_column_)
-      c.fill(Rect{heading.x, heading.y - focus_outer - 1, heading.w, focus_outer}, th.text);
+      c.fill_rounded(Rect{heading.x + int(u(4)), heading.y - focus_outer - int(u(2)), heading.w - int(u(8)), focus_outer + 1},
+                     focus_outer * 0.5f, th.primary);
 
     for (int row = 0; row < SessionGrid::kScenes; ++row) {
-      const Rect cell = session_cell(row, col);
-      if (cell.empty()) continue;
+      const Rect raw_cell = session_cell(row, col);
+      if (raw_cell.empty()) continue;
       if (!col) {
         const auto label = std::to_string(row + 1);
-        const int tag_h = std::min(cell.h, int(u(18)));
-        const Rect tag{x, cell.y + (cell.h - tag_h) / 2, int(u(22)), tag_h};
-        if (row == session_row_) c.fill(tag, th.text);
+        const int tag_h = std::min(raw_cell.h, int(u(18)));
+        const Rect tag{x, raw_cell.y + (raw_cell.h - tag_h) / 2, int(u(22)), tag_h};
+        c.fill_rounded(tag, tag.h * 0.5f, row == session_row_ ? th.primary : th.surface_high);
         c.text(body, tag.x + (tag.w - body.measure(label.c_str())) / 2,
                body.baseline_in(tag.y, tag.h), label.c_str(),
-               row == session_row_ ? th.header : th.text_secondary);
+               row == session_row_ ? th.on_primary : th.text_secondary);
       }
-      if (cell.intersect(c.clip()).empty()) continue;
+      if (raw_cell.intersect(c.clip()).empty()) continue;
+      const Rect cell = raw_cell.inset(std::max(1, int(u(1.5f))));
       const bool focus = row == session_row_ && col == session_column_;
       const bool target = control && session_grid_.scenes[row] == performance_.focus.scene &&
                           session_grid_.columns[col].track == performance_.focus.track;
@@ -966,16 +972,27 @@ void App::draw_session(Canvas& c) {
       const bool queued = state.queued == row;
       const auto& item = clips[size_t(row)];
       const bool stop = column.stops[row], missing = column.clips[row] && !item.clip;
-      const auto fill = item.clip ? th.track_fill(track_palette) : track < 0 ? th.row_black : stop ? th.panel : th.header;
-      const auto ink = item.clip ? th.track_ink(track_palette) : missing ? th.warning : stop ? th.text : th.text_secondary;
-      c.fill(cell, fill);
-      c.stroke_rect(cell, 1, th.divider);
+      // M3 Expressive shape morphing: idle=6u, queued=9u dashed, playing=12u solid accent border!
+      const float rad = active ? std::min(u(12), cell.h * 0.42f)
+                        : queued ? std::min(u(9), cell.h * 0.34f)
+                                 : std::min(u(6), cell.h * 0.25f);
+      const Color fill = item.clip ? (active ? th.surface_low.mix(tcol, 72) : th.track_fill(track_palette))
+                         : track < 0 ? th.surface_low
+                         : stop ? th.error_container.with_alpha(150) : th.surface_high;
+      const Color ink = item.clip ? th.track_ink(track_palette)
+                        : missing ? th.warning : stop ? th.error : th.text_secondary;
+      c.fill_rounded(cell, rad, fill);
+      if (active && item.clip) {
+        c.stroke_rounded(cell, rad, std::max(2, int(u(2))), tcol);
+      } else if (queued) {
+        c.stroke_rounded_dashed(cell, rad, std::max(2, int(u(2))), item.clip ? tcol : th.warning, int(u(6)), int(u(5)));
+      }
       const bool stop_queued = active && state.queued == SessionGrid::kScenes;
       const bool return_queued = active && state.queued == SessionGrid::kScenes + 1;
       const char* sub = queued ? (active ? "PLAY / QUEUE" : "QUEUED")
                               : stop_queued ? "STOP NEXT" : return_queued ? "ARR NEXT" :
                         active ? (target ? "PLAY / TARGET" : "PLAYING") : target ? "TARGET" : "";
-      const Rect text_box = cell.inset(focus_thickness).inset(std::max(1, int(u(1))));
+      const Rect text_box = cell.inset(focus_thickness).inset(std::max(2, int(u(2))));
       if (!text_box.empty()) {
         const Rect saved_clip = c.clip();
         c.set_clip(text_box.intersect(saved_clip));
@@ -986,7 +1003,7 @@ void App::draw_session(Canvas& c) {
         const int label_width = text_box.w - mark_width;
         auto label = item.clip ? numbered_session_label(item) : missing ? "Missing" : stop ? "STOP" : "--";
         if (item.clip && item.clip->name.empty() && cell_font.measure(label.c_str()) > label_width)
-          label = std::to_string(item.number);  // never crop the number off the tail of "Clip 1"
+          label = std::to_string(item.number);
         label = fitted(std::move(label), cell_font, label_width);
         const int primary_height = second_line ? text_box.h / 2 : text_box.h;
         c.text(cell_font, text_box.x, cell_font.baseline_in(text_box.y, primary_height), label.c_str(), ink);
@@ -994,7 +1011,7 @@ void App::draw_session(Canvas& c) {
           const auto status = fitted(sub, status_font, text_box.w);
           c.text(status_font, text_box.x,
                  status_font.baseline_in(text_box.y + primary_height, text_box.h - primary_height),
-                 status.c_str(), ink);
+                 status.c_str(), active ? tcol : ink);
         } else if (mark_width) {
           c.text(status_font, text_box.x + label_width, status_font.baseline_in(text_box.y, text_box.h),
                  mark, ink);
@@ -1002,10 +1019,7 @@ void App::draw_session(Canvas& c) {
         c.set_clip(saved_clip);
       }
       if (focus) {
-        // The cursor is the last layer: a contrasting light/dark frame, never the
-        // same mark as an active, queued, muted or performance-target state.
-        c.stroke_rect(cell, focus_outer, th.text);
-        c.stroke_rect(cell.inset(focus_outer), focus_inner, th.header);
+        c.stroke_rounded(cell, rad, focus_outer, th.text);
       }
     }
   }

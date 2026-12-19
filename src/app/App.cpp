@@ -2406,7 +2406,7 @@ void App::open_engine_picker(int track) {
 #if TWILL_PLUGINS
   if (p_.plugins()) add_entry("Plugin", kPluginSound, "Hosted plugin");
 #endif
-  open_inspector("Engine", std::move(fields), "L2/R2: category  A: choose");
+  open_inspector("Engine", std::move(fields), "L1/R1: category  A: choose");
   if (selected >= 0) select_inspector_row(selected);
 }
 
@@ -2502,6 +2502,8 @@ void App::open_inspector(std::string title, std::vector<InspectorField> fields, 
   inspector_tabs_.clear();
   inspector_tab_rects_.clear();
   inspector_tab_ = 0;
+  inspector_shoulder_ = 0;
+  inspector_shoulder_chord_ = false;
   inspector_back_ = {};
   inspector_list_ = {};
   panel_drag_ = PanelDrag::Off;
@@ -2605,6 +2607,8 @@ void App::close_inspector() {
   inspector_tabs_.clear();
   inspector_tab_rects_.clear();
   inspector_tab_ = 0;
+  inspector_shoulder_ = 0;
+  inspector_shoulder_chord_ = false;
   inspector_back_ = {};
   input_.consume_held();
   invalidate_all();
@@ -2732,18 +2736,47 @@ void App::handle_global() {
     use_clip_clipboard();
     return;
   }
-  // L2 / R2: the previous / next view, in one press (Select + Left / Right does the same).
+  // Tabbed X menus: L2/R2 switch immediately; bare L1/R1 taps switch on release so chords
+  // like R1+Left/Right (bigger steps) and R1+Start (stop) keep working cleanly.
   if (inspector_tab_count() > 1 && !name_edit_ && !notice_open() &&
-      !in.held(kSelect) && !in.held(kMenu) && in.pressed(kL2 | kR2)) {
-    if (in.raw() == kL2 || in.raw() == kR2) {
-      const int n = inspector_tab_count();
-      switch_inspector_tab((inspector_tab_ + (in.pressed(kR2) ? 1 : -1) + n) % n);
+      !in.held(kSelect) && !in.held(kMenu)) {
+    if (in.pressed(kL2 | kR2)) {
+      if (in.raw() == kL2 || in.raw() == kR2) {
+        const int n = inspector_tab_count();
+        switch_inspector_tab((inspector_tab_ + (in.pressed(kR2) ? 1 : -1) + n) % n);
+      }
+      inspector_shoulder_ = 0;
+      inspector_shoulder_chord_ = false;
+      session_launch_press_ = {};
+      input_.consume_held();
+      return;
     }
-    // The active menu consumes the shoulder edge, even if it is part of a chord.
-    // A modified shoulder must not retarget the view or act through its modal rows.
-    session_launch_press_ = {};
-    input_.consume_held();
-    return;
+    const bool l_down = in.pressed(kL), r_down = in.pressed(kR);
+    if (l_down || r_down) {
+      const uint32_t sh_down = (l_down && r_down) ? uint32_t(kL | kR) : (l_down ? uint32_t(kL) : uint32_t(kR));
+      if (!inspector_shoulder_) {
+        inspector_shoulder_ = sh_down;
+        inspector_shoulder_chord_ = (in.raw() != kL && in.raw() != kR);
+      } else {
+        inspector_shoulder_chord_ = true;
+      }
+    }
+    if (inspector_shoulder_ && in.pressed(~inspector_shoulder_)) inspector_shoulder_chord_ = true;
+    if (inspector_shoulder_ && in.released(inspector_shoulder_)) {
+      const uint32_t released = inspector_shoulder_;
+      const bool bare = !inspector_shoulder_chord_;
+      inspector_shoulder_ = 0;
+      inspector_shoulder_chord_ = false;
+      if (bare && (released == kL || released == kR)) {
+        const int n = inspector_tab_count();
+        switch_inspector_tab((inspector_tab_ + (released == kR ? 1 : -1) + n) % n);
+        invalidate_all();
+        return;
+      }
+    }
+  } else if (inspector_shoulder_) {
+    inspector_shoulder_ = 0;
+    inspector_shoulder_chord_ = false;
   }
   const bool live_now = view_ == View::Session && !song_open_ && in.held(kR) && in.pressed(kR2) && !in.pressed(kL2);
   if (!name_edit_ && !live_now && (in.pressed(kL2) || in.pressed(kR2))) {
@@ -3531,58 +3564,67 @@ void draw_bolt(Canvas& c, int x, int y, int w, int h, Color colour) {
 
 void App::draw_top_bar(Canvas& c) {
   const Rect& r = top_bar_;
-  c.fill(r, theme_.header);
-  c.fill(Rect{r.x, r.bottom() - std::max(1, int(u(1))), r.w, std::max(1, int(u(1)))}, theme_.text);
-  const Font& fb = Font::get(FontFace::CondensedBold, u(kTopText));
+  c.fill(r, theme_.background);
+  const int bar_pad = std::max(2, int(u(3)));
+  const int bar_inset_x = std::max(4, int(u(6)));
+  const Rect pill{r.x + bar_inset_x, r.y + bar_pad, r.w - 2 * bar_inset_x, r.h - 2 * bar_pad};
+  c.fill_rounded(pill, pill.h * 0.5f, theme_.surface_high);
+  const Font& fb = Font::get(FontFace::CondensedBold, u(kTopText - 1));
   const Font& fs = Font::get(FontFace::CondensedSemiBold, u(kTopText - 2));
-  const int base = fb.baseline_in(r.y, r.h - int(u(1)));
+  const int base = fb.baseline_in(pill.y, pill.h);
   const int mid = base - fb.cap_height() / 2;
 
-  // Right side first, so the left side knows how much room it has: the transport. A triangle when
-  // playing, a square when stopped; while notes are cut off for want of voices, "VOICES FULL".
+  // Right side: M3E transport pill (play/stop indicator + emphasized position & tempo).
   char pos_text[16], tempo_text[32];
   const Tick pos = engine_->position();
   const Tick bar = project_.bar_ticks();
   std::snprintf(pos_text, sizeof pos_text, "%d.%d", pos / bar + 1, pos % bar / project_.beat_ticks() + 1);
-  if (tempo_override_ > 0)  // following a MIDI clock: the master's tempo
+  if (tempo_override_ > 0)
     std::snprintf(tempo_text, sizeof tempo_text, "EXT %.1f BPM", clock_in_.bpm());
   else
     std::snprintf(tempo_text, sizeof tempo_text, "%.0f BPM", project_.tempo);
   const bool full = voices_full_until_us_ != 0;
-  const float gap = u(12), icon = u(10);
-  float x_right = r.right() - u(10) - fb.measure(tempo_text);
-  c.text(fb, x_right, base, tempo_text, theme_.text);
+  const float gap = u(10), icon = u(9);
+  const float tp_pad = u(9);
+  const float tp_content_w = (full ? fb.measure("VOICES FULL") + u(8) : icon + u(6)) +
+                             fb.measure(pos_text) + gap + fb.measure(tempo_text);
+  const int tp_h = std::max(1, pill.h - int(u(6)));
+  const int tp_y = pill.y + (pill.h - tp_h) / 2;
+  const int tp_w = int(tp_content_w + 2 * tp_pad);
+  const int tp_x = pill.right() - tp_w - int(u(3));
+  const Rect tp_rect{tp_x, tp_y, tp_w, tp_h};
+  const Color tp_bg = full ? theme_.error_container : engine_->playing() ? theme_.primary_container : theme_.surface_highest;
+  const Color tp_fg = full ? theme_.error : engine_->playing() ? theme_.on_primary_container : theme_.text;
+  c.fill_rounded(tp_rect, tp_h * 0.5f, tp_bg);
+
+  float x_right = tp_rect.right() - tp_pad - fb.measure(tempo_text);
+  c.text(fb, x_right, base, tempo_text, tp_fg);
   x_right -= gap + fb.measure(pos_text);
-  c.text(fb, x_right, base, pos_text, theme_.text);
+  c.text(fb, x_right, base, pos_text, tp_fg);
   if (full) {
     x_right -= u(8) + fb.measure("VOICES FULL");
-    c.text(fb, x_right, base, "VOICES FULL", theme_.warning);
+    c.text(fb, x_right, base, "VOICES FULL", theme_.error);
   } else {
-    x_right -= u(7) + icon;
+    x_right -= u(6) + icon;
     const int ix = int(x_right), half = int(icon / 2);
-    if (engine_->playing()) {  // a triangle pointing right
-      for (int i = 0; i <= half; ++i) c.fill(Rect{ix, mid - half + i, int(icon * i / half * 0.8f) + 1, 1}, theme_.text);
-      for (int i = 0; i < half; ++i) c.fill(Rect{ix, mid + half - i, int(icon * i / half * 0.8f) + 1, 1}, theme_.text);
+    if (engine_->playing()) {
+      for (int i = 0; i <= half; ++i) c.fill(Rect{ix, mid - half + i, int(icon * i / half * 0.8f) + 1, 1}, theme_.primary);
+      for (int i = 0; i < half; ++i) c.fill(Rect{ix, mid + half - i, int(icon * i / half * 0.8f) + 1, 1}, theme_.primary);
     } else {
-      c.fill(Rect{ix + int(u(1)), mid - half + int(u(1)), int(icon - u(2)), int(icon - u(2))}, theme_.text_secondary);
+      c.fill_rounded(Rect{ix + int(u(1)), mid - half + int(u(1)), int(icon - u(2)), int(icon - u(2))}, u(2), theme_.text_secondary);
     }
   }
-  // The transport, for the pointer: from the triangle (or VOICES FULL) to the tempo.
-  transport_rect_ = Rect{int(x_right - u(4)), r.y, r.right() - int(x_right - u(4)), r.h};
-  // The battery, if the user asked for it: just left of the transport. It gives way to the tabs on
-  // a narrow screen (and the track name gives way to it), and to REC while recording, which matters
-  // more then and would otherwise leave no room for the track name at 640 x 480. It stands closer
-  // to its neighbours than the rest of the bar, which on a 640 x 480 screen leaves a short track
-  // name whole.
-  float name_gap = gap;  // between the track name and what's right of it
+  transport_rect_ = Rect{tp_rect.x - int(u(2)), r.y, r.right() - (tp_rect.x - int(u(2))), r.h};
+  x_right = float(tp_rect.x);
+
+  float name_gap = u(8);
   const bool record_light = recording_ || sampling_ || performance_.armed;
   const std::string battery = record_light ? std::string() : battery_text();
   if (!battery.empty()) {
-    float tabs_end = r.x + u(6);
+    float tabs_end = pill.x + u(6);
     for (View v : kTabViews)
       if (v != View::Session || session_prototype_) tabs_end += fb.measure(tab_name(v)) + u(16);
     if (clip_clipboard_full()) tabs_end += fb.measure("CLIP") + u(12);
-    // While charging, a bolt just before the figure.
     const int bolt_h = fb.cap_height(), bolt_w = int(bolt_h * 0.65f + 0.5f);
     const float bolt = battery_.charging ? bolt_w + u(2) : 0;
     const float w = bolt + fb.measure(battery.c_str());
@@ -3591,37 +3633,40 @@ void App::draw_top_bar(Canvas& c) {
       x_right -= beside + w;
       name_gap = beside;
       const bool low = !battery_.charging && battery_.percent <= kBatteryLow;
-      // Quiet grey as a rule; the ink (with its bolt) while charging; orange when it's nearly flat.
-      const Color ink = low ? theme_.warning : battery_.charging ? theme_.text : theme_.text_secondary;
+      const Color ink = low ? theme_.warning : battery_.charging ? theme_.success : theme_.text_secondary;
       if (battery_.charging) draw_bolt(c, int(x_right), base - bolt_h, bolt_w, bolt_h, ink);
       c.text(fb, x_right + bolt, base, battery.c_str(), ink);
     }
   }
   if (record_light) {
-    // PLAY arming does not launch a Clip. A queued launch is not recording either.
     const std::string label = sampling_ || recording_ ? "REC" : performance_record_label();
     const bool writing = label == "REC";
-    x_right -= gap + fb.measure(label.c_str());
-    name_gap = gap;
-    c.text(fb, x_right, base, label.c_str(), writing ? theme_.cursor : theme_.text);
+    const float lw = fb.measure(label.c_str()) + (writing ? u(12) : 0);
+    const Rect rec_pill{int(x_right - lw - u(16)), tp_y, int(lw + u(12)), tp_h};
+    c.fill_rounded(rec_pill, tp_h * 0.5f, writing ? theme_.error_container : theme_.secondary_container);
+    x_right = float(rec_pill.x);
+    float rx = rec_pill.x + u(6);
     if (writing) {
-      const int d = int(u(8));
-      x_right -= u(4) + d;
-      c.fill_rounded(Rect{int(x_right), mid - d / 2, d, d}, d / 2.0f, theme_.cursor);
+      const int d = int(u(7));
+      c.fill_circle(rx + d * 0.5f, float(mid), d * 0.5f, theme_.error);
+      rx += d + u(4);
     }
+    c.text(fb, rx, base, label.c_str(), writing ? theme_.error : theme_.on_secondary_container);
+    name_gap = u(8);
   }
 
-  // View tabs: the current one an ink block.
-  float x = r.x + u(6);
+  // View tabs: floating morphing pills inside the navigation bar.
+  float x = pill.x + u(4);
   const auto draw_tab = [&](View v) {
     const char* name = tab_name(v);
-    const float w = fb.measure(name) + u(14);
+    const float w = fb.measure(name) + u(16);
+    const Rect tr{int(x), tp_y, int(w), tp_h};
     tab_rects_[int(v)] = Rect{int(x), r.y, int(w + u(2)), r.h};
     if (v == view_) {
-      c.fill(Rect{int(x), r.y + int(u(5)), int(w), r.h - int(u(10))}, theme_.chip_active);
-      c.text(fb, x + u(7), base, name, theme_.chip_active_text);
+      c.fill_rounded(tr, tp_h * 0.5f, theme_.primary);
+      c.text(fb, x + u(8), base, name, theme_.on_primary);
     } else {
-      c.text(fb, x + u(7), base, name, theme_.text_secondary);
+      c.text(fb, x + u(8), base, name, theme_.text_secondary);
     }
     x += w + u(2);
   };
@@ -3632,37 +3677,43 @@ void App::draw_top_bar(Canvas& c) {
   }
 
   if (clip_clipboard_full() && x + fb.measure("CLIP") + u(12) < x_right) {
-    c.text(fb, x + u(6), base, "CLIP", theme_.cursor);
-    x += fb.measure("CLIP") + u(6);
+    const float cw = fb.measure("CLIP") + u(12);
+    c.fill_rounded(Rect{int(x + u(4)), tp_y, int(cw), tp_h}, tp_h * 0.5f, theme_.tertiary_container);
+    c.text(fb, x + u(10), base, "CLIP", theme_.on_tertiary_container);
+    x += cw + u(6);
   }
 
-  // Current track: colour swatch, name, and engine if there's room.
-  x += u(12);
+  // Current track badge: circular track swatch + name pill.
+  x += u(8);
   const int display_track = performance_open() ? performance_track() : track_;
   if (display_track >= 0 && display_track < int(project_.tracks.size())) {
     const Track& t = project_.tracks[size_t(display_track)];
-    const int d = int(u(10));
-    // The name, shortened if it would run into the transport; with no room for a few letters
-    // (a square screen), no swatch or name at all.
+    const int d = int(u(8));
     std::string name = caps(t.name);
-    const float room = x_right - name_gap - (x + d + u(6));
+    const float room = x_right - name_gap - (x + d + u(14));
     if (room < fb.measure("KIC")) return;
-    c.fill(Rect{int(x), mid - d / 2, d, d}, track_colour(display_track));
     while (name.size() > 1 && fb.measure(name.c_str()) > room) name.pop_back();
-    x = c.text(fb, x + d + u(6), base, name.c_str(), theme_.text);
+    const float badge_w = std::min(room + d + u(18), d + u(6) + fb.measure(name.c_str()) + u(14));
+    const Rect tb{int(x), tp_y, int(badge_w), tp_h};
+    c.fill_rounded(tb, tp_h * 0.5f, theme_.secondary_container);
+    c.fill_circle(x + u(7) + d * 0.5f, float(tb.y + tb.h * 0.5f), d * 0.5f, track_colour(display_track));
+    x = c.text(fb, x + u(7) + d + u(6), base, name.c_str(), theme_.on_secondary_container) + u(10);
     const std::string engine = caps(sound_name(t));
     const float sp = u(kCapsSpacing);
-    if (x + u(8) + fs.measure(engine.c_str(), sp) < x_right - name_gap)
-      c.text(fs, x + u(8), base, engine.c_str(), theme_.text_secondary, sp);
+    if (x + u(4) + fs.measure(engine.c_str(), sp) < x_right - name_gap)
+      c.text(fs, x + u(4), base, engine.c_str(), theme_.text_secondary, sp);
   }
 }
 
 void App::draw_hint_bar(Canvas& c) {
   const Rect& r = hint_bar_;
-  c.fill(r, theme_.hint_bar);
+  c.fill(r, theme_.background);
+  const int pad_y = std::max(2, int(u(2))), pad_x = std::max(4, int(u(6)));
+  const Rect dock{r.x + pad_x, r.y + pad_y, r.w - 2 * pad_x, r.h - 2 * pad_y};
+  c.fill_rounded(dock, dock.h * 0.5f, theme_.surface_highest);
   const Font& fb = Font::get(FontFace::CondensedBold, u(kHintText));
   const Font& fs = Font::get(FontFace::CondensedSemiBold, u(kHintText));
-  const int base = fs.baseline_in(r.y, r.h);
+  const int base = fs.baseline_in(dock.y, dock.h);
   const float sp = u(0.4f);
 
   std::vector<Hint> hints;
@@ -3723,7 +3774,7 @@ void App::draw_hint_bar(Canvas& c) {
     if (adjusts) hints.push_back({"Left/Right", "change"});
     if (presses) hints.push_back({"A", "do"});
     if (adjusts) hints.push_back({"R+", "bigger steps"});
-    if (inspector_tab_count() > 1) hints.push_back({"L2/R2", "menu tabs"});
+    if (inspector_tab_count() > 1) hints.push_back({"L1/R1", "menu tabs"});
     hints.push_back(inspector_back_ ? Hint{"B", "back"} : Hint{"X/B", "close"});
   } else if (view_ == View::Session && fill_edit_) {
     hints = {{"A", "new/edit"}, {"X", "arm/length"}, {"B", "Session"}};
@@ -3757,7 +3808,7 @@ void App::draw_hint_bar(Canvas& c) {
   // A message takes the right end; hints fill from the left, most important first, and stop
   // before they would run into it or off the screen. Each hint is its buttons as a keycap, then
   // what they do.
-  float limit = r.right() - u(8);
+  float limit = r.right() - u(14);
   std::string loading_name;
   int done = 0, total = 0;
   std::string shown = message_;
@@ -3766,11 +3817,13 @@ void App::draw_hint_bar(Canvas& c) {
   if (!shown.empty()) {
     const std::string m = caps(shown);
     const float w = fs.measure(m.c_str(), sp);
-    c.text(fs, limit - w, base, m.c_str(), theme_.cursor.mix(theme_.hint_text, 60), sp);
-    limit -= w + u(16);
+    const Rect mp{int(limit - w - u(14)), r.y + int(u(5)), int(w + u(14)), r.h - int(u(10))};
+    c.fill_rounded(mp, mp.h * 0.5f, theme_.primary_container);
+    c.text(fs, mp.x + u(7), base, m.c_str(), theme_.on_primary_container, sp);
+    limit = float(mp.x) - u(12);
   }
-  float x = r.x + u(7);
-  const int cap_y = r.y + int(u(5)), cap_h = r.h - int(u(10));
+  float x = r.x + u(14);
+  const int cap_y = r.y + int(u(6)), cap_h = r.h - int(u(12));
   for (const Hint& h : hints) {
     const std::string keys = caps(h.keys), action = caps(h.action);
     const int kw = keycap_width(fb, keys.c_str(), u(1));
@@ -3782,16 +3835,17 @@ void App::draw_hint_bar(Canvas& c) {
 }
 
 int App::draw_panel_frame(Canvas& c, const char* title) {
-  // A sheet a shade lighter than the page, casting a soft shadow to the left.
   const Rect& r = inspector_rect_;
-  draw_shadow(c, r.x, r.y, r.h, int(u(8)), true, theme_.shadow_strength);
-  c.fill(r, theme_.panel);
-  c.vline(r.x, r.y, r.bottom(), theme_.grid_bar);
+  const Rect card{r.x + int(u(4)), r.y + int(u(4)), r.w - int(u(8)), r.h - int(u(8))};
+  c.fill_rounded(Rect{card.x + int(u(2)), card.y + int(u(3)), card.w, card.h}, u(18),
+                 Color::rgb(0).with_alpha(uint8_t(theme_.shadow_strength)));
+  c.fill_rounded(card, u(18), theme_.surface_low);
+  c.stroke_rounded(card, u(18), std::max(1, int(u(1))), theme_.outline_var);
   const Font& tf = Font::get(FontFace::CondensedBold, u(kPanelTitle));
-  c.text(tf, r.x + u(12), r.y + int(u(24)), title, theme_.text);
-  const int rule_y = r.y + int(u(32));
-  c.fill(Rect{r.x + int(u(8)), rule_y, r.w - int(u(16)), std::max(1, int(u(1)))}, theme_.text);
-  return rule_y + int(u(4));
+  c.text(tf, card.x + u(14), card.y + int(u(24)), title, theme_.text);
+  const int rule_y = card.y + int(u(32));
+  c.fill(Rect{card.x + int(u(12)), rule_y, card.w - int(u(24)), std::max(1, int(u(1)))}, theme_.outline_var);
+  return rule_y + int(u(6));
 }
 
 void App::draw_notice(Canvas& c) {
@@ -3821,12 +3875,12 @@ void App::draw_notice(Canvas& c) {
   if (!line.empty()) lines.push_back(line);
   const int h = int(u(44)) + int(lines.size()) * line_h + pad;
   const Rect r{content_.x + (content_.w - w) / 2, content_.y + std::max(int(u(8)), (content_.h - h) / 2), w, h};
-  c.fill(Rect{r.x + int(u(4)), r.y + int(u(4)), r.w, r.h}, theme_.text.with_alpha(40));
-  c.fill(r, theme_.panel);
-  c.stroke_rect(r, std::max(1, int(u(1))), theme_.text);
+  c.fill_rounded(Rect{r.x + int(u(3)), r.y + int(u(5)), r.w, r.h}, u(22), Color::rgb(0).with_alpha(90));
+  c.fill_rounded(r, u(22), theme_.surface_high);
+  c.stroke_rounded(r, u(22), std::max(1, int(u(1))), theme_.outline_var);
   const std::string title = caps(notice_title_);
-  c.text(tf, r.x + pad, r.y + int(u(26)), title.c_str(), theme_.text);
-  c.fill(Rect{r.x + pad, r.y + int(u(34)), r.w - 2 * pad, std::max(1, int(u(1)))}, theme_.text);
+  c.text(tf, r.x + pad, r.y + int(u(26)), title.c_str(), theme_.primary);
+  c.fill(Rect{r.x + pad, r.y + int(u(34)), r.w - 2 * pad, std::max(1, int(u(1)))}, theme_.outline_var);
   int y = r.y + int(u(44)) + int(u(kPanelText));
   for (const std::string& l : lines) {
     c.text(f, r.x + pad, y, l.c_str(), theme_.text);
@@ -3859,13 +3913,13 @@ void App::draw_inspector(Canvas& c) {
     const int h = std::max(1, int(u(kPanelRowH)));
     const int n = inspector_tab_count();
     for (int i = 0; i < n; ++i) {
-      const Rect tab{left + width * i / n, y, width * (i + 1) / n - width * i / n - 1, h};
+      const Rect tab{left + width * i / n + int(u(2)), y, width * (i + 1) / n - width * i / n - int(u(4)), h};
       inspector_tab_rects_.push_back(tab);
       const bool active = i == inspector_tab_;
-      if (active) c.fill(tab, theme_.chip_active);
+      c.fill_rounded(tab, tab.h * 0.5f, active ? theme_.primary : theme_.surface_high);
       const auto label = fit_text(key_f, inspector_tabs_[size_t(i)].label, tab.w - u(6));
       c.text(key_f, tab.x + (tab.w - key_f.measure(label.c_str())) / 2, key_f.baseline_in(y, h),
-             label.c_str(), active ? theme_.chip_active_text : theme_.text_secondary);
+             label.c_str(), active ? theme_.on_primary : theme_.text_secondary);
     }
     y += h + int(u(3));
   }
@@ -3899,17 +3953,19 @@ void App::draw_inspector(Canvas& c) {
     const InspectorField& field = inspector_fields_[size_t(inspector_page_row(i))];
     const bool sel = i == selected;
     if (field.heading) {
-      // A section title: bold spaced capitals with a rule running on to the right.
       const int base = value_f.baseline_in(y, row_h) + int(u(2));
-      const float end = c.text(key_f, r.x + u(12), base, field.label.c_str(), theme_.text, u(1));
-      c.fill(Rect{int(end + u(8)), base - key_f.cap_height() / 2, int(r.right() - u(12) - end - u(8)),
-                  std::max(1, int(u(1)))}, theme_.text);
+      const float end = c.text(key_f, r.x + u(16), base, field.label.c_str(), theme_.primary, u(1));
+      c.fill(Rect{int(end + u(8)), base - key_f.cap_height() / 2, int(r.right() - u(16) - end - u(8)),
+                  std::max(1, int(u(1)))}, theme_.outline_var);
       y += row_h;
       continue;
     }
-    if (sel) c.fill(Rect{r.x + int(u(4)), y + 1, r.w - int(u(8)), row_h - 2}, theme_.chip_active);
-    const Color ink = sel ? theme_.chip_active_text : theme_.text;
-    const Color quiet = sel ? theme_.chip_active_text : theme_.text_secondary;
+    if (sel) {
+      const Rect sr{r.x + int(u(10)), y + int(u(1)), r.w - int(u(20)), row_h - int(u(2))};
+      c.fill_rounded(sr, sr.h * 0.5f, theme_.primary_container);
+    }
+    const Color ink = sel ? theme_.on_primary_container : theme_.text;
+    const Color quiet = sel ? theme_.on_primary_container : theme_.text_secondary;
     const int base = label_f.baseline_in(y, row_h);
     std::string v = field.value();
     if (field.buttons) {
