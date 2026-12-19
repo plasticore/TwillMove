@@ -8,11 +8,11 @@
 
 ## 界面展示
 
-| 编排视图（Arrangement） | 钢琴卷帘（Piano Roll） |
+| Session 视图 | Play 演奏视图 |
 | --- | --- |
-| ![Arrangement View](Docs/images/screenshot-arrangement.png) | ![Piano Roll View](Docs/images/screenshot-roll.png) |
-| **鼓组与采样器（Kit & Sampler）** | **混音台（Mixer）** |
-| ![Kit View](Docs/images/screenshot-kit.png) | ![Mixer View](Docs/images/screenshot-mixer.png) |
+| ![Session 视图](Docs/images/screenshot-session.png) | ![Play 演奏视图](Docs/images/screenshot-play.png) |
+| **Performance Macro 演奏效果** | **合成器引擎（Analog / Hyper saw）** |
+| ![Performance Macro 演奏效果](Docs/images/screenshot-perf-macro.png) | ![合成器引擎（Analog / Hyper saw）](Docs/images/screenshot-synth.png) |
 
 ---
 

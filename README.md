@@ -8,11 +8,11 @@
 
 ## Visual Showcase
 
-| Arrangement | Piano Roll |
+| Session View | Play View |
 | --- | --- |
-| ![Arrangement View](Docs/images/screenshot-arrangement.png) | ![Piano Roll View](Docs/images/screenshot-roll.png) |
-| **Kit & Sampler** | **Mixer** |
-| ![Kit View](Docs/images/screenshot-kit.png) | ![Mixer View](Docs/images/screenshot-mixer.png) |
+| ![Session View](Docs/images/screenshot-session.png) | ![Play View](Docs/images/screenshot-play.png) |
+| **Performance Macro (PERF MACRO)** | **Synth Engine (Analog / Hyper saw)** |
+| ![Performance Macro](Docs/images/screenshot-perf-macro.png) | ![Synth Engine](Docs/images/screenshot-synth.png) |
 
 ---
 

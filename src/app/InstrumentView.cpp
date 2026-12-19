@@ -1402,7 +1402,7 @@ void InstrumentView::draw_macro(Canvas& c, const Rect& r, const Track& t) {
   int y = r.y + int(app_.u(22));
   std::string cat = caps(synth_category_name(synth_engine_category(t.macro.engine)));
   char num[48];
-  std::snprintf(num, sizeof num, "%s  ·  #%d", cat.c_str(), t.macro.engine + 1);
+  std::snprintf(num, sizeof num, "%s / #%d", cat.c_str(), t.macro.engine + 1);
   c.text(label, x, y, num, th.text_secondary, sp);
   y += int(app_.u(26));
   // The engine's name, large, shrinking to fit.
@@ -1488,7 +1488,7 @@ void InstrumentView::draw_macro_dashboard(Canvas& c, const Rect& r, const Track&
     std::string dests;
     for (const auto& rt : t.matrix.routes) {
       if (rt.source != MMacro1 + j || rt.bypass) continue;
-      if (!dests.empty()) dests += " · ";
+      if (!dests.empty()) dests += " / ";
       const char* nm = nullptr;
       if (t.instrument == InstrumentType::Macro &&
           (rt.dest == kParamHarmonics || rt.dest == kParamTimbre || rt.dest == kParamMorph)) {

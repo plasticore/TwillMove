@@ -115,6 +115,41 @@ int main(int argc, char** argv) {
     session.app.stop();
     return ok ? 0 : 1;
   }
+  if (argc == 3 && std::string(argv[2]) == "--v1") {
+    Driver d(true);
+    // 1. Session View: navigate from Arrangement with R2 (NOT L2!), launch Scene 1
+    d.tap(kR2);
+    for (int i = 0; i < 4; ++i) d.step(0);
+    d.tap(kStart);
+    for (int i = 0; i < 25; ++i) d.step(0);
+    bool ok = d.shot(out + "/screenshot-session.png");
+
+    // 2. Play View: while in View::Session, move to a melodic synth track (Track 1) and press L1 + Y
+    d.tap(kRight);
+    for (int i = 0; i < 4; ++i) d.step(0);
+    d.tap(kY, kL);
+    for (int i = 0; i < 6; ++i) d.step(0);
+    ok = d.shot(out + "/screenshot-play.png") && ok;
+    d.tap(kY, kL);  // close Play View back to Session
+
+    // 3. PERF MACRO overlay from Session View (R2 + Y)
+    for (int i = 0; i < 4; ++i) d.step(0);
+    d.tap(kY, kR2);
+    for (int i = 0; i < 4; ++i) d.step(0);
+    ok = d.shot(out + "/screenshot-perf-macro.png") && ok;
+    d.tap(kY, kR2);  // close PERF MACRO
+
+    // 4. Sound View (View::Instrument) on OSC tab with Hyper saw (sound 30) on Track 1
+    d.tap(kR2);
+    d.tap(kR2);
+    d.app.set_track(1);
+    d.app.set_sound(1, 30);
+    for (int i = 0; i < 6; ++i) d.step(0);
+    ok = d.shot(out + "/screenshot-synth.png") && ok;
+
+    d.app.stop();
+    return ok ? 0 : 1;
+  }
   Driver d;  // the demo song: drums (a kit) on track 1, bass on track 2
   // TWILL_TIME_SIG=7/8 (say): the same screens in that time signature, for checking bars.
   if (const char* ts = std::getenv("TWILL_TIME_SIG")) {
