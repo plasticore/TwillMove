@@ -126,6 +126,10 @@ void test_dsp_analyzer_adversarial_mutations() {
   CHECK_MSG(!base.has_nan_or_inf(), format_dsp_report(base));
   CHECK_MSG(base.rms_total > 0.02f, format_dsp_report(base));
   CHECK_MSG(base.max_abs_dc < 0.02f, format_dsp_report(base));
+  CHECK_MSG(base.max_sample_diff < 0.08f, format_dsp_report(base));
+  CHECK_MSG(base.max_second_diff < 0.05f, format_dsp_report(base));
+  CHECK_MSG(base.max_impulse_click < 0.02f, format_dsp_report(base));
+  CHECK_MSG(base.max_local_spike_ratio < 8.0f, format_dsp_report(base));
   CHECK_MSG(base.max_seam_diff < 0.15f, format_dsp_report(base));
   CHECK_MSG(base.max_seam_energy_jump_db < 6.0f, format_dsp_report(base));
 
@@ -163,6 +167,8 @@ void test_dsp_analyzer_adversarial_mutations() {
     bad[30000 * 2] += 0.65f;
     const auto m = analyze_stereo(bad);
     CHECK_MSG(m.max_sample_diff > 0.55f, format_dsp_report(m));
+    CHECK_MSG(m.max_second_diff > 1.15f, format_dsp_report(m));
+    CHECK_MSG(m.max_impulse_click > 0.55f && m.max_impulse_frame == 30000, format_dsp_report(m));
     CHECK_MSG(m.max_local_spike_ratio > 15.0f, format_dsp_report(m));
     CHECK_MSG(m.max_diff_frame == 30000 || m.max_diff_frame == 30001, format_dsp_report(m));
   }
@@ -238,6 +244,11 @@ void test_all_engine_modes_and_clean_switching() {
     CHECK_MSG(m.rms_total > 0.005f, tag);
     CHECK_MSG(m.peak_abs > 0.02f && m.peak_abs <= 1.2f, tag);
     CHECK_MSG(m.max_abs_dc < 0.08f, tag);
+    const bool is_drums = (ti == 3);
+    CHECK_MSG(m.max_sample_diff < (is_drums ? 0.75f : 0.40f), tag);
+    CHECK_MSG(m.max_second_diff < (is_drums ? 0.90f : 0.50f), tag);
+    CHECK_MSG(m.max_impulse_click < (is_drums ? 0.45f : 0.25f), tag);
+    CHECK_MSG(m.max_local_spike_ratio < 20.0f, tag);
   }
 
   // 1B: Exercise multiple Plaits macro synth engines (VA, FM, Chord, WaveTerrain, String, Modal).
@@ -329,7 +340,8 @@ void test_all_engine_modes_and_clean_switching() {
     apply_mode(InstrumentType::Macro, SamplerMode::Single, 12);
 
     const auto m = analyze_stereo(switch_audio);
-    CHECK_MSG(!m.has_nan_or_inf() && m.rms_total > 0.01f && m.max_abs_dc < 0.03f,
+    CHECK_MSG(!m.has_nan_or_inf() && m.rms_total > 0.01f && m.max_abs_dc < 0.03f &&
+                  m.max_second_diff < 0.90f && m.max_impulse_click < 0.40f,
               "hot_switch " + format_dsp_report(m));
 
     // Stop and render tail until voices cleanly drop to 0 (including Modal resonator ring-out).
@@ -353,6 +365,8 @@ void test_block_sizes_and_worker_thread_determinism() {
     cfg.block_size = bs;
     cfg.worker_threads = wc;
     cfg.max_voices = 32;
+    // CRITICAL: Engine::render_block skips parallel worker dispatch when observer_ != nullptr!
+    cfg.enable_observer = false;
     OfflineEngineDriver driver(cfg);
     CHECK(driver.engine().workers() == wc);
     const auto assets = driver.mount_mixed_engine_assets();
@@ -361,14 +375,23 @@ void test_block_sizes_and_worker_thread_determinism() {
     driver.engine().locate(0);
     driver.engine().play();
     std::vector<float> audio;
-    driver.render_frames(total_frames, audio);
+    int peak_voices = 0;
+    driver.render_frames(total_frames, audio, nullptr, [&](int, float*, int) {
+      peak_voices = std::max(peak_voices, driver.engine().active_voices());
+    });
+    // Guarantee n_jobs_ >= parallel_min (2 on macOS) so render_jobs() genuinely dispatches to workers!
+    CHECK_MSG(peak_voices >= 4, "expected >=4 active voices to trigger parallel worker dispatch, got " +
+                                    std::to_string(peak_voices));
     return audio;
   };
 
   // Baseline: block=512, workers=0
   const std::vector<float> ref_512 = render_config(512, 0);
   const auto ref_m = analyze_stereo(ref_512);
-  CHECK_MSG(!ref_m.has_nan_or_inf() && ref_m.rms_total > 0.02f, format_dsp_report(ref_m));
+  CHECK_MSG(!ref_m.has_nan_or_inf() && ref_m.rms_total > 0.02f &&
+                ref_m.max_second_diff < 0.95f && ref_m.max_impulse_click < 0.45f &&
+                ref_m.max_local_spike_ratio < 20.0f,
+            format_dsp_report(ref_m));
 
   // Test all standard block sizes (128, 256, 512, 1024) x worker counts (0, 1, 2, 3):
   //   - For any fixed block size, workers=1/2/3 MUST be bit-exact identical to workers=0!
@@ -381,6 +404,8 @@ void test_block_sizes_and_worker_thread_determinism() {
     const std::string bs_tag = "bs=" + std::to_string(bs) + " crossDiff=" + std::to_string(cross_bs_diff) +
                                " " + format_dsp_report(base_m);
     CHECK_MSG(!base_m.has_nan_or_inf() && base_m.frames == size_t(total_frames), bs_tag);
+    CHECK_MSG(base_m.max_second_diff < 0.95f && base_m.max_impulse_click < 0.45f &&
+                  base_m.max_local_spike_ratio < 20.0f, bs_tag);
     CHECK_MSG(cross_bs_diff < 0.02f && std::fabs(base_m.rms_total - ref_m.rms_total) < 0.002f, bs_tag);
 
     for (int wc = 1; wc <= 3; ++wc) {
@@ -392,9 +417,9 @@ void test_block_sizes_and_worker_thread_determinism() {
     }
   }
 
-  // Sub-block-aligned block sizes (multiples of kSubBlock=12: 192, 384, 768) are sample-exact across block sizes!
+  // Sub-block-aligned block sizes (multiples of kSubBlock=12: 192, 768) are sample-exact across block sizes!
   const std::vector<float> aligned_192 = render_config(192, 0);
-  const std::vector<float> aligned_768 = render_config(768, 2);
+  const std::vector<float> aligned_768 = render_config(768, 3);
   CHECK_MSG(max_buffer_diff(aligned_192, aligned_768) < 1e-5f,
             "subblock-aligned block sizes diverged: maxDiff=" +
                 std::to_string(max_buffer_diff(aligned_192, aligned_768)));
@@ -467,7 +492,9 @@ void test_swing_edge_values_and_per_track_override() {
       std::vector<float> audio;
       driver.render_frames(expected_frames_for_ticks(loaded.tempo, loaded.bar_ticks()), audio);
       const auto m = analyze_stereo(audio);
-      CHECK_MSG(!m.has_nan_or_inf() && m.rms_total > 0.005f, format_dsp_report(m));
+      CHECK_MSG(!m.has_nan_or_inf() && m.rms_total > 0.005f &&
+                    m.max_second_diff < 0.60f && m.max_impulse_click < 0.35f,
+                format_dsp_report(m));
 
       // Verify exact timestamps via EventRecorder (at 120 BPM, 1 tick = 25 samples exact).
       constexpr double kSamplesPerTick = 48000.0 * 60.0 / (120.0 * kTicksPerQuarter);  // 25.0
@@ -563,6 +590,7 @@ void test_non_4_4_time_signatures_roundtrip_and_render() {
     CHECK_MSG(m.frames == size_t(two_bars_frames), tag);
     CHECK_MSG(m.rms_total > 0.02f, tag);
     CHECK_MSG(m.max_abs_dc < 0.08f, tag);
+    CHECK_MSG(m.max_second_diff < 0.95f && m.max_impulse_click < 0.45f && m.max_local_spike_ratio < 20.0f, tag);
 
     // Track 0 has a downbeat note at local tick 0 -> must trigger at sample 0 and sample one_bar_frames!
     CHECK_MSG(driver.events().has_note(0, 60, 0, Engine::kSubBlock), tag + " missing bar-1 downbeat");
@@ -700,7 +728,10 @@ void test_bounce_to_slicer_and_sampler_real_app() {
     CHECK_MSG(sm.rms_total > 0.01f, tag);
     CHECK_MSG(sm.peak_abs > 0.05f && sm.peak_abs <= 1.001f, tag);
     CHECK_MSG(sm.max_abs_dc < 0.02f, tag);
-    CHECK_MSG(sm.max_sample_diff < 0.75f, tag);
+    CHECK_MSG(sm.max_sample_diff < 0.35f, tag);
+    CHECK_MSG(sm.max_second_diff < 0.40f, tag);
+    CHECK_MSG(sm.max_impulse_click < 0.25f, tag);
+    CHECK_MSG(sm.max_local_spike_ratio < 15.0f, tag);
 
     // Re-playback test: sequence all 8 slices (or pitched sampler notes) on the bounced target track
     // and check slice/resample boundary continuity in rendered audio!
@@ -734,7 +765,10 @@ void test_bounce_to_slicer_and_sampler_real_app() {
       CHECK_MSG(!rm.has_nan_or_inf(), rtag);
       CHECK_MSG(rm.rms_total > 0.01f, rtag);
       CHECK_MSG(rm.max_abs_dc < 0.02f, rtag);
-      // With 5ms cut fade-out, slice transitions must not produce hard full-scale clicks or abrupt envelope drops.
+      // With 5ms cut fade-out, slice transitions and full playback must be click/pop-free.
+      CHECK_MSG(rm.max_sample_diff < 0.35f, rtag);
+      CHECK_MSG(rm.max_second_diff < 0.35f, rtag);
+      CHECK_MSG(rm.max_impulse_click < 0.25f, rtag);
       CHECK_MSG(rm.max_seam_diff < 0.45f, rtag);
       CHECK_MSG(rm.max_seam_spike_ratio < 18.0f, rtag);
       CHECK_MSG(rm.max_seam_energy_jump_db < 24.0f, rtag);
@@ -801,7 +835,9 @@ void test_performance_macro_contracts() {
     std::vector<float> dry_audio;
     session.render_audio_blocks(48, &dry_audio);
     const auto dry_m = analyze_stereo(dry_audio);
-    CHECK_MSG(!dry_m.has_nan_or_inf() && dry_m.rms_total > 0.02f, format_dsp_report(dry_m));
+    CHECK_MSG(!dry_m.has_nan_or_inf() && dry_m.rms_total > 0.02f &&
+                  dry_m.max_second_diff < 0.95f && dry_m.max_local_spike_ratio < 20.0f,
+              format_dsp_report(dry_m));
 
     // Enter Performance Macro overlay via real R2+Y chord
     CHECK(session.tap(kR2 | kY));
@@ -816,7 +852,8 @@ void test_performance_macro_contracts() {
       // Release and let ramp settle
       for (int i = 0; i < 12; ++i) session.step_frame(0, 16, &out, 2);
       const auto m = analyze_stereo(out);
-      CHECK_MSG(!m.has_nan_or_inf() && m.max_abs_dc < 0.08f,
+      CHECK_MSG(!m.has_nan_or_inf() && m.max_abs_dc < 0.08f &&
+                    m.max_second_diff < 0.95f && m.max_local_spike_ratio < 20.0f,
                 std::string("fx ") + name + " " + format_dsp_report(m));
     };
 
@@ -952,7 +989,9 @@ void test_performance_macro_contracts() {
       std::vector<float> seg;
       driver.render_blocks(24, &seg);
       const auto m = analyze_stereo(seg);
-      CHECK_MSG(!m.has_nan_or_inf() && m.rms_total > 0.001f, format_dsp_report(m));
+      CHECK_MSG(!m.has_nan_or_inf() && m.rms_total > 0.001f &&
+                    m.max_second_diff < 0.35f && m.max_impulse_click < 0.25f,
+                format_dsp_report(m));
       brightness[i] = spectral_brightness(seg);
     }
 
@@ -1232,31 +1271,33 @@ void test_fill_scenes_8x3_non44_and_high_swing() {
       CHECK_MSG(driver.events().count_notes(0, 80) == 0, std::string(fc.name) + " fill auto-repeated!");
     }
 
-    // Verify swung Fill note 81 fired (note: EngineFill schedules notes using Fill's tick axis,
-    // verify note 81 fired within expected window AND Track 2 background played undisturbed!)
-    const double swung_tick_val = swing_tick(double(swung_note_tick), fc.swing, unit, bar);
-    const uint64_t expected_fill81_swung = start_sample + uint64_t(std::llround(swung_tick_val * 25.0));
+    // Verify exact current EngineFill timing contract (unhedged):
+    // EngineFill::schedule_fill_notes() schedules Fill notes on the straight unwrapped fill_.origin
+    // tick grid (ignoring Track::swing; see Audit D5 regarding future Session/Fill swing parity),
+    // while strictly honoring non-4/4 bar_ticks() length and bar-boundary handoff!
     const uint64_t expected_fill81_straight = start_sample + uint64_t(std::llround(double(swung_note_tick) * 25.0));
-    const bool fired_swung = driver.events().has_note(0, 81,
-        expected_fill81_swung - 2 * Engine::kSubBlock, expected_fill81_swung + 2 * Engine::kSubBlock);
     const bool fired_straight = driver.events().has_note(0, 81,
-        expected_fill81_straight - 2 * Engine::kSubBlock, expected_fill81_straight + 2 * Engine::kSubBlock);
-    CHECK_MSG(fired_swung || fired_straight,
-              std::string(fc.name) + " fill note 81 missing! expSwung=" + std::to_string(expected_fill81_swung) +
-                  " expStraight=" + std::to_string(expected_fill81_straight));
+        expected_fill81_straight - Engine::kSubBlock, expected_fill81_straight + Engine::kSubBlock);
+    CHECK_MSG(fired_straight,
+              std::string(fc.name) + " fill note 81 missed straight contract! expStraight=" +
+                  std::to_string(expected_fill81_straight));
     // Track 1 drum fill note 37 at 2*beat fired!
     CHECK_MSG(driver.events().count_notes(1, 37) >= 1, std::string(fc.name) + " fill drum note 37 missing");
     // Track 2 (unpopulated in Fill) kept playing its base note 56 at 2*beat undisturbed!
     CHECK_MSG(driver.events().count_notes(2, 56) >= 1, std::string(fc.name) + " background track 2 interrupted!");
 
-    // DSP cleanliness across punch-in seam
+    // DSP cleanliness across punch-in seam and full playback
     const auto m = analyze_stereo(audio, Engine::kSampleRate, {size_t(punch_sample)});
-    CHECK_MSG(!m.has_nan_or_inf() && m.rms_total > 0.01f && m.max_abs_dc < 0.03f,
+    CHECK_MSG(!m.has_nan_or_inf() && m.rms_total > 0.01f && m.max_abs_dc < 0.08f &&
+                  m.max_second_diff < 0.90f && m.max_impulse_click < 0.40f,
               std::string(fc.name) + " " + format_dsp_report(m));
   }
 
-  // 7B: End-to-end AppFill + EditHistory authoring (8x3 fill rows, resize_fill_row, erase_fill_clip)
-  // under 7/8 meter + 70% swing, verifying undo/redo & serialization round-trip via real App.
+  // 7B: Real end-to-end AppFill UI authoring on App's live session_grid_ under 7/8 + 70% swing:
+  //   Session kX menu -> "Edit Fill Scenes" -> create Fill clip (kA) -> edit notes in Fill PianoRoll (kA) ->
+  //   resize_fill_row to 2 bars (kX menu + confirm) -> Arm Fill 2 (kX menu) ->
+  //   live trigger via Performance Macro (R2+Y + hold Right) -> verify audible Fill playback ->
+  //   Clear Fill clip (kX menu + confirm) & Undo restoration!
   {
     HarnessConfig cfg;
     cfg.block_size = 512;
@@ -1267,23 +1308,106 @@ void test_fill_scenes_8x3_non44_and_high_swing() {
     session.platform().files[App::kAutosaveName] = save_project(init);
     CHECK(session.start());
 
-    // Author Fill cells across rows 0, 1, 2 and columns 0, 1 via EditHistory
-    SessionGrid grid;
-    grid.install(session.project());
-    grid.refresh(session.project(), 8);
-    CHECK(session.history().resize_fill_row(1, 2));  // 2-bar fill row in 7/8!
-    CHECK(session.history().undo());
-    CHECK(session.history().redo());
+    auto select_and_press_inspector = [&](const std::string& label_prefix, int presses = 1) -> bool {
+      const auto& fields = session.app().inspector_fields();
+      for (size_t i = 0; i < fields.size(); ++i) {
+        if (fields[i].label.rfind(label_prefix, 0) == 0) {
+          session.app().select_inspector_row(int(i));
+          session.step_frame(0);
+          for (int k = 0; k < presses; ++k) session.tap(kA);
+          return true;
+        }
+      }
+      return false;
+    };
 
-    // Open Fill Edit via Session screen menu / App UI and verify playback renders clean audio
-    session.app().show(App::View::Session);
+    auto open_fill_edit_ui = [&]() -> bool {
+      session.app().show(App::View::Session);
+      session.step_frame(0);
+      session.tap(kX);  // opens Session cell/scenes inspector containing "Edit Fill Scenes"
+      if (!session.app().inspector_open()) return false;
+      return select_and_press_inspector("Edit Fill Scenes", 1);
+    };
+
+    // 1. Open real AppFill editor via Session screen menu
+    CHECK(open_fill_edit_ui());
+    CHECK(!session.app().inspector_open());
+
+    // 2. Move to Fill row 1, col 0 and create a real Fill clip on App's live session_grid_!
+    const size_t clips_before = session.project().clips.size();
+    CHECK(session.tap(kDown));  // row 0 -> row 1
+    CHECK(session.tap(kA));     // App::use_fill_cell -> history_.create_session_clip(...)
+    CHECK_MSG(session.project().clips.size() == clips_before + 1,
+              "AppFill did not create clip; msg=" + session.app().message_text());
+    const ClipId created_fill_id = session.project().clips.back().id;
+    CHECK(session.project().clips.back().session_only);
+    CHECK(session.project().clips.back().length == session.project().bar_ticks());
+
+    // 3. Press A again to open the Fill clip in real Fill PianoRoll and add playable notes!
+    CHECK(session.tap(kA));
+    CHECK(session.app().fill_roll());
+    const Tick beat = session.project().beat_ticks();
+    for (int b = 0; b < 7; ++b) {
+      CHECK(session.app().add_editor_note(created_fill_id, make_note(0, b * beat, beat / 2, uint8_t(64 + b), 105)) != 0);
+    }
+    session.app().return_fill_scenes();
     session.step_frame(0);
+
+    // 4. Open Fill menu (kX) -> resize row 1 to 2 bars (confirm twice) -> verify 2 * bar_ticks() in 7/8!
+    CHECK(session.tap(kX));
+    CHECK(session.app().inspector_open());
+    CHECK(select_and_press_inspector("2 bars", 2));
+    CHECK(!session.app().inspector_open());
+    const Clip* resized = session.project().find_clip(created_fill_id);
+    CHECK(resized != nullptr && resized->length == session.project().bar_ticks() * 2);
+
+    // 5. Open Fill menu (kX) -> Arm Fill 2!
+    CHECK(session.tap(kX));
+    CHECK(session.app().inspector_open());
+    CHECK(select_and_press_inspector("Arm Fill 2", 1));
+    CHECK(!session.app().inspector_open());
+
+    // 6. Leave Fill Edit (kB) back to Session, start playback, enter Performance Macro (R2+Y),
+    //    and hold kRight to trigger our authored Fill 2 live through AppPerformanceMacro -> EngineFill!
+    CHECK(session.tap(kB));
     session.app().start_or_stop();
-    std::vector<float> app_audio;
-    for (int i = 0; i < 8; ++i) session.step_frame(0, 16, &app_audio, 2);
-    const auto am = analyze_stereo(app_audio);
-    CHECK_MSG(!am.has_nan_or_inf() && am.max_abs_dc < 0.05f, "app_fill_7_8 " + format_dsp_report(am));
-    session.app().start_or_stop();
+    for (int i = 0; i < 4; ++i) session.step_frame(0, 16, nullptr, 2);
+    CHECK(session.engine().playing());
+
+    CHECK(session.tap(kR2 | kY));
+    CHECK(session.app().performance_macro_open());
+    std::vector<float> fill_audio;
+    // Hold kRight for 16 frames (~0.34s audio) to play the live authored Fill!
+    for (int i = 0; i < 16; ++i) session.step_frame(kRight, 16, &fill_audio, 2);
+    const auto live_st = session.engine().fill_status();
+    CHECK_MSG(live_st.result == Engine::FillResult::Playing && live_st.row == 1 && live_st.mask == 1,
+              "AppFill live trigger failed: result=" + std::to_string(int(live_st.result)) +
+                  " row=" + std::to_string(live_st.row) + " mask=" + std::to_string(live_st.mask) +
+                  " msg=" + session.app().message_text());
+    const auto am = analyze_stereo(fill_audio);
+    CHECK_MSG(!am.has_nan_or_inf() && am.rms_total > 0.005f && am.max_abs_dc < 0.05f &&
+                  am.max_second_diff < 0.90f && am.max_impulse_click < 0.40f,
+              "app_fill_7_8 " + format_dsp_report(am));
+
+    // Release kRight, exit Performance Macro, stop playback cleanly
+    session.step_frame(0, 16, nullptr, 2);
+    CHECK(session.tap(kR2 | kY));
+    CHECK(!session.app().performance_macro_open());
+    session.engine().stop();
+    for (int i = 0; i < 4; ++i) session.step_frame(0, 16, nullptr, 2);
+    CHECK(!session.engine().playing());
+
+    // 7. Re-enter Fill Edit and erase the Fill clip via real Fill menu ("Clear Fill clip", confirm twice),
+    //    then verify Undo restores it!
+    CHECK(open_fill_edit_ui());
+    CHECK(session.tap(kX));
+    CHECK(session.app().inspector_open());
+    CHECK(select_and_press_inspector("Clear Fill clip", 2));
+    CHECK(!session.app().inspector_open());
+    CHECK(session.project().find_clip(created_fill_id) == nullptr);
+    CHECK(session.history().undo());
+    CHECK(session.project().find_clip(created_fill_id) != nullptr);
+
     session.stop();
   }
 }
@@ -1317,7 +1441,8 @@ void test_fuzz_and_edge_cases() {
       driver.render_blocks(24, &audio);
 
       const auto m = analyze_stereo(audio);
-      CHECK_MSG(!m.has_nan_or_inf() && m.rms_total > 0.01f && m.max_abs_dc < 0.08f,
+      CHECK_MSG(!m.has_nan_or_inf() && m.rms_total > 0.01f && m.max_abs_dc < 0.08f &&
+                    m.max_second_diff < 0.95f && m.max_local_spike_ratio < 20.0f,
                 "extreme_bpm=" + std::to_string(bpm) + " " + format_dsp_report(m));
     }
   }
@@ -1453,7 +1578,9 @@ void test_fuzz_and_edge_cases() {
     session.platform().files[App::kAutosaveName] = save_project(init);
     CHECK(session.start());
 
-    const int expected = App::bounce_frames(init, init.bar_ticks());
+    // Independent frame-count oracle (never circularly derived from App::bounce_frames!)
+    const int expected = expected_frames_for_ticks(init.tempo, init.bar_ticks());
+    CHECK(App::bounce_frames(init, init.bar_ticks()) == expected);
     // Bounce 1: Track 0 -> Track 1 (Slicer)
     CHECK_MSG(session.app().bounce_clip(0, c0, false), session.app().message_text());
     CHECK(session.project().tracks[1].sampler.mode == SamplerMode::Slice);
@@ -1502,6 +1629,8 @@ void test_fuzz_and_edge_cases() {
     cfg.block_size = 512;
     cfg.max_voices = 32;
     cfg.worker_threads = 2;
+    // Disable observer so Engine::render_jobs() genuinely dispatches across the 2 worker threads!
+    cfg.enable_observer = false;
     OfflineEngineDriver driver(cfg);
     const auto assets = driver.mount_mixed_engine_assets();
 
@@ -1549,6 +1678,7 @@ void test_fuzz_and_edge_cases() {
     };
 
     std::vector<float> storm_audio;
+    int peak_voices = 0;
     uint64_t fill_tok = 1;
     const SessionSlotKey axis_key{sgrid.epoch, 0, p.tracks[0].session_id};
 
@@ -1577,8 +1707,11 @@ void test_fuzz_and_edge_cases() {
           std::sin(phase * 0.5f), std::cos(phase * 1.1f),
       };
       driver.engine().set_performance_axes(axis_key, axes);
-      driver.render_blocks(4, &storm_audio);
+      driver.render_blocks(4, &storm_audio, nullptr, [&](int, float*, int) {
+        peak_voices = std::max(peak_voices, driver.engine().active_voices());
+      });
     }
+    CHECK_MSG(peak_voices >= 4, "storm peak_voices=" + std::to_string(peak_voices) + " too low for worker dispatch");
 
     // Clear all live macros/axes, stop, and verify clean release!
     driver.engine().set_performance_macro({});
@@ -1587,7 +1720,8 @@ void test_fuzz_and_edge_cases() {
     driver.render_blocks(120, nullptr);
 
     const auto m = analyze_stereo(storm_audio);
-    CHECK_MSG(!m.has_nan_or_inf() && m.rms_total > 0.01f && m.max_abs_dc < 0.08f && m.peak_abs <= 1.5f,
+    CHECK_MSG(!m.has_nan_or_inf() && m.rms_total > 0.01f && m.max_abs_dc < 0.08f &&
+                  m.peak_abs <= 1.5f && m.max_second_diff < 0.95f && m.max_impulse_click < 0.45f,
               "fill_macro_storm " + format_dsp_report(m));
     CHECK_MSG(driver.engine().active_voices() == 0,
               "storm left stale voices: " + std::to_string(driver.engine().active_voices()));

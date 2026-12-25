@@ -135,6 +135,22 @@ DspMetrics analyze_stereo(const float* interleaved, size_t frames, int sample_ra
               m.max_second_diff = d2;
               m.max_second_diff_frame = i;
             }
+            // Isolated single-sample impulse click detector at frame (i - 1):
+            // Both adjacent differences have opposite signs (up-then-down or down-then-up),
+            // distinguishing a 1-sample pop from a clean sawtooth edge or crisp note onset.
+            const float prev_dl = pl - ppl, next_dl = l - pl;
+            const float prev_dr = pr - ppr, next_dr = r - pr;
+            float imp = 0.0f;
+            if ((prev_dl > 0.0f && next_dl < 0.0f) || (prev_dl < 0.0f && next_dl > 0.0f)) {
+              imp = std::max(imp, std::min(std::fabs(prev_dl), std::fabs(next_dl)));
+            }
+            if ((prev_dr > 0.0f && next_dr < 0.0f) || (prev_dr < 0.0f && next_dr > 0.0f)) {
+              imp = std::max(imp, std::min(std::fabs(prev_dr), std::fabs(next_dr)));
+            }
+            if (imp > m.max_impulse_click) {
+              m.max_impulse_click = imp;
+              m.max_impulse_frame = i - 1;
+            }
           }
         }
       }
@@ -262,12 +278,13 @@ std::string format_dsp_report(const DspMetrics& m) {
   char buf[512];
   std::snprintf(buf, sizeof(buf),
                 "frames=%zu (%.3fs) nan=%zu inf=%zu peak=%.4f rms=%.5f dc=%.5f active=%.2f%% "
-                "maxDiff=%.4f@%zu maxD2=%.4f@%zu maxSpike=%.2f@%zu "
+                "maxDiff=%.4f@%zu maxD2=%.4f@%zu maxImp=%.4f@%zu maxSpike=%.2f@%zu "
                 "seamDiff=%.4f seamSpike=%.2f seamJump=%.2fdB@%zu",
                 m.frames, m.duration_sec, m.nan_count, m.inf_count,
                 m.peak_abs, m.rms_total, m.max_abs_dc, m.active_ratio * 100.0,
                 m.max_sample_diff, m.max_diff_frame,
                 m.max_second_diff, m.max_second_diff_frame,
+                m.max_impulse_click, m.max_impulse_frame,
                 m.max_local_spike_ratio, m.max_spike_frame,
                 m.max_seam_diff, m.max_seam_spike_ratio, m.max_seam_energy_jump_db, m.worst_seam_frame);
   return std::string(buf);
@@ -726,10 +743,17 @@ Project make_mixed_engines_project(const MixedEngineAssets& assets,
 OfflineEngineDriver::OfflineEngineDriver(const HarnessConfig& cfg)
     : cfg_(cfg), engine_(cfg.max_voices, cfg.max_synth_voices) {
   engine_.set_master_bypass(cfg_.master_bypass);
-  engine_.set_observer(&recorder_);
+  if (cfg_.enable_observer) {
+    engine_.set_observer(&recorder_);
+  }
   if (cfg_.worker_threads > 0) {
     engine_.start_workers(std::min(cfg_.worker_threads, 3));
   }
+}
+
+void OfflineEngineDriver::set_observer_enabled(bool enabled) {
+  cfg_.enable_observer = enabled;
+  engine_.set_observer(enabled ? &recorder_ : nullptr);
 }
 
 void OfflineEngineDriver::load_factory_samples(const std::string& prefix) {

@@ -55,7 +55,7 @@ tests/headless/
 - **Test 1 — 全引擎模式生命周期与动态热切换 (`test_all_engine_modes_and_clean_switching`)**：
   逐一验证全部 6 种内部发声模式（Plaits Macro Synth 多模型、Sampler Single、Slicer 含瞬态切片、Drum Kit 嵌入式工厂 WAV + Choke 组、Multisampler 真实 SFZ 三音区、Grain），随后在播放态连续热切换 `Macro -> Single -> Slice -> Kit -> Multi -> Grain -> Macro`，并验证 `stop()` 后 `active_voices() == 0`（无残留声部泄漏）。
 - **Test 2 — 块大小与多线程辅助渲染确定性 (`test_block_sizes_and_worker_thread_determinism`)**：
-  在 6 轨全引擎混音下交叉验证 `block_size ∈ {128, 256, 512, 1024}` × `worker_threads ∈ {0, 1, 2, 3}`：验证同一块大小下 `workers=1/2/3` 与 `workers=0` **位级完全一致**（`maxDiff == 0.0f`），并验证 `kSubBlock=12` 对齐块大小（`192` vs `768`）跨块一致。
+  在 6 轨全引擎混音下关闭观测器（`HarnessConfig::enable_observer = false`，避免 `Engine.cpp:2784` 因 `observer_ != nullptr` 跳过并行派发，并断言 `peak_voices >= 4 >= parallel_min`），交叉验证 `block_size ∈ {128, 256, 512, 1024}` × `worker_threads ∈ {0, 1, 2, 3}`：验证同一块大小下 `workers=1/2/3` 与 `workers=0` 在真实 `render_jobs()` 并行派发下**位级完全一致**（`maxDiff == 0.0f`），并验证 `kSubBlock=12` 对齐块大小（`192` vs `768`）跨块一致。
 - **Test 3 — Swing 边界值与单轨覆盖 (`test_swing_edge_values_and_per_track_override`)**：
   覆盖 `Off (50%)`、`58%`、`66%`、`75%` × `1/16` 与 `1/8` 网格 + `Track::swing` 单轨覆盖，校验 `ProjectFile` 读写往返一致性，并通过 `EventRecorder` 验证引擎实际触发时间戳与 `swing_tick()` 理论值偏差 `<= kSubBlock (12 采样)`。
 - **Test 4 — 非 4/4 拍号读写往返与渲染 (`test_non_4_4_time_signatures_roundtrip_and_render`)**：
@@ -66,7 +66,8 @@ tests/headless/
   - `AppPerformanceMacro` / `PerformanceMacroDsp`：真实 `R2+Y` 按键进入、`HighPass`/`LowPass`/`Stutter`/`TapeStop`/`HalfTime`/`Wash`（含 `R1` 翻页 Bank 1/2）、临时 Group A/B 静音与单轨 Solo、退出后 `performance_macro_busy() == false` 且 `save_project` 与基线**字节级一致**（绝不污染永久混音器状态）；以及 `set_perform_action_recording` 录制与 Undo 干净回退。
   - `PerformanceMapping` / `EnginePerformance`：4 轴映射交换与 Undo/Redo、`performance_value` 越界与 NaN/Inf 钳位、以及 `Macro1 -> LowPass Cutoff` 从 `-1.0` 到 `+1.0` 连续扫描时的**单调频谱亮度响应**与归零复位。
 - **Test 7 — 受保护定制契约：8x3 Fill Scenes (`test_fill_scenes_8x3_non44_and_high_swing`)**：
-  在 `5/4` 与 `7/8` 非 4/4 拍号叠加 `66%–75%` 高 Swing 下，覆盖 1/2 小节 Fill 行、多轨并行 Fill（不干扰未参与列）、中段切入相位对齐（不回放历史音符）、自然结束无缝交回底层 Session 片段（长按不自动重复）、提前松手立即释放并恢复底层轨道、8x3 Fill 布局 `ProjectFile` 往返、以及 `AppFill`/`EditHistory::resize_fill_row` 端到端编辑。
+  - **7A (`EngineFill`)**：在 `5/4` 与 `7/8` 非 4/4 拍号叠加 `66%–75%` 高 Swing 下，覆盖 1/2 小节 Fill 行、多轨并行 Fill（不干扰未参与列）、中段切入相位对齐（不回放历史音符）、严格断言当前 `EngineFill::schedule_fill_notes` 直拍调度契约（无 `||` 模糊放水，对应审计报告 D5）、自然结束无缝交回底层 Session 片段（长按不自动重复）、提前松手立即释放并恢复底层轨道、以及 8x3 Fill 布局 `ProjectFile` 往返。
+  - **7B (`AppFill` 端到端 UI 编排)**：通过真实 Session `kX` 菜单进入 `Edit Fill Scenes`（`App::open_fill_scenes`），在 `App` 实时 `session_grid_` 上创建 Fill Clip（`kA`）、进入 Fill 钢琴卷帘写入音符、通过 `kX` 菜单调整行长为 2 小节（`7/8`）并 Arm Fill 2、在 Performance Macro 叠加层（`R2+Y` + 按住 `Right`）实时触发并断言 `FillResult::Playing` 与有效音频输出（`rms_total > 0.005`）、以及 `Clear Fill clip` 与 Undo 恢复。
 - **Test 8 — 模糊测试与极端边界 (`test_fuzz_and_edge_cases`)**：
   极端 BPM（`20 BPM` 与 `300 BPM` 及播放中 `set_tempo_override` 剧烈跳变）、空 Clip 播放与 Bounce 拒绝不污染状态、零长度/反向区间切片（`start == end`、`start > end`、4 帧极短采样、0 瞬态静音采样、0 长度音符）、连续三跳级联 Bounce（`Tr0 -> Tr1 Slicer -> Tr2 Sampler -> Tr3 Slicer`）、以及 2 个 helper 线程下 7/8 + 72% Swing 同时高频切换 8x3 Fill 行 + 扫描全套 Performance Macro FX 与 6 路 Performance Axes 的并发风暴测试。
 
@@ -136,7 +137,7 @@ add_test(NAME twill_my_headless_test COMMAND twill_my_headless_test)
 
 ```text
 frames=96000 (2.000s) nan=0 inf=0 peak=0.7207 rms=0.12676 dc=0.04758 active=100.00%
-maxDiff=0.5176@18145 maxD2=0.6611@18305 maxSpike=8.23@11697
+maxDiff=0.5176@18145 maxD2=0.6611@18305 maxImp=0.3120@18304 maxSpike=8.23@11697
 seamDiff=0.0921 seamSpike=3.12 seamJump=5.36dB@84000
 ```
 
@@ -145,12 +146,13 @@ seamDiff=0.0921 seamSpike=3.12 seamJump=5.36dB@84000
 | 指标 | 计算方式 | 正常参考阈值 | 异常时的典型根因 |
 |---|---|---|---|
 | `nan` / `inf` | 统计所有 L/R 采样中的 `std::isnan` / `std::isinf` | **严格为 `0`** | 滤波器系数发散、除零、未初始化延迟线、极小/负采样率、越界读取 |
-| `frames` (`duration_sec`) | 实际输出立体声帧数 vs `expected_frames_for_ticks(bpm, ticks)` | **Bounce 严格 0 漂移**；事件时序允许 `<= kSubBlock (12)` 采样网格误差 | 拍号 `bar_ticks()` 计算错误、Tempo 舍入不一致、重复截断/多写一帧 |
+| `frames` (`duration_sec`) | 实际输出立体声帧数 vs 独立预言 `expected_frames_for_ticks(bpm, ticks)` | **Bounce 严格 0 漂移**；事件时序允许 `<= kSubBlock (12)` 采样网格误差 | 拍号 `bar_ticks()` 计算错误、Tempo 舍入不一致、重复截断/多写一帧 |
 | `peak` / `rms` / `active` | 绝对峰值、立体声均方根、非静音帧占比（`>= 1e-6`） | 有效信号 `rms > 0.005`（深度低通闭合时 `> 0.001`），主限幅器下 `peak <= 1.0~1.5` | 静音异常说明快照未采用、声部被误静音、采样加载失败或音符落出循环区 |
 | `dc` (`max_abs_dc`) | `max(\|mean(L)\|, \|mean(R)\|)` | 纯对称波形/合成信号 `< 0.02`；含真实工厂底鼓（`36 Kick.wav`）或非对称脉宽 Plaits 混音 `< 0.08` | 若突增至 `> 0.10` 以上，通常表示滤波器/饱和器直流漂移、包络未归零或缓冲截断偏置 |
-| `maxDiff@frame` | 全局最大相邻采样差 `max \|x[n] - x[n-1]\|` 及位置 | 平滑合成器 `< 0.25`；瞬态鼓组 `< 0.75`；出现 `> 0.85` 需重点检查 `@frame` 附近波形 | 声部硬切断（未走 5ms `cut_left` 淡出）、循环点未平滑、相位跳变 |
-| `maxD2@frame` | 全局最大二阶差分 `max \|x[n] - 2x[n-1] + x[n-2]\|` | 配合 `maxDiff` 识别斜率折点与 1 采样尖刺 | 1 采样丢帧、插值器越界、跨块状态未衔接 |
-| `maxSpike@frame` | `\|x[n]-x[n-1]\| / (局部 64 帧均值差分 + 1e-3)` | 正常乐音与瞬态通常 `< 12`；孤立 Click/Pop 会冲高至 `> 15~50` | 非乐音性的单点爆音、环形缓冲区读写指针碰撞 |
+| `maxDiff@frame` | 全局最大相邻采样差 `max \|x[n] - x[n-1]\|` 及位置 | 平滑合成器/Bounce `< 0.35`；瞬态鼓组 `< 0.75`；出现 `> 0.85` 需重点检查 `@frame` 附近波形 | 声部硬切断（未走 5ms `cut_left` 淡出）、循环点未平滑、相位跳变 |
+| `maxD2@frame` | 全局最大二阶差分 `max \|x[n] - 2x[n-1] + x[n-2]\|` | 平滑合成/Bounce `< 0.35–0.50`；全混音/鼓组 `< 0.90–0.95`（单采样 `+0.6` 爆音会冲高至 `~1.20`） | 单采样爆音脉冲、1 采样丢帧、插值器越界、跨块状态未衔接 |
+| `maxImp@frame` | 孤立单采样脉冲检测：`d_prev` 与 `d_next` 异号时的 `min(\|d_prev\|, \|d_next\|)` | 平滑合成/Bounce `< 0.25`；全混音/鼓组 `< 0.45`（单采样 `+0.6` 爆音直接触发 `~0.60`，且对合法锯齿波折返与静音起音零误报） | 非接缝单采样 Click/Pop 尖刺、音频回调内脏写/越界毛刺 |
+| `maxSpike@frame` | `\|x[n]-x[n-1]\| / (局部 64 帧均值差分 + 1e-3)` | 连续平滑渲染 `< 8–20`；孤立 Click/Pop 会冲高至 `> 25–600` | 非乐音性的单点爆音、环形缓冲区读写指针碰撞 |
 | `seamDiff` / `seamSpike` / `seamJump` | 仅在指定接缝帧（切片点、小节循环点、Fill 切入点）±2 帧与前后 64 帧窗口内检测阶跃、局部尖峰比和 RMS 能量跳变（dB） | 切片重播 `seamDiff < 0.45`、`seamSpike < 18`、`seamJump < 24 dB`（平滑长音 `< 6 dB`） | Slicer 切片边界未淡出、Bounce 尾音截断硬切、Fill 切入/交接未释放旧声部 |
 
 ### 关于块大小与线程确定性的特别说明

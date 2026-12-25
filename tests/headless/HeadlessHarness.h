@@ -56,6 +56,8 @@ struct DspMetrics {
   size_t max_diff_frame = 0;
   float max_second_diff = 0.0f;          // max |x[n] - 2*x[n-1] + x[n-2]|
   size_t max_second_diff_frame = 0;
+  float max_impulse_click = 0.0f;        // max isolated 1-sample spike min(|d_prev|, |d_next|) w/ opposite signs
+  size_t max_impulse_frame = 0;
   float max_local_spike_ratio = 0.0f;    // max |x[n] - x[n-1]| / (local_mean_diff + floor)
   size_t max_spike_frame = 0;
 
@@ -221,6 +223,9 @@ struct HarnessConfig {
   int max_tracks = 8;
   int worker_threads = 0;     // 0..3 helper threads
   bool master_bypass = false;
+  // NOTE: Engine::render_block disables parallel helper dispatch when observer_ != nullptr.
+  // Set enable_observer = false when testing or benchmarking multi-worker voice rendering.
+  bool enable_observer = true;
 };
 
 struct MixedEngineAssets {
@@ -263,6 +268,7 @@ class OfflineEngineDriver {
   const Engine& engine() const { return engine_; }
   EventRecorder& events() { return recorder_; }
   const HarnessConfig& config() const { return cfg_; }
+  void set_observer_enabled(bool enabled);
 
   // Sample & Multisample asset registration (lifetime safely pinned across snapshots).
   void load_factory_samples(const std::string& prefix = "samples/factory/");
