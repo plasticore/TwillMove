@@ -960,6 +960,12 @@ void ArrangementView::draw(Canvas& c) {
       int x0 = bar_x(l, double(pl.start) / bar_ticks()), x1 = bar_x(l, double(pl.start + pl.length) / bar_ticks());
       cur = Rect{x0 + 1, cur.y, x1 - x0 - 2, cur.h};
     }
+    // The corners stand off above and below, but not sideways: the next clip along is only a pixel
+    // or two away, and they'd reach into it.
+    if (cursor_bar_ >= 0) {
+      const int off = int(3 * app_.u(1));
+      cur = Rect{cur.x + off, cur.y, cur.w - 2 * off, cur.h};
+    }
     // A clip that starts before the view: its corners stop at the grid's edge.
     const Rect saved_clip = c.clip();
     if (cursor_bar_ >= 0) c.set_clip(saved_clip.intersect(Rect{l.grid.x, content.y, l.grid.w, content.h}));

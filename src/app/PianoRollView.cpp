@@ -212,14 +212,22 @@ const Note* PianoRollView::note_under_cursor() const {
   if (step_focus_) {
     if (const Note* hit = step_note(*clip); hit && hit->id == step_focus_) return hit;
   }
-  // Any note overlapping the cursor's grid cell (notes nudged off the grid still count), preferring
-  // the one that starts latest within or before the cell.
-  const Tick cell_end = cursor_ + snap();
-  const Note* best = nullptr;
-  for (const Note& n : clip->notes)
-    if (n.pitch == cursor_pitch_ && n.start < cell_end && cursor_ < n.start + n.length)
-      if (!best || n.start > best->start) best = &n;
-  return best;
+  // A note nudged off the grid belongs to the grid line nearest its start, so the note the cursor
+  // is on is the one nearest it among those; failing that, any note overlapping the cursor's cell,
+  // the one starting latest (a long note held over it).
+  const Tick s = snap(), cell_end = cursor_ + s;
+  const Note* own = nullptr;
+  const Note* over = nullptr;
+  for (const Note& n : clip->notes) {
+    if (n.pitch != cursor_pitch_) continue;
+    if ((n.start + s / 2) / s * s == cursor_) {
+      const Tick d = n.start > cursor_ ? n.start - cursor_ : cursor_ - n.start;
+      if (!own || d < (own->start > cursor_ ? own->start - cursor_ : cursor_ - own->start)) own = &n;
+    } else if (n.start < cell_end && cursor_ < n.start + n.length) {
+      if (!over || n.start > over->start) over = &n;
+    }
+  }
+  return own ? own : over;
 }
 
 std::vector<uint32_t> PianoRollView::targets() {

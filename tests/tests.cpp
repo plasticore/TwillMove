@@ -9088,6 +9088,262 @@ struct TestCase {
   void (*fn)();
 };
 
+void test_stage1b_autosave_waits_while_playing() {
+  UiDriver ui;
+  ui.audio = true;
+  ui.platform.files.erase(twill::App::kAutosaveName);
+  // Open roll on a clip, start playback, make an edit while playing.
+  ui.tap(twill::kRight, twill::kSelect);
+  ui.tap(twill::kStart);
+  for (int i = 0; i < 4; ++i) ui.step(0);
+  CHECK(ui.app.engine().playing());
+  ui.tap(twill::kRight);
+  ui.tap(twill::kA);
+  // More than 3 seconds pass while playing: autosave must stay quiet (Brick Pro SD noise fix).
+  for (int i = 0; i < 250; ++i) ui.step(0);
+  CHECK(ui.platform.files.count(twill::App::kAutosaveName) == 0);
+  // Stop playback: pending edit autosaves once stopped.
+  ui.tap(twill::kStart);
+  for (int i = 0; i < 10; ++i) ui.step(0);
+  CHECK(!ui.app.engine().playing());
+  CHECK(ui.platform.files.count(twill::App::kAutosaveName) == 1);
+}
+
+void test_stage1b_plaits_stepped_params() {
+  twill::Track chord;
+  chord.instrument = twill::InstrumentType::Macro;
+  chord.macro.engine = 14;  // Chords
+  // Boundary-adjacent values that belong to the same named step must quantize to the same center.
+  for (float v : {0.0f, 0.04f, 0.08f, 0.25f, 0.5f, 0.75f, 0.99f}) {
+    const float q = twill::stepped_harmonics(14, v);
+    CHECK(twill::format_track_param(chord, twill::kParamHarmonics, q) ==
+          twill::format_track_param(chord, twill::kParamHarmonics, v));
+    CHECK(std::fabs(twill::stepped_harmonics(14, q) - q) < 1e-6f);
+  }
+  twill::Track arp = chord;
+  arp.macro.engine = 7;  // Chiptune Arp
+  for (float v : {0.0f, 0.1f, 0.33f, 0.67f, 0.99f}) {
+    const float qh = twill::stepped_harmonics(7, v);
+    const float qt = twill::stepped_timbre(7, v);
+    CHECK(twill::format_track_param(arp, twill::kParamHarmonics, qh) ==
+          twill::format_track_param(arp, twill::kParamHarmonics, v));
+    CHECK(twill::format_track_param(arp, twill::kParamTimbre, qt) ==
+          twill::format_track_param(arp, twill::kParamTimbre, v));
+  }
+  // Non-stepped Plaits and TwillMove native engines (24, 25) pass through untouched.
+  for (int eng : {0, 8, 12, 24, 25}) {
+    CHECK(twill::stepped_harmonics(eng, 0.37f) == 0.37f);
+    CHECK(twill::stepped_timbre(eng, 0.61f) == 0.61f);
+  }
+}
+
+void test_stage1b_sampler_mod_start_finetune_and_live_lane() {
+  using namespace twill;
+  // Build a deterministic 4096-frame ramp sample so start offset is immediately measurable.
+  SampleData ramp;
+  ramp.channels = 1;
+  ramp.frames = 4096;
+  ramp.pcm.resize(size_t(ramp.frames));
+  for (int i = 0; i < ramp.frames; ++i)
+    ramp.pcm[size_t(i)] = int16_t(std::lround(30000.0 * double(i) / double(ramp.frames - 1)));
+
+  // 1) Legacy Velocity modulator -> kParamSampleStart shifts read start midway into the sample.
+  {
+    Project p;
+    Track t;
+    t.instrument = InstrumentType::Sampler;
+    t.sampler.mode = SamplerMode::Single;
+    t.sampler.sample = "ramp.wav";
+    t.sampler.root = 60;
+    t.level = 1.0f;
+    t.tone.attack = 0.0f;
+    t.mods[0].type = ModType::Velocity;
+    t.mods[0].dest = kParamSampleStart;
+    t.mods[0].depth = 0.5f;
+    p.tracks.push_back(t);
+
+    Engine e(8);
+    e.set_master_bypass(true);
+    e.submit(build_snapshot(p, 8, 1, [&](const std::string&) { return &ramp; }));
+    e.live_note(0, 60, 127);
+    std::vector<float> buf(256 * 2, 0.0f);
+    e.render(buf.data(), 256);
+    // Past the 1 ms (48-frame) minimum ADSR attack: unshifted ramp at frame 64 is ~0.014,
+    // shifted by +0.5 start modulation it must be ~0.46+.
+    CHECK(buf[64 * 2] > 0.35f);
+  }
+
+  // 2) Legacy Velocity modulator -> kParamFineTune bends pitch in Single mode and stays finite in Grain.
+  {
+    SampleData sine;
+    sine.channels = 1;
+    sine.frames = 4800;
+    sine.pcm.resize(size_t(sine.frames));
+    for (int i = 0; i < sine.frames; ++i)
+      sine.pcm[size_t(i)] = int16_t(std::lround(28000.0 * std::sin(2.0 * 3.14159265 * 440.0 * i / 48000.0)));
+
+    auto render_one = [&](SamplerMode mode, float mod_depth) {
+      Project p;
+      Track t;
+      t.instrument = InstrumentType::Sampler;
+      t.sampler.mode = mode;
+      t.sampler.sample = "sine.wav";
+      t.sampler.root = 60;
+      t.level = 1.0f;
+      t.tone.attack = 0.0f;
+      if (mod_depth != 0.0f) {
+        t.mods[0].type = ModType::Velocity;
+        t.mods[0].dest = kParamFineTune;
+        t.mods[0].depth = mod_depth;
+      }
+      p.tracks.push_back(t);
+      Engine e(8);
+      e.set_master_bypass(true);
+      e.submit(build_snapshot(p, 8, 1, [&](const std::string&) { return &sine; }));
+      e.live_note(0, 60, 127);
+      std::vector<float> buf(512 * 2, 0.0f);
+      e.render(buf.data(), 512);
+      return buf;
+    };
+    const auto dry = render_one(SamplerMode::Single, 0.0f);
+    const auto bent = render_one(SamplerMode::Single, 1.0f);
+    float diff = 0.0f;
+    for (size_t i = 0; i < dry.size(); ++i) diff = std::max(diff, std::fabs(dry[i] - bent[i]));
+    CHECK(diff > 0.1f);
+
+    const auto grain_bent = render_one(SamplerMode::Grain, 1.0f);
+    bool all_finite = true;
+    for (float v : grain_bent) all_finite &= std::isfinite(v);
+    CHECK(all_finite);
+  }
+
+  // 3) Live note during playback reads active kParamSampleStart automation lane.
+  {
+    Project p;
+    Track t;
+    t.instrument = InstrumentType::Sampler;
+    t.sampler.mode = SamplerMode::Single;
+    t.sampler.sample = "ramp.wav";
+    t.sampler.root = 60;
+    t.level = 1.0f;
+    t.tone.attack = 0.0f;
+    p.tracks.push_back(t);
+    Clip& cl = p.add_clip(0, p.bar_ticks());
+    Lane lane;
+    lane.param = kParamSampleStart;
+    lane.set_point(0, 0.6f);
+    cl.lanes.push_back(lane);
+    p.tracks[0].arrangement.push_back({0, cl.id, 0, cl.length});
+
+    Engine e(8);
+    e.set_master_bypass(true);
+    e.submit(build_snapshot(p, 8, 1, [&](const std::string&) { return &ramp; }));
+    e.play();
+    std::vector<float> buf(256 * 2, 0.0f);
+    e.render(buf.data(), 256);  // populates lane_values_[0] at song position
+    e.live_note(0, 60, 127);
+    e.render(buf.data(), 256);
+    CHECK(buf[64 * 2] > 0.45f);
+  }
+}
+
+void test_stage1b_kit_sounding_zones() {
+  using namespace twill;
+  SampleData hit;
+  hit.channels = 1;
+  hit.frames = 4096;
+  hit.pcm.assign(size_t(hit.frames), 12000);
+
+  Project p;
+  Track t;
+  t.instrument = InstrumentType::Sampler;
+  t.sampler.mode = SamplerMode::Kit;
+  t.sampler.kit[0].sample = "kick.wav";
+  t.sampler.kit[2].sample = "snare.wav";
+  p.tracks.push_back(t);
+
+  Engine e(8);
+  e.submit(build_snapshot(p, 8, 1, [&](const std::string&) { return &hit; }));
+  e.live_note(0, kKitFirstNote + 0, 100);
+  e.live_note(0, kKitFirstNote + 2, 100);
+  std::vector<float> buf(256 * 2, 0.0f);
+  e.render(buf.data(), 256);
+  std::vector<int> pads;
+  e.sounding_zones(0, pads);
+  CHECK((pads == std::vector<int>{0, 2}));
+}
+
+void test_stage1b_roll_note_under_cursor_nearest_grid() {
+  using namespace twill;
+  UiDriver ui;
+  // Open Track 0 (non-kit Macro synth) in Piano Roll.
+  ui.app.set_track(0);
+  ui.tap(kRight, kSelect);
+  const Clip* cl = ui.app.open_clip();
+  CHECK(cl != nullptr);
+  if (!cl) return;
+  const uint32_t cid = cl->id;
+  const int pitch = ui.app.roll().cursor_pitch();
+  const Tick s = ui.app.roll().grid_ticks();
+  // Replace notes with note A on grid 0 and note B nudged 10 ticks early from grid s (inside [0, s)).
+  Clip edited = *cl;
+  edited.notes.clear();
+  Note a;
+  a.id = edited.next_note_id++;
+  a.start = 0;
+  a.length = s;
+  a.pitch = uint8_t(pitch);
+  Note b;
+  b.id = edited.next_note_id++;
+  b.start = s - 10;
+  b.length = s;
+  b.pitch = uint8_t(pitch);
+  edited.notes.push_back(a);
+  edited.notes.push_back(b);
+  ui.app.history().change_clip(edited);
+  ui.step(0);
+
+  // Cursor at 0: pressing A must select note A (nearest grid 0), NOT nudged note B.
+  while (ui.app.roll().cursor() > 0) ui.tap(kLeft);
+  CHECK(ui.app.roll().cursor() == 0);
+  ui.tap(kA);
+  CHECK(ui.app.roll().selection().size() == 1 && ui.app.roll().selection()[0] == a.id);
+
+  // Cursor at s: pressing A must select note B (nearest grid s).
+  ui.tap(kRight);
+  CHECK(ui.app.roll().cursor() == s);
+  ui.tap(kA);
+  CHECK(ui.app.roll().selection().size() == 1 && ui.app.roll().selection()[0] == b.id);
+}
+
+void test_stage1b_warp_short_time_sig() {
+  using namespace twill;
+  UiDriver ui;
+  // 1/8 time signature => bar_ticks = 480 (0.5 quarter notes). At 120 BPM, 1 bar = 0.25 s = 12000 frames.
+  ui.app.history().set_time_signature(1, 8);
+  ui.app.history().set_tempo(120.0f);
+  std::vector<float> src(48000 * 2, 0.25f);
+  const std::vector<uint8_t> wav = encode_wav16(src.data(), 48000, 48000);
+  CHECK(ui.platform.write_file("samples/test_warp.wav", wav));
+  Track t = ui.app.project().tracks[0];
+  t.instrument = InstrumentType::Sampler;
+  t.sampler.mode = SamplerMode::Single;
+  t.sampler.sample = "samples/test_warp.wav";
+  t.sampler.fit_bars = 2;  // 1 bar
+  ui.app.history().change_track(0, t);
+  ui.step(0);
+
+  CHECK(ui.app.warp_track_sample_to_bpm(0));
+  const std::string warped = ui.app.project().tracks[0].sampler.sample;
+  CHECK(warped != "samples/test_warp.wav");
+  std::vector<uint8_t> out_wav;
+  CHECK(ui.platform.read_file(warped.c_str(), out_wav));
+  std::string err;
+  auto decoded = decode_sample(out_wav.data(), out_wav.size(), warped, err);
+  CHECK(decoded != nullptr);
+  if (decoded) CHECK(decoded->frames == 12000);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -9284,6 +9540,12 @@ int main(int argc, char** argv) {
       {"Tape_PanelAndScreen", test_tape_panel_and_screen},
       {"Tape_LateArmAndInputLifetime", test_tape_late_arm_and_input_lifetime},
       {"Tape_DropRefusalsPreserveTake", test_tape_drop_refusals_preserve_take},
+      {"stage1b_autosave_waits_while_playing", test_stage1b_autosave_waits_while_playing},
+      {"stage1b_plaits_stepped_params", test_stage1b_plaits_stepped_params},
+      {"stage1b_sampler_mod_start_finetune_and_live_lane", test_stage1b_sampler_mod_start_finetune_and_live_lane},
+      {"stage1b_kit_sounding_zones", test_stage1b_kit_sounding_zones},
+      {"stage1b_roll_note_under_cursor_nearest_grid", test_stage1b_roll_note_under_cursor_nearest_grid},
+      {"stage1b_warp_short_time_sig", test_stage1b_warp_short_time_sig},
   };
   int run = 0;
   for (const TestCase& t : tests) {
