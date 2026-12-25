@@ -9245,6 +9245,37 @@ void test_stage1b_sampler_mod_start_finetune_and_live_lane() {
     e.render(buf.data(), 256);
     CHECK(buf[64 * 2] > 0.45f);
   }
+
+  // 4) Stop + live note in the same callback must NOT read stale playing lane_values_.
+  {
+    Project p;
+    Track t;
+    t.instrument = InstrumentType::Sampler;
+    t.sampler.mode = SamplerMode::Single;
+    t.sampler.sample = "ramp.wav";
+    t.sampler.root = 60;
+    t.level = 1.0f;
+    t.tone.attack = 0.0f;
+    p.tracks.push_back(t);
+    Clip& cl = p.add_clip(0, p.bar_ticks());
+    Lane lane;
+    lane.param = kParamSampleStart;
+    lane.set_point(0, 0.6f);
+    cl.lanes.push_back(lane);
+    p.tracks[0].arrangement.push_back({0, cl.id, 0, cl.length});
+
+    Engine e(8);
+    e.set_master_bypass(true);
+    e.submit(build_snapshot(p, 8, 1, [&](const std::string&) { return &ramp; }));
+    e.play();
+    std::vector<float> buf(256 * 2, 0.0f);
+    e.render(buf.data(), 256);  // populates lane_values_[0] = 0.6f with no ringing voice
+    e.stop();
+    e.live_note(0, 60, 127);    // queued in the same callback right after Stop
+    e.render(buf.data(), 256);
+    // Unshifted ramp at frame 64 is ~0.014; stale 0.6f lane would be ~0.55.
+    CHECK(buf[64 * 2] > 0.005f && buf[64 * 2] < 0.05f);
+  }
 }
 
 void test_stage1b_kit_sounding_zones() {

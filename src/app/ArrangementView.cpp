@@ -963,7 +963,7 @@ void ArrangementView::draw(Canvas& c) {
     // The corners stand off above and below, but not sideways: the next clip along is only a pixel
     // or two away, and they'd reach into it.
     if (cursor_bar_ >= 0) {
-      const int off = int(3 * app_.u(1));
+      const int off = std::min(int(3 * app_.u(1)), std::max(0, (cur.w - 2) / 2));
       cur = Rect{cur.x + off, cur.y, cur.w - 2 * off, cur.h};
     }
     // A clip that starts before the view: its corners stop at the grid's edge.

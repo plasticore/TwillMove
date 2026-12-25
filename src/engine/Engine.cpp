@@ -566,6 +566,7 @@ void Engine::apply_command(const Command& c) {
       for (size_t i = 0; i < expression_count_; ++i) retire_expression(expression_keys_[i]);
       if (playing_.load() && snap_ && snap_->midi_clock_out) midi_out(MidiMessage{0xFC, 0, 0}, clock_);
       playing_.store(false);
+      std::fill(std::begin(lane_counts_), std::end(lane_counts_), 0);
       // A stopped transport also ends handheld performance keys. Keep the external keyboard's
       // independent owners (including same-channel/same-pitch MIDI) out of that release.
       for (size_t i = 0; i < kPerformanceInputCount; ++i)
@@ -1084,7 +1085,7 @@ void Engine::start_voice(Voice& v, int track, const Note& n, int64_t gate, bool 
       if (count == kMaxLanesPerClip) break;
       if (lane.param < kParamMidiCcA) onset[count++] = {lane.param, lane.value_at(n.start)};
     }
-  } else if (track >= 0 && track < kMaxTracks) {
+  } else if (playing_.load(std::memory_order_relaxed) && track >= 0 && track < kMaxTracks) {
     lanes = lane_values_[track];
     count = lane_counts_[track];
   }
