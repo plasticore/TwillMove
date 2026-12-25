@@ -2438,7 +2438,7 @@ bool App::warp_track_sample_to_bpm(int track) {
   const int begin = std::max(0, std::min(s->frames - 1, int(t.sampler.start * s->frames)));
   const int end = std::max(begin + 1, std::min(s->frames, int(t.sampler.end * s->frames)));
   const double target_bars = (t.sampler.fit_bars == 1 ? 0.5 : double(1 << (t.sampler.fit_bars - 2)));
-  const double bar_beats = std::max(1.0, double(project().bar_ticks()) / double(kTicksPerQuarter));
+  const double bar_beats = std::max(0.25, double(project().bar_ticks()) / double(kTicksPerQuarter));
   const double bpm = std::max(20.0, double(project().tempo));
   int target_frames = int(std::llround(target_bars * bar_beats * (60.0 / bpm) * Engine::kSampleRate));
   target_frames = std::max(64, std::min(target_frames, std::max(64, Engine::kSampleRate * 30)));
@@ -2978,6 +2978,8 @@ void App::sync_engine() {
   synced_loads_ = loads_done_;
 }
 
+// Not while the song plays: on the Brick Pro any use of the SD card puts static on the headphone
+// output, so edits made during playback are saved when it stops.
 void App::autosave(bool force) {
   // Portable edits are manual. Do not race a conversion or write tokenized data to a global file.
   if (!portable_->leaf.empty() || portable_->protect_autosave || portable_busy() || uses_portable_assets(project_)) return;
@@ -2986,7 +2988,7 @@ void App::autosave(bool force) {
 #else
   if (history_.revision() == saved_revision_) return;
 #endif
-  if (!force && p_.micros() - last_edit_us_ < kAutosaveDelayUs) return;
+  if (!force && (engine_->playing() || p_.micros() - last_edit_us_ < kAutosaveDelayUs)) return;
 #if TWILL_PLUGINS
   capture_plugin_states();
 #endif

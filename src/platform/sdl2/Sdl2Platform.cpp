@@ -1314,7 +1314,13 @@ bool Sdl2Platform::read_file(const char* name, std::vector<uint8_t>& out) {
 }
 
 bool Sdl2Platform::write_file(const char* name, const std::vector<uint8_t>& data) {
+#if defined(TWILL_HANDHELD) && defined(__linux__)
+  // Flush file and parent directory onto the SD card now while audio is stopped: on the Brick Pro
+  // deferred card writeback can be heard as static in headphones once playback resumes.
+  const bool ok = storage_.replace(name, data, true);
+#else
   const bool ok = storage_.replace(name, data);
+#endif
   if (ok) persist();
   return ok;
 }
