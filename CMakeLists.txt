@@ -324,3 +324,11 @@ if(TWILL_M1_DEMO)
   target_compile_options(twill_loop_export_tests PRIVATE -Wall -Wextra)
   add_test(NAME twill_loop_export_tests COMMAND twill_loop_export_tests)
 endif()
+
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/headless/targets.cmake")
+  include("${CMAKE_CURRENT_SOURCE_DIR}/tests/headless/targets.cmake")
+endif()
+
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/bench/targets.cmake")
+  include("${CMAKE_CURRENT_SOURCE_DIR}/tests/bench/targets.cmake")
+endif()
