@@ -5,6 +5,7 @@
 #include <cstring>
 #include <new>
 
+#include "model/Project.h"
 #include "plaits/dsp/voice.h"
 #include "stmlib/utils/buffer_allocator.h"
 #include "stmlib/utils/random.h"
@@ -266,8 +267,9 @@ void PlaitsVoice::render_block(const MacroParams& p) {
 
   plaits::Patch patch = {};
   patch.note = p.note - kTuningCorrection;
-  patch.harmonics = p.harmonics;
-  patch.timbre = p.timbre;
+  // A setting read in steps at the middle of the step shown, whatever step was read before.
+  patch.harmonics = stepped_harmonics(p.engine, p.harmonics);
+  patch.timbre = stepped_timbre(p.engine, p.timbre);
   patch.morph = p.morph;
   patch.frequency_modulation_amount = p.fm_amount;
   patch.timbre_modulation_amount = p.timbre_amount;

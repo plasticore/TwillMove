@@ -574,6 +574,22 @@ struct Steps {
   float scale = 1;
   int index(float v) const { return std::max(0, std::min(count - 1, int(v * scale * count))); }
 };
+}  // namespace
+
+float stepped_harmonics(int engine, float v) {
+  if (engine != 7 && engine != 14) return v;
+  const Steps s{kChordNames, kNumChords, 1.02f};
+  return (s.index(v) + 0.5f) / s.count / s.scale;
+}
+
+float stepped_timbre(int engine, float v) {
+  if (engine != 7) return v;
+  const Steps s{kArpPatternNames, kNumArpPatterns, 1};
+  return (s.index(v) + 0.5f) / s.count / s.scale;
+}
+
+namespace {
+
 Steps steps_of(const Track& t, ParamId id) {
   if (t.instrument != InstrumentType::Macro) return {};
   if (id == kParamHarmonics && (t.macro.engine == 7 || t.macro.engine == 14)) return {kChordNames, kNumChords, 1.02f};

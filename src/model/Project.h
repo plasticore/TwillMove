@@ -162,6 +162,11 @@ std::string format_param(ParamId id, float value);
 // and pattern, and the chord engine's chord, are named ("Minor", "Up-down, 2 octaves"). The sound
 // view, parameter locks and automation lanes all show values this way.
 std::string format_track_param(const Track& t, ParamId id, float value);
+// The macro oscillator reads some settings in steps (the chiptune arpeggio's chord and pattern, the
+// chord engine's chord), with a little memory at each step's edge. These move such settings to the
+// middle of the step the Sound page names, where the oscillator can only read that step.
+float stepped_harmonics(int engine, float v);
+float stepped_timbre(int engine, float v);
 // One press of a control from `value`: to the middle of the next step where the engine reads the
 // setting in steps, else by `fine` of the range (ten times that when coarse), or by 1 (4, or 12 for
 // the root note, when coarse) for a whole-number setting. Kept in range.

@@ -998,6 +998,30 @@ bool Engine::start_sampler(Voice& v, const SnapTrack& t, const SnapSamplerParams
   } else {
     v.pos = v.begin;
   }
+  // Modulators on Start move where the note starts, as they are now: at full depth by everything
+  // from Start to End (or the whole slice, drum or zone), kept inside it.
+  if (!v.grain_mode) {
+    float moved = 0;
+    for (int m = 0; m < kModulators; ++m)
+      if (t.mods[m].type != ModType::Off && t.mods[m].dest == kParamSampleStart) moved += t.mods[m].depth * v.mod_out[m];
+    if (moved != 0) {
+      v.pos = std::max(double(v.begin), std::min(double(v.end - 1), v.pos + v.dir * double(moved) * (v.end - v.begin)));
+      // Past the loop's end: where it would be after going round.
+      const double len = v.loop_b - v.loop_a;
+      if (v.loop == LoopMode::Forward) {
+        if (v.dir > 0 && v.pos >= v.loop_b) v.pos = v.loop_a + std::fmod(v.pos - v.loop_a, len);
+        if (v.dir < 0 && v.pos < v.loop_a) v.pos = v.loop_b - 1 - std::fmod(v.loop_b - 1 - v.pos, len);
+      } else if (v.loop == LoopMode::PingPong) {
+        if (v.dir > 0 && v.pos >= v.loop_b) {
+          v.pos = std::max(double(v.loop_a), 2.0 * v.loop_b - v.pos);
+          v.dir = -1;
+        } else if (v.dir < 0 && v.pos < v.loop_a) {
+          v.pos = std::min(double(v.loop_b - 1), 2.0 * v.loop_a - v.pos);
+          v.dir = 1;
+        }
+      }
+    }
+  }
 
   // Choke: other notes on this track in the same group stop quickly.
   if (v.choke > 0)
@@ -1051,15 +1075,20 @@ void Engine::start_voice(Voice& v, int track, const Note& n, int64_t gate, bool 
   v.mx.trigger(t.matrix, legato, v.mod_random[0]);
   if (!legato && !t.matrix_mask) update_modulators(v, t);  // a legato note's are already running
   // Resolve the trigger from its actual clip, including its first step after a switch/wrap.
-  // A sampler captures its start/loop/tuning here; reading the previous block's lanes is too late.
+  // A sampler captures its start/loop/tuning here; for a live note, use the active track lanes.
   LaneValue onset[kMaxLanesPerClip];
+  const LaneValue* lanes = onset;
   int count = 0;
-  if (source)
+  if (source) {
     for (const Lane& lane : source->lanes) {
       if (count == kMaxLanesPerClip) break;
       if (lane.param < kParamMidiCcA) onset[count++] = {lane.param, lane.value_at(n.start)};
     }
-  Settings s = locked(t, n, onset, count);
+  } else if (track >= 0 && track < kMaxTracks) {
+    lanes = lane_values_[track];
+    count = lane_counts_[track];
+  }
+  Settings s = locked(t, n, lanes, count);
   // Window edits are latched at note onset. Never jump an active read head.
   if (t.matrix_mask && t.instrument == InstrumentType::Sampler && s.sampler.mode == SamplerMode::Single) {
     auto& sm = s.sampler;
@@ -1675,6 +1704,8 @@ void Engine::render_voice(Voice& v, int n, bool grid_start, bool grid_end, float
     const float amount = mod.depth * v.mod_out[m];
     if (mod.dest == kParamPitch) {
       pitch_offset += amount * 24;
+    } else if (mod.dest == kParamFineTune && v.instrument == InstrumentType::Sampler) {
+      pitch_offset += amount;  // a semitone at full depth; Start is start_sampler's
     } else if (const ParamInfo* info = param_info(mod.dest)) {
       set_param(set, mod.dest, get_param(set, mod.dest) + amount * (info->max - info->min));
     }
@@ -3016,9 +3047,13 @@ void Engine::render_block(float* out, int frames) {
   for (size_t i = 0; i < voices_.size(); ++i) {
     const Voice& v = *voices_[i];
     int32_t z = -1;
-    if (v.track >= 0 && v.track < int(snap_->tracks.size()) && v.zone >= 0 && v.instrument == InstrumentType::Sampler) {
+    if (v.track >= 0 && v.track < int(snap_->tracks.size()) && v.instrument == InstrumentType::Sampler) {
       const SnapTrack& t = snap_->tracks[size_t(v.track)];
-      if (t.sampler.mode == SamplerMode::Multi && v.zone < int(t.zones.size())) z = (v.track << 20) | t.zones[size_t(v.zone)].index;
+      const int pad = int(v.note.pitch) - kKitFirstNote;
+      if (t.sampler.mode == SamplerMode::Multi && v.zone >= 0 && v.zone < int(t.zones.size()))
+        z = (v.track << 20) | t.zones[size_t(v.zone)].index;
+      else if (t.sampler.mode == SamplerMode::Kit && pad >= 0 && pad < kKitSlots)
+        z = (v.track << 20) | pad;
     }
     voice_zones_[i].store(z, std::memory_order_relaxed);
   }
