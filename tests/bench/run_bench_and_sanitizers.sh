@@ -14,8 +14,31 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-BASELINE_SRC="${TWILL_BASELINE_SRC:-/Users/liyuchen/.gemini/antigravity/brain/cf511c9b-4982-4e79-ad03-9bf694bdaa1c/scratch/baseline-fa07313}"
+BASELINE_REF="${TWILL_BASELINE_REF:-fa07313}"
+BASELINE_SRC="${TWILL_BASELINE_SRC:-}"
+TEMP_WORKTREE=""
 MODE="${1:---all}"
+
+cleanup() {
+  if [[ -n "${TEMP_WORKTREE}" && -d "${TEMP_WORKTREE}" ]]; then
+    git -C "${REPO_ROOT}" worktree remove --force "${TEMP_WORKTREE}" 2>/dev/null || rm -rf "${TEMP_WORKTREE}"
+  fi
+}
+trap cleanup EXIT
+
+ensure_baseline_worktree() {
+  if [[ -n "${BASELINE_SRC}" ]]; then
+    if [[ ! -f "${BASELINE_SRC}/CMakeLists.txt" ]]; then
+      echo "ERROR: TWILL_BASELINE_SRC=${BASELINE_SRC} does not contain CMakeLists.txt" >&2
+      exit 2
+    fi
+    return
+  fi
+  TEMP_WORKTREE="$(mktemp -d "${TMPDIR:-/tmp}/twill-baseline-${BASELINE_REF}.XXXXXX")"
+  echo "Creating temporary read-only baseline worktree at ${TEMP_WORKTREE} (${BASELINE_REF})..."
+  git -C "${REPO_ROOT}" worktree add --detach "${TEMP_WORKTREE}" "${BASELINE_REF}" >/dev/null
+  BASELINE_SRC="${TEMP_WORKTREE}"
+}
 
 OUT_DIR="${REPO_ROOT}/build/dsp-bench-results"
 mkdir -p "${OUT_DIR}"
@@ -29,18 +52,16 @@ MERGED_JSON="${REPO_ROOT}/Docs/dsp-benchmark-baseline.json"
 NCPU="$(sysctl -n hw.ncpu 2>/dev/null || echo 8)"
 CPU_BRAND="$(sysctl -n machdep.cpu.brand_string 2>/dev/null || uname -m)"
 CAND_COMMIT="$(git -C "${REPO_ROOT}" rev-parse --short HEAD)"
-BASE_COMMIT="unknown"
-if [[ -d "${BASELINE_SRC}" ]]; then
-  BASE_COMMIT="$(git -C "${BASELINE_SRC}" rev-parse --short HEAD 2>/dev/null || echo fa07313)"
-fi
+BASE_COMMIT="$(git -C "${REPO_ROOT}" rev-parse --short "${BASELINE_REF}" 2>/dev/null || echo "${BASELINE_REF}")"
 
 echo "=== TwillMove DSP Bench & Sanitizer Suite ==="
 echo "Host: ${CPU_BRAND} (${NCPU} cores)"
-echo "Baseline: ${BASE_COMMIT} (${BASELINE_SRC})"
+echo "Baseline ref: ${BASE_COMMIT} (TWILL_BASELINE_SRC=${BASELINE_SRC:-auto-worktree})"
 echo "Candidate: ${CAND_COMMIT} (${REPO_ROOT})"
 echo "Mode: ${MODE}"
 
 run_baseline() {
+  ensure_baseline_worktree
   echo ""
   echo ">>> [1/4] Building & running BASELINE (${BASE_COMMIT}) Release (-O2)..."
   cmake -S "${REPO_ROOT}/tests/bench/baseline_driver" \

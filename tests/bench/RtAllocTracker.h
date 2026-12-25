@@ -25,7 +25,8 @@ struct MemorySnapshot {
 // Install macOS malloc_logger hook (no-op under ASan/TSan). Call once at startup.
 void init_rt_alloc_tracker();
 
-// Verify that the tracker genuinely detects both C++ operator new and C malloc inside an RT scope.
+// Verify that the tracker genuinely detects C++ operator new[], C malloc, C calloc,
+// and respects NonRtThreadGuard exclusions.
 bool self_test_rt_alloc_tracker();
 
 // Capture current process memory footprint (Mach task_vm_info + getrusage).
@@ -34,9 +35,23 @@ MemorySnapshot sample_memory();
 // Snapshot current accumulated RT counters and optionally reset them.
 RtAllocStats read_rt_alloc_stats(bool reset = false);
 
-// RAII scope guard marking the current thread as inside a real-time audio callback.
-// Also increments an atomic counter so single-threaded/synchronized tests can observe
-// global allocations occurring while any audio callback is active.
+// RAII guard marking a known non-RT thread (e.g. concurrent UI control or background offline
+// resample thread) so its legal heap allocations are excluded while Engine worker threads remain
+// monitored during an active RtAllocScope.
+class NonRtThreadGuard {
+ public:
+  NonRtThreadGuard() noexcept;
+  ~NonRtThreadGuard() noexcept;
+  NonRtThreadGuard(const NonRtThreadGuard&) = delete;
+  NonRtThreadGuard& operator=(const NonRtThreadGuard&) = delete;
+
+ private:
+  int slot_ = -1;
+};
+
+// RAII scope guard marking the current audio callback as real-time.
+// When track_global is true, allocations on BOTH the audio thread AND any non-excluded helper
+// worker thread (e.g. Engine::worker_main) are counted in rt_alloc_count & global_alloc_count.
 class RtAllocScope {
  public:
   explicit RtAllocScope(bool track_global = true) noexcept;

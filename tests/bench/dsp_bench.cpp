@@ -992,7 +992,9 @@ ControlStormResult run_control_storm(int block_size, int workers, double duratio
 
     // Thread 3: background offline resampling engine (independent Engine instance, same as AppBounce).
     // Allocate OfflineEngineDriver on heap: Engine itself is >300 KB and macOS pthread stacks are 512 KB!
+    // Hold NonRtThreadGuard so legal off-RT bounce allocations are excluded while Engine workers remain tracked.
     std::thread bg_thread([&]() {
+      NonRtThreadGuard non_rt;
       auto bg_driver = std::make_unique<OfflineEngineDriver>(HarnessConfig{512, 16, 8, 8, 0, false});
       bg_driver->engine().set_observer(nullptr);
       const MixedEngineAssets bg_assets = bg_driver->mount_mixed_engine_assets();
@@ -1016,8 +1018,9 @@ ControlStormResult run_control_storm(int block_size, int workers, double duratio
       }
     });
 
-    // Thread 2: concurrent UI/control storm.
+    // Thread 2: concurrent UI/control storm (excluded via NonRtThreadGuard so Engine workers remain tracked).
     std::thread control_thread([&]() {
+      NonRtThreadGuard non_rt;
       std::vector<float> cap_scratch(2048, 0.0f);
       uint64_t fill_token = 1;
       uint64_t active_capture = 0;
@@ -1037,8 +1040,9 @@ ControlStormResult run_control_storm(int block_size, int workers, double duratio
     for (int b = 0; b < total_blocks; ++b) {
       const auto t0 = Clock::now();
       {
-        // Only track thread-local RT allocs here since Threads 2 & 3 legally allocate off-RT.
-        RtAllocScope rt_guard(/*track_global=*/false);
+        // Track BOTH the audio thread AND all 3 Engine::worker_main helper threads!
+        // Threads 2 & 3 hold NonRtThreadGuard so their legal off-RT allocations are excluded.
+        RtAllocScope rt_guard(/*track_global=*/true);
         driver.render_single_block(buf.data(), block_size);
       }
       const double us = std::chrono::duration<double, std::micro>(Clock::now() - t0).count();
@@ -1128,7 +1132,7 @@ std::vector<HotspotItem> run_hotspot_probes() {
   // 1. Steady-state block baseline (no control mutation).
   const auto steady = measure_trials([](int) {});
   const double steady_med = std::max(1.0, steady.first);
-  items.push_back({"steady_block_512_w0", "src/engine/Engine.cpp:2489", steady.first, steady.second,
+  items.push_back({"steady_block_512_w0", "src/engine/Engine.cpp:2521", steady.first, steady.second,
                    steady.second * 100.0 / kBudgetUs, 1.0});
 
   // 2. Wash FX engage (128 KB synchronous std::fill_n inside process_filter).
@@ -1146,7 +1150,7 @@ std::vector<HotspotItem> run_hotspot_probes() {
     on.filter = PerformanceFilter::Wash;
     driver.engine().set_performance_macro(on);
   });
-  items.push_back({"wash_fx_engage_128kb_zero", "src/engine/PerformanceMacro.h:158", wash.first, wash.second,
+  items.push_back({"wash_fx_engage_128kb_zero", "src/engine/PerformanceMacro.h:160", wash.first, wash.second,
                    wash.second * 100.0 / kBudgetUs, wash.first / steady_med});
 
   // 3. reverb_lofi toggle (64 KB / 32 KB synchronous init_reverb inside Effects::process).
@@ -1154,16 +1158,16 @@ std::vector<HotspotItem> run_hotspot_probes() {
     p.mix.reverb_lofi = (i % 2) == 0;
     driver.submit_project(p, &grid, 1);
   });
-  items.push_back({"reverb_lofi_toggle_64kb_init", "src/engine/Effects.cpp:356", lofi.first, lofi.second,
+  items.push_back({"reverb_lofi_toggle_64kb_init", "src/engine/Effects.cpp:358", lofi.first, lofi.second,
                    lofi.second * 100.0 / kBudgetUs, lofi.first / steady_med});
 
-  // 4. Track reorder snapshot adoption (adopt_inserts ~136 KB stack copy + reconcile_mix_sources).
+  // 4. Track reorder snapshot adoption (adopt_inserts ~141.8 KB stack copy + reconcile_mix_sources).
   const auto reorder = measure_trials([&](int) {
     std::swap(p.tracks[0], p.tracks[1]);
     grid.refresh(p, int(p.tracks.size()));
     driver.submit_project(p, &grid, 1);
   });
-  items.push_back({"track_reorder_adopt_inserts_stack_copy", "src/engine/Engine.cpp:2179", reorder.first,
+  items.push_back({"track_reorder_adopt_inserts_stack_copy", "src/engine/Engine.cpp:2221", reorder.first,
                    reorder.second, reorder.second * 100.0 / kBudgetUs, reorder.first / steady_med});
 
   // 5. Stop + reset PerformanceMacroDsp (256 KB zeroing of ring_ + wash_buf_).
@@ -1181,7 +1185,7 @@ std::vector<HotspotItem> run_hotspot_probes() {
     driver.render_single_block(buf.data(), kBlock);
     driver.submit_project(p, &grid, 1);
   });
-  items.push_back({"project_switch_macro_reset_256kb_zero", "src/engine/PerformanceMacro.h:69", stop_reset.first,
+  items.push_back({"project_switch_macro_reset_256kb_zero", "src/engine/PerformanceMacro.h:68", stop_reset.first,
                    stop_reset.second, stop_reset.second * 100.0 / kBudgetUs, stop_reset.first / steady_med});
 
   return items;
@@ -1260,7 +1264,10 @@ int main(int argc, char** argv) {
       print_timing_line(key, s);
       emit_entry(key, format_timing_json(s));
       if (s.nan_count > 0 || s.inf_count > 0) ++failures;
-      if (s.rt_allocs.tracking_enabled && s.rt_allocs.alloc_count > 0) ++failures;
+      if (s.rt_allocs.tracking_enabled &&
+          (s.rt_allocs.alloc_count > 0 || s.rt_allocs.global_alloc_count > 0)) {
+        ++failures;
+      }
     }
   }
 
@@ -1314,7 +1321,9 @@ int main(int argc, char** argv) {
     extra << "]";
     emit_entry("resample_churn_b512", format_timing_json(r.timing, extra.str()));
     if (r.bounces_failed > 0 || r.frame_count_mismatches > 0 ||
-        r.timing.nan_count > 0 || r.timing.inf_count > 0) {
+        r.timing.nan_count > 0 || r.timing.inf_count > 0 ||
+        (r.timing.rt_allocs.tracking_enabled &&
+         (r.timing.rt_allocs.alloc_count > 0 || r.timing.rt_allocs.global_alloc_count > 0))) {
       ++failures;
     }
   }
@@ -1338,7 +1347,11 @@ int main(int argc, char** argv) {
       extra << "      \"fill_missed_notes\": " << sync_r.fill_missed_notes;
       emit_entry("control_storm_sync_w0", format_timing_json(sync_r.timing, extra.str()));
     }
-    if (sync_r.timing.nan_count > 0 || sync_r.timing.inf_count > 0) ++failures;
+    if (sync_r.timing.nan_count > 0 || sync_r.timing.inf_count > 0 ||
+        (sync_r.timing.rt_allocs.tracking_enabled &&
+         (sync_r.timing.rt_allocs.alloc_count > 0 || sync_r.timing.rt_allocs.global_alloc_count > 0))) {
+      ++failures;
+    }
 
     // 3b. True multi-threaded storm: Audio thread + 3 helper workers + Control thread + BG resample thread.
     const ControlStormResult mt_r = run_control_storm(512, 3, storm_sec, true);
@@ -1360,7 +1373,11 @@ int main(int argc, char** argv) {
       extra << "      \"fill_missed_notes\": " << mt_r.fill_missed_notes;
       emit_entry("control_storm_mt_w3", format_timing_json(mt_r.timing, extra.str()));
     }
-    if (mt_r.timing.nan_count > 0 || mt_r.timing.inf_count > 0) ++failures;
+    if (mt_r.timing.nan_count > 0 || mt_r.timing.inf_count > 0 ||
+        (mt_r.timing.rt_allocs.tracking_enabled &&
+         (mt_r.timing.rt_allocs.alloc_count > 0 || mt_r.timing.rt_allocs.global_alloc_count > 0))) {
+      ++failures;
+    }
   }
 
   json << "\n  },\n";
