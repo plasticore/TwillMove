@@ -19,6 +19,8 @@ const char* button_name(Button b) {
     case kStart: return "Start";
     case kSelect: return "Select";
     case kMenu: return "Menu";
+    case kL3: return "L3";
+    case kR3: return "R3";
   }
   return "?";
 }

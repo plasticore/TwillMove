@@ -160,7 +160,7 @@ const KeyBinding kKeys[] = {
     {SDLK_x, kA},         {SDLK_z, kB},           {SDLK_s, kX},        {SDLK_a, kY},
     {SDLK_q, kL},         {SDLK_w, kR},           {SDLK_1, kL2},       {SDLK_2, kR2},
     {SDLK_RETURN, kStart}, {SDLK_SPACE, kStart},  {SDLK_TAB, kSelect}, {SDLK_RSHIFT, kSelect},
-    {SDLK_ESCAPE, kMenu},
+    {SDLK_ESCAPE, kMenu},  {SDLK_r, kL3},          {SDLK_o, kR3},
     // The keypad's arrows. Safari reports the Mac's arrow keys as keypad keys (macOS flags them
     // that way), and SDL's web port passes that on.
     {SDLK_KP_8, kUp},     {SDLK_KP_2, kDown},     {SDLK_KP_4, kLeft},  {SDLK_KP_6, kRight},
@@ -556,8 +556,8 @@ uint32_t Sdl2Platform::read_pad() const {
         {SDL_CONTROLLER_BUTTON_LEFTSHOULDER, kL},   {SDL_CONTROLLER_BUTTON_RIGHTSHOULDER, kR},
         {SDL_CONTROLLER_BUTTON_START, kStart},      {SDL_CONTROLLER_BUTTON_BACK, kSelect},
         {SDL_CONTROLLER_BUTTON_GUIDE, kMenu},
-        // Not every handheld has a Menu (guide) button; a stick click stands in for it.
-        {SDL_CONTROLLER_BUTTON_LEFTSTICK, kMenu},   {SDL_CONTROLLER_BUTTON_RIGHTSTICK, kMenu},
+        // Stick clicks are dedicated L3/R3 controls for zoom and value resets.
+        {SDL_CONTROLLER_BUTTON_LEFTSTICK, kL3},     {SDL_CONTROLLER_BUTTON_RIGHTSTICK, kR3},
     };
     for (const auto& m : map)
       if (SDL_GameControllerGetButton(controller_, m.sdl)) b |= m.button;

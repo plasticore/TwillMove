@@ -78,78 +78,79 @@ struct Theme {
   bool dark = false;
   static Theme light() { return Theme(); }
   static Theme dark_theme() {
+    // Kinetic Jacquard — Matte charcoal chassis, unbleached bone ink, signal accents.
     Theme t;
     t.dark = true;
-    t.surface_low = Color::rgb(0x1A1B22);
-    t.surface_high = Color::rgb(0x252731);
-    t.surface_highest = Color::rgb(0x303340);
-    t.outline_var = Color::rgb(0x3A3E4F);
-    t.primary = Color::rgb(0x9AB0FF);
-    t.on_primary = Color::rgb(0x0F246B);
-    t.primary_container = Color::rgb(0x23397A);
-    t.on_primary_container = Color::rgb(0xDCE3FF);
-    t.secondary = Color::rgb(0xBDC4E2);
-    t.secondary_container = Color::rgb(0x39425B);
-    t.on_secondary_container = Color::rgb(0xDCE2FF);
-    t.tertiary = Color::rgb(0xE5B4DE);
-    t.tertiary_container = Color::rgb(0x5C3658);
-    t.on_tertiary_container = Color::rgb(0xFFD8F7);
-    t.error = Color::rgb(0xFF7B72);
-    t.error_container = Color::rgb(0x5E201E);
-    t.success = Color::rgb(0x56D39A);
+    t.surface_low = Color::rgb(0x141613);
+    t.surface_high = Color::rgb(0x1C1F1B);
+    t.surface_highest = Color::rgb(0x252923);
+    t.outline_var = Color::rgb(0x2E332C);
+    t.primary = Color::rgb(0xC8FF2E);
+    t.on_primary = Color::rgb(0x10110F);
+    t.primary_container = Color::rgb(0x26330C);
+    t.on_primary_container = Color::rgb(0xC8FF2E);
+    t.secondary = Color::rgb(0x4DA6FF);
+    t.secondary_container = Color::rgb(0x102840);
+    t.on_secondary_container = Color::rgb(0xF2EFE6);
+    t.tertiary = Color::rgb(0xFFAD1F);
+    t.tertiary_container = Color::rgb(0x3D290A);
+    t.on_tertiary_container = Color::rgb(0xFFAD1F);
+    t.error = Color::rgb(0xFF3B1D);
+    t.error_container = Color::rgb(0x42140D);
+    t.success = Color::rgb(0xC8FF2E);
 
-    t.background = Color::rgb(0x121318);
-    t.panel = Color::rgb(0x1A1B22);
-    t.header = Color::rgb(0x252731);
-    t.divider = Color::rgb(0x3A3E4F);
-    t.text = Color::rgb(0xE5E5EE);
-    t.text_secondary = Color::rgb(0xAAAEBF);
-    t.row_white = Color::rgb(0x121318);
-    t.row_black = Color::rgb(0x171820);
-    t.key_white = Color::rgb(0xD2D4E0);
-    t.key_white_shade = Color::rgb(0xBEC2D2);
-    t.key_white_edge = Color::rgb(0x5C6075);
-    t.key_black = Color::rgb(0x0E0F14);
-    t.key_black_front = Color::rgb(0x222430);
-    t.key_black_highlight = Color::rgb(0x3B3F52);
+    t.background = Color::rgb(0x0D0E0C);
+    t.panel = Color::rgb(0x141613);
+    t.header = Color::rgb(0x0D0E0C);
+    t.divider = Color::rgb(0x454C41);
+    t.text = Color::rgb(0xF2EFE6);
+    t.text_secondary = Color::rgb(0xC4C1B8);
+    t.row_white = Color::rgb(0x141613);
+    t.row_black = Color::rgb(0x171A16);
+    t.key_white = Color::rgb(0xE8E5DC);
+    t.key_white_shade = Color::rgb(0xC4C1B8);
+    t.key_white_edge = Color::rgb(0x454C41);
+    t.key_black = Color::rgb(0x0D0E0C);
+    t.key_black_front = Color::rgb(0x1C1F1B);
+    t.key_black_highlight = Color::rgb(0x2E332C);
     t.key_black_edge = Color::rgb(0x000000);
-    t.key_shadow = Color::rgb(0x000000).with_alpha(96);
-    t.name_column = Color::rgb(0x1A1B22);
-    t.name_column_line = Color::rgb(0x3A3E4F);
-    t.grid_step = Color::rgb(0x21232D);
-    t.grid_beat = Color::rgb(0x2E3140);
-    t.grid_bar = Color::rgb(0x4C5169);
-    t.note = Color::rgb(0x9AB0FF);
-    t.note_edge = Color::rgb(0x7490F0);
-    t.cursor = Color::rgb(0x9AB0FF);
-    t.warning = Color::rgb(0xFFB366);
-    t.tape_live = Color::rgb(0xF0A63C);
-    t.playhead = Color::rgb(0x9AB0FF).with_alpha(28);
-    t.playhead_line = Color::rgb(0x9AB0FF);
-    t.chip = Color::rgb(0x252731);
-    t.chip_active = Color::rgb(0x9AB0FF);
-    t.chip_active_text = Color::rgb(0x0F246B);
-    t.hint_bar = Color::rgb(0x252731);
-    t.hint_text = Color::rgb(0xE5E5EE);
-    t.keycap = Color::rgb(0xE5E5EE);
-    t.keycap_text = Color::rgb(0x121318);
-    t.shadow_strength = 120;
-    t.selection_fill = Color::rgb(0x9AB0FF).with_alpha(56);
-    t.clip_end_shade = Color::rgb(0x000000).with_alpha(78);
-    t.scale_root = Color::rgb(0x263A6E);
-    t.scale_member = Color::rgb(0x1C1E28);
-    t.scale_outside = Color::rgb(0x101116);
-    t.tint_base = Color::rgb(0x121318);
+    t.key_shadow = Color::rgb(0x000000).with_alpha(110);
+    t.name_column = Color::rgb(0x0D0E0C);
+    t.name_column_line = Color::rgb(0x454C41);
+    t.grid_step = Color::rgb(0x222620);
+    t.grid_beat = Color::rgb(0x454C41);
+    t.grid_bar = Color::rgb(0x6D7667);
+    t.note = Color::rgb(0xFF542E);
+    t.note_edge = Color::rgb(0xF2EFE6);
+    t.cursor = Color::rgb(0xF2EFE6);
+    t.warning = Color::rgb(0xFFAD1F);
+    t.tape_live = Color::rgb(0xFFAD1F);
+    t.playhead = Color::rgb(0xC8FF2E).with_alpha(28);
+    t.playhead_line = Color::rgb(0xC8FF2E);
+    t.chip = Color::rgb(0x1C1F1B);
+    t.chip_active = Color::rgb(0xF2EFE6);
+    t.chip_active_text = Color::rgb(0x10110F);
+    t.hint_bar = Color::rgb(0x0D0E0C);
+    t.hint_text = Color::rgb(0xC4C1B8);
+    t.keycap = Color::rgb(0xF2EFE6);
+    t.keycap_text = Color::rgb(0x10110F);
+    t.shadow_strength = 132;
+    t.selection_fill = Color::rgb(0xFFAD1F).with_alpha(52);
+    t.clip_end_shade = Color::rgb(0x000000).with_alpha(86);
+    t.scale_root = Color::rgb(0x26330C);
+    t.scale_member = Color::rgb(0x181B16);
+    t.scale_outside = Color::rgb(0x10120F);
+    t.tint_base = Color::rgb(0x0D0E0C);
     return t;
   }
 
-  // Expressive track hues aligned with the 8-track Twill Move palette.
-  static constexpr uint32_t kTrackColours[8] = {0x7B9EFF, 0xFF9B6B, 0x6ED6A5, 0xC299FF,
-                                                0xFF7B72, 0x5CC9BE, 0xF294BC, 0xF2CA52};
-  static constexpr uint32_t kTrackPale[8] = {0xC7D4FF, 0xFFD5BE, 0xC2F0DA, 0xE2D1FF,
-                                             0xFFCBC7, 0xBBECE7, 0xFAD3E3, 0xFAEBBA};
-  static constexpr uint32_t kTrackDeep[8] = {0x2342A8, 0x9C4416, 0x176443, 0x5A319F,
-                                             0x9E2620, 0x14655E, 0x942F5C, 0x7A5908};
+  // Kinetic Jacquard high-contrast 8-track palette.
+  static constexpr uint32_t kTrackColours[8] = {0xFF542E, 0x4DA6FF, 0xC8FF2E, 0xFFAD1F,
+                                                0xF2EFE6, 0xB68CFF, 0x3CE5C8, 0xFF6B9D};
+  static constexpr uint32_t kTrackPale[8] = {0xFFD2C7, 0xCBE4FF, 0xE7FFA6, 0xFFE3AD,
+                                             0xF2EFE6, 0xE4D5FF, 0xBDF7EC, 0xFFD0E0};
+  static constexpr uint32_t kTrackDeep[8] = {0x3F1810, 0x11273D, 0x26330C, 0x3B2809,
+                                             0x2B2C28, 0x291E3D, 0x10342E, 0x3A1826};
   static int wrap(int t) { return ((t % 8) + 8) % 8; }
   Color track(int t) const { return Color::rgb(kTrackColours[wrap(t)]); }
   Color track_fill(int t) const {

@@ -725,6 +725,28 @@ class App {
   uint64_t navigation_stick_source_ = 0;
   uint32_t navigation_stick_directions_ = 0;
   bool navigation_stick_centered_ = false;
+  // Brick Pro Dual-Hall-Stick OS state (18% deadzone, 1.6 curve, R1+LS zoom, HUD, L2 Quick-Jump)
+  struct AnalogHud {
+    bool is_left = false;
+    float x = 0.0f, y = 0.0f;
+    uint64_t until_us = 0;
+    Color accent = Color::rgb(0x4DA6FF);
+    std::string title, x_lbl, x_val, y_lbl, y_val;
+  } hud_;
+  uint64_t stick_last_us_ = 0;
+  bool stick_gesture_open_ = false;
+  bool l2_tracking_ = false, quick_jump_open_ = false;
+  int quick_jump_idx_ = 0;
+  uint64_t l2_down_us_ = 0, quick_jump_ls_cd_us_ = 0;
+  bool hud_was_visible_ = false;
+  void update_dual_sticks(const InputState& state, uint64_t now, bool eligible);
+  void draw_analog_hud(Canvas& c);
+  void draw_quick_jump(Canvas& c);
+  Rect hud_rect() const;
+  bool handle_quick_jump(const InputState& state, uint64_t now);
+  void set_hud(bool is_left, float x, float y, const char* title,
+               std::string x_lbl, std::string x_val,
+               std::string y_lbl, std::string y_val, Color accent, uint64_t now);
   float scale_ = 1;
   const bool session_prototype_;
   SessionSlotKey session_editor_;

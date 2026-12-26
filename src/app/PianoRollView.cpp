@@ -98,9 +98,67 @@ PianoRollView::Layout PianoRollView::layout() const {
     l.lane = Rect{l.grid.x, l.grid.bottom(), l.grid.w, lane_h};
     l.lane_label = Rect{c.x, l.grid.bottom(), keys_w, lane_h};
   }
-  l.row_h = int(app_.u(kit ? 16 : 13));  // a kit's rows are taller, for its names
-  l.cell_w = int(app_.u(22));
+  l.row_h = std::max(10, int(app_.u((kit ? 16.0f : 13.0f) * row_zoom_)));  // a kit's rows are taller, for its names
+  l.cell_w = std::max(8, int(app_.u(22.0f * step_zoom_)));
   return l;
+}
+
+void PianoRollView::zoom_by(float dx, float dy) {
+  step_zoom_ = std::clamp(step_zoom_ * std::pow(2.0f, dx), 0.55f, 2.3f);
+  row_zoom_ = std::clamp(row_zoom_ - dy * 0.6f, 0.78f, 1.65f);
+  keep_cursor_visible(layout());
+  app_.invalidate_all();
+}
+
+void PianoRollView::pan_by(float dx, float dy) {
+  scroll_by(layout(), dy, dx);
+  app_.invalidate(app_.content_rect());
+}
+
+void PianoRollView::reset_zoom() {
+  step_zoom_ = 1.0f;
+  row_zoom_ = 1.0f;
+  keep_cursor_visible(layout());
+  app_.invalidate_all();
+}
+
+bool PianoRollView::sculpt_note_stick(float dx, float dy, bool reset, int& out_vel, int& out_gate_steps) {
+  Clip* clip = app_.open_clip();
+  const Note* hit = clip ? note_under_cursor() : nullptr;
+  if (!clip || !hit) {
+    vel_acc_ = gate_acc_ = 0.0f;
+    return false;
+  }
+  const Tick grid = std::max<Tick>(1, snap());
+  Note next = *hit;
+  if (reset) {
+    next.velocity = 100;
+    next.length = std::min(grid, std::max<Tick>(1, clip->length - next.start));
+    vel_acc_ = gate_acc_ = 0.0f;
+    change_editor_note(clip->id, next);
+    out_vel = next.velocity;
+    out_gate_steps = std::max(1, int(std::round(double(next.length) / double(grid))));
+    app_.invalidate(app_.content_rect());
+    return true;
+  }
+  vel_acc_ += -dy * 110.0f;
+  gate_acc_ += dx * 5.5f;
+  const int dv = int(vel_acc_);
+  const int dg = int(gate_acc_);
+  if (dv != 0) vel_acc_ -= float(dv);
+  if (dg != 0) gate_acc_ -= float(dg);
+  if (dv != 0) next.velocity = uint8_t(std::clamp(int(next.velocity) + dv, 1, 127));
+  if (dg != 0) {
+    const Tick max_len = std::max(grid, clip->length - next.start);
+    next.length = std::clamp<Tick>(next.length + dg * grid, grid, max_len);
+  }
+  if (next.velocity != hit->velocity || next.length != hit->length) {
+    change_editor_note(clip->id, next);
+    app_.invalidate(app_.content_rect());
+  }
+  out_vel = next.velocity;
+  out_gate_steps = std::max(1, int(std::round(double(next.length) / double(grid))));
+  return true;
 }
 
 int PianoRollView::tick_x(const Layout& l, Tick t) const {

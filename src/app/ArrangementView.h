@@ -53,6 +53,11 @@ class ArrangementView {
   int top_track() const { return top_track_; }
   int scroll_bar() const { return scroll_bar_; }
   int bars_per_cell() const { return bars_per_cell_; }
+  void zoom_by(float dx, float dy);
+  void pan_by(float dx, float dy);
+  void reset_zoom();
+  float bar_zoom() const { return bar_zoom_; }
+  float row_zoom() const { return row_zoom_; }
 
  private:
   Tick bar_ticks() const;  // the song's bar, in ticks
@@ -88,6 +93,7 @@ class ArrangementView {
   int cursor_bar_ = 0;  // -1: the track header column
   int scroll_bar_ = 0, top_track_ = 0;
   int bars_per_cell_ = 1;
+  float bar_zoom_ = 1.0f, row_zoom_ = 1.0f;
   bool a_used_ = false, b_used_ = false;
   // While A is held on a clip: its clip, loop and length when the hold began. Every change works out
   // the loop afresh from these, with Y held (repeat) or not (extend), so Y previews either way

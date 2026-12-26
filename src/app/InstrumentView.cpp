@@ -1955,13 +1955,22 @@ void InstrumentView::draw_waveform(Canvas& c, const Rect& r, const SampleData& s
                 s.source_channels == 1 ? "mono" : "stereo");
   c.text(f, wave.x, r.y + top + int(app_.u(40)), info, th.text_secondary);
 
-  // Peaks per column, cached.
-  if (wave_for_ != &s || wave_width_ != wave.w) {
+  // Peaks per column, cached (respects R1+LS continuous waveform zoom & pan).
+  const float span = 1.0f / std::max(1.0f, wave_zoom_);
+  const float w0 = std::clamp(wave_offset_, 0.0f, std::max(0.0f, 1.0f - span));
+  const float w1 = w0 + span;
+  wave_offset_ = w0;
+  if (wave_for_ != &s || wave_width_ != wave.w || wave_cached_zoom_ != wave_zoom_ || wave_cached_offset_ != w0) {
     wave_for_ = &s;
     wave_width_ = wave.w;
+    wave_cached_zoom_ = wave_zoom_;
+    wave_cached_offset_ = w0;
     wave_peaks_.assign(size_t(wave.w), 0);
+    const int64_t f0 = int64_t(w0 * s.frames);
+    const int64_t fspan = std::max<int64_t>(1, int64_t((w1 - w0) * s.frames));
     for (int x = 0; x < wave.w; ++x) {
-      const int a = int(int64_t(x) * s.frames / wave.w), b = std::max(a + 1, int(int64_t(x + 1) * s.frames / wave.w));
+      const int a = int(std::min<int64_t>(s.frames - 1, f0 + int64_t(x) * fspan / wave.w));
+      const int b = std::max(a + 1, int(std::min<int64_t>(s.frames, f0 + int64_t(x + 1) * fspan / wave.w)));
       float pk = 0;
       for (int i = a; i < b && i < s.frames; ++i) pk = std::max(pk, std::max(std::fabs(s.left(i)), std::fabs(s.right(i))));
       wave_peaks_[size_t(x)] = pk;
@@ -1969,20 +1978,26 @@ void InstrumentView::draw_waveform(Canvas& c, const Rect& r, const SampleData& s
   }
   c.fill(wave, th.panel);
   const SamplerSettings& sm = t.sampler;
+  auto map_x = [&](float fr) { return (fr - w0) / span; };
   // Loop region tint.
   if (sm.loop != LoopMode::Off) {
-    int a = wave.x + int(sm.loop_start * wave.w), b = wave.x + int(sm.loop_end * wave.w);
-    c.fill(Rect{a, wave.y, b - a, wave.h}, col.with_alpha(28));
+    int a = wave.x + int(std::clamp(map_x(sm.loop_start), 0.0f, 1.0f) * wave.w);
+    int b = wave.x + int(std::clamp(map_x(sm.loop_end), 0.0f, 1.0f) * wave.w);
+    if (b > a) c.fill(Rect{a, wave.y, b - a, wave.h}, col.with_alpha(28));
   }
   const int mid = wave.y + wave.h / 2;
   for (int x = 0; x < wave.w; ++x) {
     const int h = int(wave_peaks_[size_t(x)] * (wave.h / 2 - 2));
-    const float fr = float(x) / wave.w;
+    const float fr = w0 + (float(x) / wave.w) * span;
     const bool inside = fr >= sm.start && fr <= sm.end;
     c.vline(wave.x + x, mid - h, mid + h + 1, inside ? col : th.grid_bar);
   }
   // Start, end, loop and slice markers.
-  auto marker = [&](float fr, Color mc) { c.fill(Rect{wave.x + int(fr * wave.w), wave.y, std::max(2, int(app_.u(1.5f))), wave.h}, mc); };
+  auto marker = [&](float fr, Color mc) {
+    const float rel = map_x(fr);
+    if (rel < 0.0f || rel > 1.0f) return;
+    c.fill(Rect{wave.x + int(rel * wave.w), wave.y, std::max(2, int(app_.u(1.5f))), wave.h}, mc);
+  };
   if (sm.mode == SamplerMode::Slice && sm.slice_transients) {
     const std::vector<int> pts = transient_slices(s, sm.start, sm.end, sm.slices);
     for (size_t i = 1; i + 1 < pts.size(); ++i) marker(float(pts[i]) / s.frames, th.grid_bar);
@@ -1995,7 +2010,70 @@ void InstrumentView::draw_waveform(Canvas& c, const Rect& r, const SampleData& s
   }
   marker(sm.start, th.text);
   marker(sm.end, th.text);
+  if (wave_zoom_ > 1.02f) {
+    char zbuf[20];
+    std::snprintf(zbuf, sizeof zbuf, "ZM %.1fx", wave_zoom_);
+    const Font& zf = Font::get(FontFace::CondensedBold, app_.u(11));
+    const int zw = int(zf.measure(zbuf) + app_.u(8));
+    const Rect zr{wave.right() - zw - int(app_.u(4)), wave.y + int(app_.u(4)), zw, int(app_.u(14))};
+    c.fill(zr, th.tertiary_container);
+    c.stroke_rect(zr, 1, th.tertiary);
+    c.text(zf, zr.x + int(app_.u(4)), zf.baseline_in(zr.y, zr.h), zbuf, th.tertiary);
+  }
   c.stroke_rect(wave, 1, th.divider);
+}
+
+void InstrumentView::zoom_waveform(float dx) {
+  const float old_span = 1.0f / std::max(1.0f, wave_zoom_);
+  const float center = wave_offset_ + old_span * 0.5f;
+  wave_zoom_ = std::clamp(wave_zoom_ * std::pow(2.0f, dx), 1.0f, 4.0f);
+  const float new_span = 1.0f / wave_zoom_;
+  wave_offset_ = std::clamp(center - new_span * 0.5f, 0.0f, std::max(0.0f, 1.0f - new_span));
+  app_.invalidate(picture_rect());
+}
+
+void InstrumentView::pan_waveform(float dx) {
+  const float span = 1.0f / std::max(1.0f, wave_zoom_);
+  wave_offset_ = std::clamp(wave_offset_ + dx * span * 0.8f, 0.0f, std::max(0.0f, 1.0f - span));
+  app_.invalidate(picture_rect());
+}
+
+void InstrumentView::reset_waveform_zoom() {
+  wave_zoom_ = 1.0f;
+  wave_offset_ = 0.0f;
+  app_.invalidate(picture_rect());
+}
+
+bool InstrumentView::sculpt_stick(float rx, float ry, bool reset, std::string& x_lbl, std::string& x_val,
+                                  std::string& y_lbl, std::string& y_val) {
+  const int tr = app_.track();
+  if (tr < 0 || tr >= int(app_.project().tracks.size())) return false;
+  if (reset) {
+    auto list = rows();
+    if (sel_ >= 0 && sel_ < int(list.size()) && list[size_t(sel_)].reset) {
+      list[size_t(sel_)].reset();
+      x_lbl = "PAR"; x_val = "DEF"; y_lbl = "VAL"; y_val = "RST";
+      app_.invalidate(app_.content_rect());
+      return true;
+    }
+    return false;
+  }
+  auto adjust_param = [&](ParamId id, float delta, const char* lbl, std::string& out_l, std::string& out_v) {
+    const float cur = app_.project().track_param(tr, id);
+    const float nxt = std::clamp(cur + delta, 0.0f, 1.0f);
+    if (std::fabs(nxt - cur) > 1e-4f) app_.history().set_track_param(tr, id, nxt);
+    char b[16];
+    std::snprintf(b, sizeof b, "%d%%", int(std::round(nxt * 100.0f)));
+    out_l = lbl;
+    out_v = b;
+  };
+  const Track& t = app_.project().tracks[size_t(tr)];
+  const ParamId px = t.instrument == InstrumentType::Macro ? kParamCutoff : kParamCutoff;
+  const ParamId py = t.instrument == InstrumentType::Macro ? kParamTimbre : kParamResonance;
+  adjust_param(px, rx * 0.85f, "CUT", x_lbl, x_val);
+  adjust_param(py, -ry * 0.85f, t.instrument == InstrumentType::Macro ? "TMB" : "RES", y_lbl, y_val);
+  app_.invalidate(app_.content_rect());
+  return true;
 }
 
 void InstrumentView::draw_kit(Canvas& c, const Rect& r, const Track& t) {

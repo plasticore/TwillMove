@@ -39,9 +39,28 @@ ArrangementView::Layout ArrangementView::layout() const {
   l.ruler = Rect{c.x + header_w, c.y, c.w - header_w, ruler_h};
   l.headers = Rect{c.x, c.y + ruler_h, header_w, c.h - ruler_h};
   l.grid = Rect{c.x + header_w, c.y + ruler_h, c.w - header_w, c.h - ruler_h};
-  l.row_h = int(app_.u(kRowH));
-  l.bar_w = std::max(4, int(app_.u(kBarW)) / bars_per_cell_);
+  l.row_h = std::max(18, int(app_.u(kRowH * row_zoom_)));
+  l.bar_w = std::max(8, int(app_.u(kBarW * bar_zoom_)) / bars_per_cell_);
   return l;
+}
+
+void ArrangementView::zoom_by(float dx, float dy) {
+  bar_zoom_ = std::clamp(bar_zoom_ * std::pow(2.0f, dx), 0.5f, 2.2f);
+  row_zoom_ = std::clamp(row_zoom_ - dy * 0.6f, 0.72f, 1.38f);
+  clamp_scroll(layout());
+  app_.invalidate_all();
+}
+
+void ArrangementView::pan_by(float dx, float dy) {
+  scroll_by(layout(), dy, dx);
+  app_.invalidate(app_.content_rect());
+}
+
+void ArrangementView::reset_zoom() {
+  bar_zoom_ = 1.0f;
+  row_zoom_ = 1.0f;
+  clamp_scroll(layout());
+  app_.invalidate_all();
 }
 
 int ArrangementView::bar_x(const Layout& l, double bar) const {

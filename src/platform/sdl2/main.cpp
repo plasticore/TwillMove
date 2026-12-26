@@ -1,6 +1,7 @@
 // Entry point for SDL2 builds.
 #include <SDL.h>
 
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -12,6 +13,8 @@
 #endif
 
 #include "app/App.h"
+#include "app/ArrangementView.h"
+#include "app/PianoRollView.h"
 #include "app/Splash.h"
 #include "gfx/Canvas.h"
 #include "platform/sdl2/Sdl2Platform.h"
@@ -155,13 +158,13 @@ int main(int argc, char** argv) {
   bool session_enabled = false;
   for (int i = 1; i < argc; ++i) {
     session_enabled |= std::strcmp(argv[i], "--session") == 0;
-    if (std::strcmp(argv[i], "--session-smoke") == 0) {
+    if (std::strcmp(argv[i], "--session-smoke") == 0 || std::strcmp(argv[i], "--ui-smoke") == 0) {
 #ifndef TWILL_SESSION_TEST_PAK
-      std::fputs("--session-smoke is only available in the isolated Session test Pak.\n", stderr);
+      std::fputs("--session-smoke / --ui-smoke is only available in the isolated Session test Pak.\n", stderr);
       return 2;  // never turn a dry test command into an ordinary interactive/audio launch
 #else
       if (argc != 2) {
-        std::fputs("Use --session-smoke by itself in the isolated Session test Pak.\n", stderr);
+        std::fputs("Use smoke flags by themselves in the isolated Session test Pak.\n", stderr);
         return 2;
       }
 #endif
@@ -218,6 +221,92 @@ int main(int argc, char** argv) {
 #ifdef TWILL_SESSION_TEST_PAK
   twill::App app(platform, true);
   const bool ready = app.start();
+  if (argc == 2 && std::strcmp(argv[1], "--ui-smoke") == 0) {
+    if (!ready) return 1;
+    const auto sz = platform.display_size();
+    canvas.resize(sz.w, sz.h);
+    uint64_t total_frame_us = 0;
+    int frame_count = 0;
+    const auto step_ex = [&](uint32_t buttons, float lx = 0, float ly = 0, float rx = 0, float ry = 0, int delay_ms = 20) {
+      twill::InputState input;
+      input.held = buttons;
+      input.stick_source = 1;
+      input.stick_axis_mask = 0x0F;
+      input.stick_axes = {{lx, ly, rx, ry}};
+      const auto s = platform.display_size();
+      if (canvas.width() != s.w || canvas.height() != s.h) canvas.resize(s.w, s.h);
+      const uint64_t t0 = platform.micros();
+      app.frame(input, canvas);
+      const uint64_t t1 = platform.micros();
+      total_frame_us += (t1 - t0);
+      ++frame_count;
+      platform.present(canvas.pixels(), canvas.stride(), canvas.take_dirty());
+      if (delay_ms > 0) SDL_Delay(delay_ms);
+    };
+    // Warm up on ARRANGE
+    for (int i = 0; i < 4; ++i) step_ex(0, 0, 0, 0, 0, 16);
+    const bool arr_ok = app.view() == twill::App::View::Arrangement;
+    // R1 + LS diagonal zoom in ARRANGE
+    for (int i = 0; i < 12; ++i) step_ex(twill::kR, 0.9f, -0.7f, 0, 0, 16);
+    const bool arr_zoom_ok = app.arrangement().bar_zoom() > 1.05f && app.arrangement().row_zoom() > 1.02f;
+    write_ppm(platform, canvas, "smoke_arrange_zoom.ppm");
+    // L3 zoom reset
+    step_ex(twill::kL3, 0, 0, 0, 0, 20); step_ex(0, 0, 0, 0, 0, 20);
+    const bool arr_reset_ok = std::abs(app.arrangement().bar_zoom() - 1.0f) < 0.01f;
+
+    // R2 tap -> SESSION, hold R1 for amber SHIFT dock
+    step_ex(twill::kR2); step_ex(0);
+    const bool ses_ok = app.view() == twill::App::View::Session;
+    step_ex(twill::kR, 0, 0, 0, 0, 25); step_ex(twill::kR, 0, 0, 0, 0, 25);
+    write_ppm(platform, canvas, "smoke_session_shift.ppm");
+    step_ex(0);
+
+    // L2 long hold (>= 240ms) -> Quick-Jump strip
+    for (int i = 0; i < 14; ++i) step_ex(twill::kL2, 0, 0, 0, 0, 22);
+    write_ppm(platform, canvas, "smoke_quick_jump.ppm");
+    // Select ROLL (right once from SESSION) and release L2
+    step_ex(twill::kL2 | twill::kRight, 0, 0, 0, 0, 20);
+    step_ex(twill::kL2, 0, 0, 0, 0, 20);
+    step_ex(0, 0, 0, 0, 0, 25);
+    const bool qj_roll_ok = app.view() == twill::App::View::PianoRoll;
+
+    // ROLL: R1+LS zoom + RS note sculpt
+    for (int i = 0; i < 10; ++i) step_ex(twill::kR, 0.85f, -0.5f, 0, 0, 16);
+    const bool roll_zoom_ok = app.roll().step_zoom() > 1.05f;
+    for (int i = 0; i < 8; ++i) step_ex(0, 0, 0, 0.8f, -0.7f, 16);
+    write_ppm(platform, canvas, "smoke_roll_sculpt.ppm");
+    step_ex(twill::kL3); step_ex(0);
+
+    // SOUND: R2 tap -> SOUND, R1+LS waveform zoom
+    step_ex(twill::kR2); step_ex(0);
+    const bool snd_ok = app.view() == twill::App::View::Instrument;
+    for (int i = 0; i < 8; ++i) step_ex(twill::kR, 0.9f, 0, 0, 0, 16);
+    write_ppm(platform, canvas, "smoke_sound.ppm");
+    step_ex(twill::kL3); step_ex(0);
+
+    // MIX: R2 tap -> MIX, RS sculpt + R1+RS sends + Crosshair HUD
+    step_ex(twill::kR2); step_ex(0);
+    const bool mix_ok = app.view() == twill::App::View::Mixer;
+    for (int i = 0; i < 8; ++i) step_ex(0, 0, 0, 0.7f, -0.6f, 16);
+    for (int i = 0; i < 6; ++i) step_ex(twill::kR, 0, 0, 0.8f, -0.6f, 16);
+    write_ppm(platform, canvas, "smoke_mix_hud.ppm");
+    step_ex(twill::kR3); step_ex(0);
+
+    // Jump to SESSION and open MACRO (R2 + Y)
+    while (app.view() != twill::App::View::Session) { step_ex(twill::kR2); step_ex(0); }
+    step_ex(twill::kR2); step_ex(twill::kR2 | twill::kY); step_ex(0);
+    const bool mac_ok = app.performance_macro_open();
+    write_ppm(platform, canvas, "smoke_macro.ppm");
+    step_ex(twill::kR2); step_ex(twill::kR2 | twill::kY); step_ex(0);
+
+    const double avg_ms = frame_count ? (double(total_frame_us) / frame_count / 1000.0) : 0.0;
+    platform.log("ui smoke size=%dx%d scale=%.1f pad=%s avg_ms=%.2f frames=%d "
+                 "arr=%d zoom=%d reset=%d ses=%d qj_roll=%d roll_zoom=%d snd=%d mix=%d mac=%d",
+                 sz.w, sz.h, double(platform.ui_scale()), platform.controller_name(), avg_ms, frame_count,
+                 arr_ok, arr_zoom_ok, arr_reset_ok, ses_ok, qj_roll_ok, roll_zoom_ok, snd_ok, mix_ok, mac_ok);
+    app.stop();
+    return (arr_ok && arr_zoom_ok && arr_reset_ok && ses_ok && qj_roll_ok && roll_zoom_ok && snd_ok && mix_ok && mac_ok) ? 0 : 1;
+  }
   if (argc == 2 && std::strcmp(argv[1], "--session-smoke") == 0) {
     const auto step = [&](uint32_t buttons) {
       twill::InputState input;

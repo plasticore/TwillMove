@@ -9375,6 +9375,69 @@ void test_stage1b_warp_short_time_sig() {
   if (decoded) CHECK(decoded->frames == 12000);
 }
 
+void test_ui_kinetic_dual_stick_os() {
+  using namespace twill;
+  UiDriver ui;
+  auto step_stick = [&](uint32_t buttons, float lx, float ly, float rx, float ry, uint64_t advance_ms = 17) {
+    InputState in;
+    in.held = buttons;
+    in.stick_source = 1;
+    in.stick_axis_mask = 0x0F;
+    in.stick_axes = {{lx, ly, rx, ry}};
+    ui.platform.advance_ms(advance_ms);
+    ui.app.frame(in, ui.canvas);
+  };
+
+  // 1. ARRANGE: R1+LS diagonal zoom + L3 reset
+  CHECK(ui.app.view() == App::View::Arrangement);
+  const float ab0 = ui.app.arrangement().bar_zoom();
+  const float ar0 = ui.app.arrangement().row_zoom();
+  for (int i = 0; i < 10; ++i) step_stick(kR, 0.9f, -0.7f, 0.f, 0.f);
+  CHECK(ui.app.arrangement().bar_zoom() > ab0 + 0.05f);
+  CHECK(ui.app.arrangement().row_zoom() > ar0 + 0.02f);
+  step_stick(kL3, 0.f, 0.f, 0.f, 0.f);
+  step_stick(0, 0.f, 0.f, 0.f, 0.f);
+  CHECK(std::fabs(ui.app.arrangement().bar_zoom() - 1.0f) < 0.01f);
+  CHECK(std::fabs(ui.app.arrangement().row_zoom() - 1.0f) < 0.01f);
+
+  // 2. ROLL: R1+LS zoom + L3 reset
+  step_stick(kR2, 0.f, 0.f, 0.f, 0.f);
+  step_stick(0, 0.f, 0.f, 0.f, 0.f);
+  CHECK(ui.app.view() == App::View::PianoRoll);
+  const float rz0 = ui.app.roll().step_zoom();
+  for (int i = 0; i < 8; ++i) step_stick(kR, 0.9f, -0.5f, 0.f, 0.f);
+  CHECK(ui.app.roll().step_zoom() > rz0 + 0.05f);
+  step_stick(kL3, 0.f, 0.f, 0.f, 0.f);
+  step_stick(0, 0.f, 0.f, 0.f, 0.f);
+  CHECK(std::fabs(ui.app.roll().step_zoom() - 1.0f) < 0.01f);
+
+  // 3. SOUND: R1+LS waveform zoom + L3 reset
+  step_stick(kR2, 0.f, 0.f, 0.f, 0.f);
+  step_stick(0, 0.f, 0.f, 0.f, 0.f);
+  CHECK(ui.app.view() == App::View::Instrument);
+  for (int i = 0; i < 8; ++i) step_stick(kR, 0.9f, 0.f, 0.f, 0.f);
+  CHECK(ui.app.instrument().wave_zoom() > 1.05f);
+  step_stick(kL3, 0.f, 0.f, 0.f, 0.f);
+  step_stick(0, 0.f, 0.f, 0.f, 0.f);
+  CHECK(std::fabs(ui.app.instrument().wave_zoom() - 1.0f) < 0.01f);
+
+  // 4. MIX: RS/R1+RS sends + R3 reset + R1+B Undo
+  step_stick(kR2, 0.f, 0.f, 0.f, 0.f);
+  step_stick(0, 0.f, 0.f, 0.f, 0.f);
+  CHECK(ui.app.view() == App::View::Mixer);
+  const float del0 = ui.app.project().track_param(0, kParamSendDelay);
+  for (int i = 0; i < 8; ++i) step_stick(kR, 0.f, 0.f, 0.85f, -0.7f);
+  step_stick(0, 0.f, 0.f, 0.f, 0.f);
+  const float del1 = ui.app.project().track_param(0, kParamSendDelay);
+  CHECK(del1 > del0 + 0.01f);
+  step_stick(kR | kB, 0.f, 0.f, 0.f, 0.f);
+  step_stick(0, 0.f, 0.f, 0.f, 0.f);
+  CHECK(ui.app.project().track_param(0, kParamSendDelay) < del1);
+  step_stick(kR3, 0.f, 0.f, 0.f, 0.f);
+  step_stick(0, 0.f, 0.f, 0.f, 0.f);
+  CHECK(std::fabs(ui.app.project().track_param(0, kParamLevel) - 0.80f) < 0.02f);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -9577,6 +9640,7 @@ int main(int argc, char** argv) {
       {"stage1b_kit_sounding_zones", test_stage1b_kit_sounding_zones},
       {"stage1b_roll_note_under_cursor_nearest_grid", test_stage1b_roll_note_under_cursor_nearest_grid},
       {"stage1b_warp_short_time_sig", test_stage1b_warp_short_time_sig},
+      {"ui_kinetic_dual_stick_os", test_ui_kinetic_dual_stick_os},
   };
   int run = 0;
   for (const TestCase& t : tests) {

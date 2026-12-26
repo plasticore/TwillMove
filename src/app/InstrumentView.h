@@ -73,6 +73,12 @@ class InstrumentView {
   bool recorder_warning() const { return rec_warning_; }
   void finish_device_capture() { close_recorder(); }
   void leave();  // the view is left: the recorder closes
+  void zoom_waveform(float dx);
+  void pan_waveform(float dx);
+  void reset_waveform_zoom();
+  float wave_zoom() const { return wave_zoom_; }
+  bool sculpt_stick(float rx, float ry, bool reset, std::string& x_lbl, std::string& x_val,
+                    std::string& y_lbl, std::string& y_val);
 
  private:
   int matrix_track_ = -1, matrix_row_ = 0, matrix_page_ = 0, matrix_field_ = 0, matrix_col_ = 0, matrix_char_ = 0;
@@ -193,6 +199,9 @@ class InstrumentView {
   const SampleData* wave_for_ = nullptr;
   std::shared_ptr<const SampleData> wave_hold_;  // the one shown, kept so its address stays its own
   int wave_width_ = 0;
+  float wave_zoom_ = 1.0f, wave_offset_ = 0.0f;
+  float wave_cached_zoom_ = 0.0f, wave_cached_offset_ = -1.0f;
+  float stick_x_acc_ = 0.0f, stick_y_acc_ = 0.0f;
   std::vector<float> wave_peaks_;  // per column: max |l|,|r|
 };
 

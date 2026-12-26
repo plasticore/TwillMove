@@ -66,6 +66,12 @@ class PianoRollView {
   Tick cursor() const { return cursor_; }
   int cursor_pitch() const { return cursor_pitch_; }
   Rect ruler_rect() const { return layout().ruler; }
+  void zoom_by(float dx, float dy);
+  void pan_by(float dx, float dy);
+  void reset_zoom();
+  bool sculpt_note_stick(float dx, float dy, bool reset, int& out_vel, int& out_gate_steps);
+  float step_zoom() const { return step_zoom_; }
+  float row_zoom() const { return row_zoom_; }
 
  private:
   struct Layout {
@@ -129,6 +135,8 @@ class PianoRollView {
   Tick cursor_ = 0, scroll_ = 0;
   int cursor_pitch_ = 60, top_row_ = 0;
   int snap_index_ = 6;  // 1/16; see kSnaps in the .cpp
+  float step_zoom_ = 1.0f, row_zoom_ = 1.0f;
+  float vel_acc_ = 0.0f, gate_acc_ = 0.0f;
   uint32_t step_focus_ = 0;  // disambiguates close notes at the same pitch
   ParamId step_param_ = kParamNone;  // last lock target in the step inspector
   // Quick drum edits are UI-only drafts until Y is released. Repeats produce one history edit.

@@ -2778,13 +2778,42 @@ void App::handle_global() {
     inspector_shoulder_ = 0;
     inspector_shoulder_chord_ = false;
   }
+  if (in.held(kR) && in.pressed(kB) && !in.held(kSelect) && !in.held(kMenu) &&
+      !startup_.open && !name_edit_ && !notice_open() && !inspector_open() &&
+      !perf_macro_.open && !performance_open()) {
+    if (session_roll_live()) {
+      roll_->finish_edit();
+      undo_editor_notes(false);
+    } else if (!history_.can_undo()) {
+      message("Nothing to undo");
+    } else if (mix_transport_busy() && history_.mix_destination_pending(false)) {
+      message("Stop and disarm before undoing mixer setup", 4);
+    } else {
+      message(history_.undo() ? "Undone" : "Undo blocked by a clip reference", 3);
+    }
+    input_.consume_held();
+    return;
+  }
   const bool live_now = view_ == View::Session && !song_open_ && in.held(kR) && in.pressed(kR2) && !in.pressed(kL2);
   if (!startup_.open && !name_edit_ && !live_now && (in.pressed(kL2) || in.pressed(kR2))) {
     if (session_roll() && in.pressed(kL2) && !in.pressed(kR2)) {
       if (fill_roll()) return_fill_scenes();
       else show(View::Session);      // return to the original focused cell, not the previous top tab
       input_.wait_for_neutral();
-    } else step_view(in.pressed(kR2) ? 1 : -1);
+    } else if (in.pressed(kR2) && !in.pressed(kL2)) {
+      step_view(1);
+    } else if (in.pressed(kL2) && !in.pressed(kR2)) {
+      if (session_prototype_ && in.raw() == kL2 && !inspector_open() && !perf_macro_.open &&
+          !performance_open() && !fill_edit_ && !song_open_) {
+        // Track bare L2 press; tap (<220ms) pages on release, hold (>=220ms) opens Quick-Jump.
+        l2_tracking_ = true;
+        l2_down_us_ = p_.micros();
+      } else {
+        step_view(-1);
+      }
+    } else {
+      step_view(in.pressed(kR2) ? 1 : -1);
+    }
     return;
   }
   if (startup_.open && !in.held(kSelect)) return;
@@ -3030,8 +3059,13 @@ bool App::frame(const InputState& state, Canvas& canvas) {
   if (exit_chord || (saving_for_exit && state.held)) save_exit_wait_neutral_ = true;
   const bool exit_owns_input = save_exit_wait_neutral_ || saving_for_exit;
   const char* const exit_blocker = exit_pressed ? save_exit_blocker() : nullptr;
+  const bool stick_zoom_pan_owns_ls = !exit_owns_input && !state.quit_requested && !startup_.open &&
+      !name_edit_ && !notice_open() && !inspector_open() && !perf_macro_.open && !performance_open() &&
+      !quit_menu_ && state.stick_source && (
+          ((state.held & kR) && (state.stick_axis_mask & ((1u << kStickLX) | (1u << kStickLY)))) ||
+          view_ == View::Arrangement || view_ == View::PianoRoll || quick_jump_open_);
   const uint32_t navigation = navigation_buttons(state, exit_owns_input || state.quit_requested ||
-                                                  performance_open() || perf_macro_.open);
+                                                  performance_open() || perf_macro_.open || stick_zoom_pan_owns_ls);
   input_.update(exit_owns_input ? 0 : navigation, now);
   // Quick velocity commits only on a real Y release inside the same unobstructed Steps view.
   if (view_ == View::PianoRoll && (state.input_discontinuity || state.quit_requested || exit_owns_input ||
@@ -3128,13 +3162,15 @@ bool App::frame(const InputState& state, Canvas& canvas) {
   }
   const bool was_performing = performance_open();
   const bool recall_owned_input = recall_.open;
-  const bool macro_owns_input = handle_performance_macro_input(state, app_has_buttons && !exit_owns_input && !recall_owned_input);
-  if (!app_has_buttons || inspector_open() || notice_open() || input_.held(kSelect) || input_.held(kMenu))
+  const bool qj_owns_input = handle_quick_jump(state, now);
+  const bool macro_owns_input = !qj_owns_input &&
+      handle_performance_macro_input(state, app_has_buttons && !exit_owns_input && !recall_owned_input);
+  if (!app_has_buttons || inspector_open() || notice_open() || input_.held(kSelect) || input_.held(kMenu) || qj_owns_input)
     session_launch_press_ = {};
   if (recall_owned_input) {
     if (!exit_owns_input && !state.quit_requested && app_has_buttons) handle_recall(state);
-  } else if (macro_owns_input) {
-    // The overlay has already handled this frame; no track editor may consume its buttons.
+  } else if (qj_owns_input || macro_owns_input) {
+    // Overlay has already handled this frame; no track editor may consume its buttons.
   } else if (!exit_owns_input && was_performing && (state.quit_requested || !app_has_buttons)) {
     leave_performance(true);  // system panels/quit must not strand a pad or lose a recorded note
   } else if (app_has_buttons && was_performing) {
@@ -3290,6 +3326,10 @@ bool App::frame(const InputState& state, Canvas& canvas) {
 #endif
 
   if (session_prototype_) update_session_notice();
+  const bool dual_sticks_eligible = app_has_buttons && !exit_owns_input && !qj_owns_input &&
+      !macro_owns_input && !recall_owned_input && !startup_.open && !name_edit_ &&
+      !notice_open() && !inspector_open() && !performance_open() && !quit_menu_;
+  update_dual_sticks(state, now, dual_sticks_eligible);
   if (view_ == View::Arrangement) {
     if (!performance_open()) arrangement_->tick();
   } else if (view_ == View::PianoRoll) roll_->tick();
@@ -3535,6 +3575,8 @@ void App::draw(Canvas& c) {
         if (inspector_open()) draw_inspector(c);
         if (name_edit_) draw_name_edit(c);
         if (notice_open()) draw_notice(c);
+        if (quick_jump_open_) draw_quick_jump(c);
+        else draw_analog_hud(c);
       }
       if (!strip.intersect(hint_bar_).empty()) draw_hint_bar(c);
     }
@@ -3546,7 +3588,7 @@ namespace {
 using View = App::View;
 
 const char* tab_name(View v) {
-  return v == View::Arrangement ? "ARRANGE" : v == View::PianoRoll ? "SEQ" : v == View::Instrument ? "SOUND" : v == View::Session ? "SESSION" : "MIX";
+  return v == View::Arrangement ? "ARRANGE" : v == View::PianoRoll ? "ROLL" : v == View::Instrument ? "SOUND" : v == View::Session ? "SESSION" : "MIX";
 }
 
 // A lightning bolt filling `w` x `h` pixels from (x, y), antialiased: the fonts are ASCII only.
@@ -3571,110 +3613,43 @@ void draw_bolt(Canvas& c, int x, int y, int w, int h, Color colour) {
 }  // namespace
 
 void App::draw_top_bar(Canvas& c) {
+  // Kinetic Jacquard 32u Architectural Top Rail: L2 | 5 Tabs | R2 | Transport | Status Badge.
   const Rect& r = top_bar_;
+  const bool shift = input_.held(kR) && !input_.held(kSelect) && !input_.held(kMenu);
   c.fill(r, theme_.background);
-  const int bar_pad = std::max(2, int(u(3)));
-  const int bar_inset_x = std::max(4, int(u(6)));
-  const Rect pill{r.x + bar_inset_x, r.y + bar_pad, r.w - 2 * bar_inset_x, r.h - 2 * bar_pad};
-  c.fill_rounded(pill, pill.h * 0.5f, theme_.surface_high);
-  const Font& fb = Font::get(FontFace::CondensedBold, u(kTopText - 1));
-  const Font& fs = Font::get(FontFace::CondensedSemiBold, u(kTopText - 2));
-  const int base = fb.baseline_in(pill.y, pill.h);
-  const int mid = base - fb.cap_height() / 2;
+  c.fill(Rect{r.x, r.bottom() - std::max(1, int(u(1))), r.w, std::max(1, int(u(1)))},
+         shift ? theme_.tertiary : theme_.divider);
 
-  // Right side: M3E transport pill (play/stop indicator + emphasized position & tempo).
-  char pos_text[16], tempo_text[32];
-  const Tick pos = engine_->position();
-  const Tick bar = project_.bar_ticks();
-  std::snprintf(pos_text, sizeof pos_text, "%d.%d", pos / bar + 1, pos % bar / project_.beat_ticks() + 1);
-  if (tempo_override_ > 0)
-    std::snprintf(tempo_text, sizeof tempo_text, "EXT %.1f BPM", clock_in_.bpm());
-  else
-    std::snprintf(tempo_text, sizeof tempo_text, "%.0f BPM", project_.tempo);
-  const bool full = voices_full_until_us_ != 0;
-  const float gap = u(10), icon = u(9);
-  const float tp_pad = u(9);
-  const float tp_content_w = (full ? fb.measure("VOICES FULL") + u(8) : icon + u(6)) +
-                             fb.measure(pos_text) + gap + fb.measure(tempo_text);
-  const int tp_h = std::max(1, pill.h - int(u(6)));
-  const int tp_y = pill.y + (pill.h - tp_h) / 2;
-  const int tp_w = int(tp_content_w + 2 * tp_pad);
-  const int tp_x = pill.right() - tp_w - int(u(3));
-  const Rect tp_rect{tp_x, tp_y, tp_w, tp_h};
-  const Color tp_bg = full ? theme_.error_container : engine_->playing() ? theme_.primary_container : theme_.surface_highest;
-  const Color tp_fg = full ? theme_.error : engine_->playing() ? theme_.on_primary_container : theme_.text;
-  c.fill_rounded(tp_rect, tp_h * 0.5f, tp_bg);
+  const Font& fb = Font::get(FontFace::CondensedBold, u(kTopText - 2));
+  const Font& fm = Font::get(FontFace::CondensedBold, u(10));
+  const int py = r.y + int(u(5));
+  const int ph = std::max(1, r.h - int(u(10)));
+  const int base = fb.baseline_in(py, ph);
 
-  float x_right = tp_rect.right() - tp_pad - fb.measure(tempo_text);
-  c.text(fb, x_right, base, tempo_text, tp_fg);
-  x_right -= gap + fb.measure(pos_text);
-  c.text(fb, x_right, base, pos_text, tp_fg);
-  if (full) {
-    x_right -= u(8) + fb.measure("VOICES FULL");
-    c.text(fb, x_right, base, "VOICES FULL", theme_.error);
-  } else {
-    x_right -= u(6) + icon;
-    const int ix = int(x_right), half = int(icon / 2);
-    if (engine_->playing()) {
-      for (int i = 0; i <= half; ++i) c.fill(Rect{ix, mid - half + i, int(icon * i / half * 0.8f) + 1, 1}, theme_.primary);
-      for (int i = 0; i < half; ++i) c.fill(Rect{ix, mid + half - i, int(icon * i / half * 0.8f) + 1, 1}, theme_.primary);
-    } else {
-      c.fill_rounded(Rect{ix + int(u(1)), mid - half + int(u(1)), int(icon - u(2)), int(icon - u(2))}, u(2), theme_.text_secondary);
-    }
-  }
-  transport_rect_ = Rect{tp_rect.x - int(u(2)), r.y, r.right() - (tp_rect.x - int(u(2))), r.h};
-  x_right = float(tp_rect.x);
+  // L2 badge
+  const Rect l2r{r.x + int(u(4)), py, int(u(18)), ph};
+  c.fill(l2r, theme_.surface_high);
+  c.stroke_rect(l2r, 1, theme_.divider);
+  c.text(fm, l2r.x + (l2r.w - fm.measure("L2")) * 0.5f, fm.baseline_in(l2r.y, l2r.h), "L2", theme_.text_secondary);
 
-  float name_gap = u(8);
-  const bool record_light = recording_ || sampling_ || performance_.armed;
-  const std::string battery = record_light ? std::string() : battery_text();
-  if (!battery.empty()) {
-    float tabs_end = pill.x + u(6);
-    for (View v : kTabViews)
-      if (v != View::Session || session_prototype_) tabs_end += fb.measure(tab_name(v)) + u(16);
-    if (clip_clipboard_full()) tabs_end += fb.measure("CLIP") + u(12);
-    const int bolt_h = fb.cap_height(), bolt_w = int(bolt_h * 0.65f + 0.5f);
-    const float bolt = battery_.charging ? bolt_w + u(2) : 0;
-    const float w = bolt + fb.measure(battery.c_str());
-    const float beside = u(8);
-    if (x_right - beside - w > tabs_end + gap) {
-      x_right -= beside + w;
-      name_gap = beside;
-      const bool low = !battery_.charging && battery_.percent <= kBatteryLow;
-      const Color ink = low ? theme_.warning : battery_.charging ? theme_.success : theme_.text_secondary;
-      if (battery_.charging) draw_bolt(c, int(x_right), base - bolt_h, bolt_w, bolt_h, ink);
-      c.text(fb, x_right + bolt, base, battery.c_str(), ink);
-    }
-  }
-  if (record_light) {
-    const std::string label = sampling_ || recording_ ? "REC" : performance_record_label();
-    const bool writing = label == "REC";
-    const float lw = fb.measure(label.c_str()) + (writing ? u(12) : 0);
-    const Rect rec_pill{int(x_right - lw - u(16)), tp_y, int(lw + u(12)), tp_h};
-    c.fill_rounded(rec_pill, tp_h * 0.5f, writing ? theme_.error_container : theme_.secondary_container);
-    x_right = float(rec_pill.x);
-    float rx = rec_pill.x + u(6);
-    if (writing) {
-      const int d = int(u(7));
-      c.fill_circle(rx + d * 0.5f, float(mid), d * 0.5f, theme_.error);
-      rx += d + u(4);
-    }
-    c.text(fb, rx, base, label.c_str(), writing ? theme_.error : theme_.on_secondary_container);
-    name_gap = u(8);
-  }
-
-  // View tabs: floating morphing pills inside the navigation bar.
-  float x = pill.x + u(4);
+  // 5 crisp rectangular tabs
+  float x = float(l2r.right() + int(u(3)));
   const auto draw_tab = [&](View v) {
     const char* name = tab_name(v);
-    const float w = fb.measure(name) + u(16);
-    const Rect tr{int(x), tp_y, int(w), tp_h};
-    tab_rects_[int(v)] = Rect{int(x), r.y, int(w + u(2)), r.h};
-    if (v == view_) {
-      c.fill_rounded(tr, tp_h * 0.5f, theme_.primary);
-      c.text(fb, x + u(8), base, name, theme_.on_primary);
+    const float w = std::max(u(44), fb.measure(name) + u(12));
+    const Rect tr{int(x), py, int(w), ph};
+    tab_rects_[int(v)] = Rect{tr.x, r.y, tr.w + int(u(2)), r.h};
+    const bool active = v == view_;
+    const bool ovr = perf_macro_.open || performance_open() || fill_edit_;
+    if (active && !ovr) {
+      c.fill(tr, theme_.text);
+      c.text(fb, x + (w - fb.measure(name)) * 0.5f, base, name, theme_.background);
+    } else if (active && ovr) {
+      c.fill(tr, theme_.surface_highest);
+      c.stroke_rect(tr, 1, theme_.text);
+      c.text(fb, x + (w - fb.measure(name)) * 0.5f, base, name, theme_.text);
     } else {
-      c.text(fb, x + u(8), base, name, theme_.text_secondary);
+      c.text(fb, x + (w - fb.measure(name)) * 0.5f, base, name, theme_.text_secondary);
     }
     x += w + u(2);
   };
@@ -3684,48 +3659,135 @@ void App::draw_top_bar(Canvas& c) {
     for (View v : kLegacyTabViews) draw_tab(v);
   }
 
-  if (clip_clipboard_full() && x + fb.measure("CLIP") + u(12) < x_right) {
-    const float cw = fb.measure("CLIP") + u(12);
-    c.fill_rounded(Rect{int(x + u(4)), tp_y, int(cw), tp_h}, tp_h * 0.5f, theme_.tertiary_container);
-    c.text(fb, x + u(10), base, "CLIP", theme_.on_tertiary_container);
-    x += cw + u(6);
-  }
+  // R2 badge
+  const Rect r2r{int(x + u(1)), py, int(u(18)), ph};
+  c.fill(r2r, theme_.surface_high);
+  c.stroke_rect(r2r, 1, theme_.divider);
+  c.text(fm, r2r.x + (r2r.w - fm.measure("R2")) * 0.5f, fm.baseline_in(r2r.y, r2r.h), "R2", theme_.text_secondary);
 
-  // Current track badge: circular track swatch + name pill.
-  x += u(8);
-  const int display_track = performance_open() ? performance_track() : track_;
-  if (display_track >= 0 && display_track < int(project_.tracks.size())) {
-    const Track& t = project_.tracks[size_t(display_track)];
-    const int d = int(u(8));
-    std::string name = caps(t.name);
-    const float room = x_right - name_gap - (x + d + u(14));
-    if (room < fb.measure("KIC")) return;
-    while (name.size() > 1 && fb.measure(name.c_str()) > room) name.pop_back();
-    const float badge_w = std::min(room + d + u(18), d + u(6) + fb.measure(name.c_str()) + u(14));
-    const Rect tb{int(x), tp_y, int(badge_w), tp_h};
-    c.fill_rounded(tb, tp_h * 0.5f, theme_.secondary_container);
-    c.fill_circle(x + u(7) + d * 0.5f, float(tb.y + tb.h * 0.5f), d * 0.5f, track_colour(display_track));
-    x = c.text(fb, x + u(7) + d + u(6), base, name.c_str(), theme_.on_secondary_container) + u(10);
-    const std::string engine = caps(sound_name(t));
-    const float sp = u(kCapsSpacing);
-    if (x + u(4) + fs.measure(engine.c_str(), sp) < x_right - name_gap)
-      c.text(fs, x + u(4), base, engine.c_str(), theme_.text_secondary, sp);
+  // Right status badge (SHF / REC / MAC / FIL / PAD / SES / ARR)
+  const bool record_light = recording_ || sampling_ || performance_.armed;
+  const char* b_txt = shift ? "SHF" : record_light ? "REC" : perf_macro_.open ? "MAC"
+                    : fill_edit_ ? "FIL" : performance_open() ? "PAD"
+                    : view_ == View::Session ? "SES" : view_ == View::Arrangement ? "ARR"
+                    : view_ == View::PianoRoll ? "ROL" : view_ == View::Instrument ? "SND" : "MIX";
+  const Color b_bg = shift ? theme_.tertiary : record_light ? theme_.error : perf_macro_.open ? theme_.secondary
+                   : fill_edit_ ? theme_.tertiary : performance_open() ? theme_.text : theme_.surface_highest;
+  const Color b_fg = (record_light) ? theme_.text : (shift || perf_macro_.open || fill_edit_ || performance_open()) ? theme_.background : theme_.primary;
+  const int bw = int(u(32));
+  const Rect br{r.right() - bw - int(u(4)), py, bw, ph};
+  c.fill(br, b_bg);
+  c.text(fm, br.x + (br.w - fm.measure(b_txt)) * 0.5f, fm.baseline_in(br.y, br.h), b_txt, b_fg);
+
+  // BPM + bar.beat + RUN/STP block
+  char pos_text[16], tempo_text[24];
+  const Tick pos = engine_->position();
+  const Tick bar = std::max<Tick>(1, project_.bar_ticks());
+  const int bar_num = int(pos / bar) + 1;
+  const int beat_num = int((pos % bar) / std::max<Tick>(1, project_.beat_ticks())) + 1;
+  std::snprintf(pos_text, sizeof pos_text, "%d.%d", bar_num, beat_num);
+  if (tempo_override_ > 0) std::snprintf(tempo_text, sizeof tempo_text, "E%.0f", clock_in_.bpm());
+  else std::snprintf(tempo_text, sizeof tempo_text, "%.0f", project_.tempo);
+
+  float rx = float(br.x - int(u(6)));
+  const float bpm_lbl_w = fm.measure("BPM");
+  rx -= bpm_lbl_w;
+  c.text(fm, rx, fm.baseline_in(py, ph), "BPM", theme_.text_secondary);
+  rx -= fb.measure(tempo_text) + u(2);
+  c.text(fb, rx, base, tempo_text, theme_.text);
+  rx -= u(6);
+
+  // 4-beat step pips
+  const int pip_w = std::max(2, int(u(4)));
+  for (int b = 3; b >= 0; --b) {
+    rx -= pip_w + u(2);
+    const int pip_h = b == 0 ? ph - int(u(6)) : ph - int(u(10));
+    const bool cur = engine_->playing() && ((beat_num - 1) % 4 == b);
+    c.fill(Rect{int(rx), py + (ph - pip_h) / 2, pip_w, pip_h},
+           cur ? (b == 0 ? theme_.primary : theme_.text) : theme_.outline_var);
+  }
+  rx -= u(5);
+
+  const int pos_w = int(u(34));
+  rx -= pos_w;
+  const Rect pos_r{int(rx), py, pos_w, ph};
+  c.fill(pos_r, theme_.surface_high);
+  c.text(fm, pos_r.x + (pos_r.w - fm.measure(pos_text)) * 0.5f, fm.baseline_in(pos_r.y, pos_r.h), pos_text, theme_.text);
+  rx -= u(3);
+
+  const bool full = voices_full_until_us_ != 0;
+  const char* run_txt = full ? "FULL" : engine_->playing() ? ">RUN" : "STOP";
+  const int run_w = int(u(36));
+  rx -= run_w;
+  const Rect run_r{int(rx), py, run_w, ph};
+  c.fill(run_r, full ? theme_.error : engine_->playing() ? theme_.primary : theme_.surface_highest);
+  c.text(fm, run_r.x + (run_r.w - fm.measure(run_txt)) * 0.5f, fm.baseline_in(run_r.y, run_r.h), run_txt,
+         full ? theme_.text : engine_->playing() ? theme_.background : theme_.text_secondary);
+  transport_rect_ = Rect{run_r.x - int(u(2)), r.y, r.right() - (run_r.x - int(u(2))), r.h};
+
+  // Optional battery readout (left of RUN/STP block when enabled and room permits).
+  const std::string battery = record_light ? std::string() : battery_text();
+  if (!battery.empty()) {
+    const int bolt_h = fm.cap_height(), bolt_w = int(bolt_h * 0.65f + 0.5f);
+    const float bolt = battery_.charging ? bolt_w + u(2) : 0;
+    const float bw_txt = bolt + fm.measure(battery.c_str());
+    const float bx = float(run_r.x) - u(6) - bw_txt;
+    if (bx > float(r2r.right() + int(u(4)))) {
+      const bool low = !battery_.charging && battery_.percent <= kBatteryLow;
+      const Color ink = low ? theme_.warning : battery_.charging ? theme_.success : theme_.text_secondary;
+      const int bbase = fm.baseline_in(py, ph);
+      if (battery_.charging) draw_bolt(c, int(bx), bbase - bolt_h, bolt_w, bolt_h, ink);
+      c.text(fm, bx + bolt, bbase, battery.c_str(), ink);
+    }
   }
 }
 
 void App::draw_hint_bar(Canvas& c) {
   const Rect& r = hint_bar_;
-  c.fill(r, theme_.background);
-  const int pad_y = std::max(2, int(u(2))), pad_x = std::max(4, int(u(6)));
-  const Rect dock{r.x + pad_x, r.y + pad_y, r.w - 2 * pad_x, r.h - 2 * pad_y};
-  c.fill_rounded(dock, dock.h * 0.5f, theme_.surface_highest);
-  const Font& fb = Font::get(FontFace::CondensedBold, u(kHintText));
-  const Font& fs = Font::get(FontFace::CondensedSemiBold, u(kHintText));
-  const int base = fs.baseline_in(dock.y, dock.h);
-  const float sp = u(0.4f);
+  const bool shift = input_.held(kR) && !input_.held(kSelect) && !input_.held(kMenu) &&
+                     !startup_.open && !name_edit_ && !notice_open() && !inspector_open();
+  const Color dock_bg = shift ? Color::rgb(0x1B1408) : theme_.background;
+  const Color border = shift ? theme_.tertiary : theme_.divider;
+  const Color cap_bg = shift ? theme_.tertiary : theme_.keycap;
+  const Color cap_fg = theme_.background;
+  const Color txt_col = shift ? theme_.tertiary : theme_.hint_text;
+
+  c.fill(r, dock_bg);
+  c.fill(Rect{r.x, r.y, r.w, std::max(1, int(u(shift ? 2 : 1)))}, border);
+  const Font& fb = Font::get(FontFace::CondensedBold, u(kHintText - 1));
+  const Font& fs = Font::get(FontFace::CondensedSemiBold, u(kHintText - 1));
+  const Font& fm = Font::get(FontFace::CondensedBold, u(10));
+  const int base = fs.baseline_in(r.y, r.h);
+  const float sp = u(0.3f);
+
+  // Left BASE / SHIFT mechanical indicator badge
+  const char* mode_lbl = shift ? "SHIFT" : "BASE";
+  const int mw = int(u(shift ? 38 : 32));
+  const Rect mr{r.x + int(u(6)), r.y + int(u(5)), mw, r.h - int(u(10))};
+  c.fill(mr, shift ? theme_.tertiary : theme_.surface_highest);
+  c.text(fm, mr.x + (mr.w - fm.measure(mode_lbl)) * 0.5f, fm.baseline_in(mr.y, mr.h), mode_lbl,
+         shift ? theme_.background : theme_.text_secondary);
 
   std::vector<Hint> hints;
-  if (portable_->quit_pending) {
+  const char* stick_hint = "";
+  if (shift) {
+    if (view_ == View::Arrangement) {
+      hints = {{"B", "undo"}, {"X", "paste"}, {"Start", "play cur"}};
+      stick_hint = "LS:ZOOM RS:FILT";
+    } else if (view_ == View::Session) {
+      hints = {{"B", "undo"}, {"L1", "mute bar"}, {"R2", "now"}, {"Start", "stop"}};
+      stick_hint = "LS:NAV RS:FILT";
+    } else if (view_ == View::PianoRoll) {
+      hints = {{"B", "undo"}, {"X", "paste"}, {"Start", "play cur"}};
+      stick_hint = "LS:ZOOM RS:VEL";
+    } else if (view_ == View::Instrument) {
+      hints = {{"B", "undo"}, {"L/R", "coarse"}};
+      stick_hint = "LS:WAVE ZOOM";
+    } else {
+      hints = {{"B", "undo"}, {"L/R", "coarse"}};
+      stick_hint = "RS:DEL/REV SEND";
+    }
+  } else if (portable_->quit_pending) {
     hints = {{"A", "save and quit"}, {"B", "keep editing"}, {"X", "discard and quit"}};
   } else if (song_render_) {
     hints = {{"B", "cancel WAV"}};
@@ -3739,86 +3801,78 @@ void App::draw_hint_bar(Canvas& c) {
     hints = {{"A", "add clip"}, {"B", "cancel"}, {"X", "snap"}, {"L1+Start", "replay"}};
   } else if (startup_.open && !inspector_open()) {
     hints = {{"L1/R1", "tabs"}, {"A", "open"}, {"Y", startup_.tab == 2 ? "demo/starter" : "duplicate"}, {"X", "actions"}, {"B", "resume"}};
+  } else if (quick_jump_open_) {
+    hints = {{"L/R", "select"}, {"A", "jump"}, {"B", "cancel"}};
+    stick_hint = "REL L2:JUMP";
   } else if (perf_macro_.open) {
-    hints = {{"R2+Y", "exit"}, {"L1", "tap launch"}, {"Start", "scene"}, {"R1+Start", "stop"}};
+    hints = {{"R2+Y", "exit"}, {"L1", "launch"}, {"Start", "scene"}, {"R1+Start", "stop"}};
+    stick_hint = "LS:BEND RS:FILT";
   } else if (performance_open()) {
-    const char* back = view_ == View::Arrangement ? "back to arrange" : "browse";
+    const char* back = view_ == View::Arrangement ? "arrange" : "browse";
     if (performance_.control && inspector_open())
       hints = {{"Up/Down", "axis"}, {"Left/Right", "assign"}, {"B", "back"}};
     else if (performance_.control) {
-      hints = {{"L1+Start", "keep last"}, {"A", "set target"}, {"L1", "tap to launch"}, {"X", "stick map"}};
+      hints = {{"L1+Start", "keep last"}, {"A", "target"}, {"L1", "launch"}, {"X", "stick map"}};
       if (arp_matches_input(performance_.focus)) hints.push_back({"Y", arp_.latch ? "latch off" : "latch on"});
       hints.push_back({"B", "pads"});
       hints.push_back({"L1+Y", back});
     } else
-      hints = {{"R2+Y", "macros"}, {"L1", "tap to launch"}, {"L1+A", "rec arm"}, {"L1+B", "control"}, {"L1+Y", back}};
+      hints = {{"R2+Y", "macros"}, {"L1", "launch"}, {"L1+A", "rec"}, {"L1+B", "ctrl"}, {"L1+Y", back}};
   } else if (input_.held(kSelect)) {
-    // Most important first: the bar drops what doesn't fit (a 640-pixel screen shows about four).
-    hints = {{"Left/Right", "view"}, {"X", "settings"}, {"B", "undo"}, {"A", "redo"}};
-    if (p_.select_start_quits() && p_.can_quit()) hints.insert(hints.begin(), {"Start", "save and exit"});
-    if (view_ == View::Instrument) hints.push_back({"Up/Down", "track"});
+    hints = {{"L/R", "view"}, {"X", "settings"}, {"B", "undo"}, {"A", "redo"}};
+    if (p_.select_start_quits() && p_.can_quit()) hints.insert(hints.begin(), {"Start", "exit"});
+    if (view_ == View::Instrument) hints.push_back({"U/D", "track"});
     if (view_ == View::PianoRoll || view_ == View::Arrangement) {
       hints.push_back({"Y", "copy"});
       hints.push_back({"R", "paste"});
     }
-    if (view_ == View::PianoRoll) hints.push_back({"Up/Down", "notes/lane"});
+    if (view_ == View::PianoRoll) hints.push_back({"U/D", "lane"});
   } else if (input_.held(kMenu)) {
     hints = {{"release", "settings: theme, tempo, save..."}};
     if (p_.can_quit() && !p_.menu_quits()) hints.insert(hints.begin(), {"Start", "save and exit"});
   } else if (music_capture_panel()) {
-    hints = {{"Up/Down", "choose"}, {"A", "action"}, {"B/X", "hide"}, {"Start", "transport"}};
+    hints = {{"U/D", "choose"}, {"A", "action"}, {"B/X", "hide"}, {"Start", "play"}};
   } else if (view_ == View::Mixer && mixer_->insert_open()) {
     hints = mixer_->insert_hints();
   } else if (voices_.track >= 0) {
-    hints = {{"A", "keep"}, {"B", "cancel"}, {"X", "favorite"}};
-    if (!engine_->playing()) hints.push_back({"Y", "note"});
-    hints.push_back({"Left/Right", "sound"});
-    hints.push_back({"Up/Down", "role"});
+    hints = {{"A", "keep"}, {"B", "cancel"}, {"X", "fav"}, {"L/R", "sound"}, {"U/D", "role"}};
   } else if (controls_back_row_ >= 0) {
-    hints = {{"Up/Down", "scroll"}, {"B", "pages"}, {"X", "close"}};
+    hints = {{"U/D", "scroll"}, {"B", "pages"}, {"X", "close"}};
   } else if (inspector_open()) {
-    // Only what this panel's rows can do: a read-only page (Controls, About) just scrolls.
     bool adjusts = false, presses = false;
     for (const InspectorField& field : inspector_fields_) adjusts |= bool(field.adjust), presses |= bool(field.press);
-    hints = {{"Up/Down", adjusts || presses ? "choose" : "scroll"}};
-    if (adjusts) hints.push_back({"Left/Right", "change"});
+    hints = {{"U/D", adjusts || presses ? "choose" : "scroll"}};
+    if (adjusts) hints.push_back({"L/R", "change"});
     if (presses) hints.push_back({"A", "do"});
-    if (adjusts) hints.push_back({"R+", "bigger steps"});
-    if (inspector_tab_count() > 1) hints.push_back({"L1/R1", "menu tabs"});
+    if (adjusts) hints.push_back({"R+", "coarse"});
+    if (inspector_tab_count() > 1) hints.push_back({"L1/R1", "tabs"});
     hints.push_back(inspector_back_ ? Hint{"B", "back"} : Hint{"X/B", "close"});
   } else if (view_ == View::Session && fill_edit_) {
-    hints = {{"A", "new/edit"}, {"X", "arm/length"}, {"B", "Session"}};
+    hints = {{"A", "new/edit"}, {"X", "arm/len"}, {"B", "Session"}};
   } else if (view_ == View::Session && song_open_) {
-    hints = {{"Start", song_busy() ? "stop song" : "play song"}, {"X", "actions"}, {"B", "session"}};
+    hints = {{"Start", song_busy() ? "stop" : "play"}, {"X", "actions"}, {"B", "session"}};
   } else if (view_ == View::Session) {
-    if (input_.held(kR)) {
-      hints = {{"L1", "mute next bar"}, {"Start", "stop transport"}, {"R2", "launch now"}};
-    } else {
-      hints = {{"A", "new / edit clip"}, {"L1", "tap to launch"}, {"R2+Y", "macros"}, {"L1+Y", "play pads"}, {"X", "cell menu"},
-               {"Start", "launch row"}, {"L2/R2", "pages"}};
-    }
+    hints = {{"A", "edit"}, {"L1", "launch"}, {"R2+Y", "macro"}, {"L1+Y", "pads"}, {"X", "menu"}};
+    stick_hint = "LS:NAV R1+B:UNDO";
   } else if (session_locked() && view_ != View::Instrument) {
-    hints = {{"Start", "stop all"}, {"Sel+X", "settings"}, {"Sel+Left/Right", "view"}};
-    if (view_ == View::Arrangement) hints.insert(hints.begin(), {"L1+Y", "play pads"});
+    hints = {{"Start", "stop"}, {"Sel+X", "menu"}, {"Sel+L/R", "view"}};
+    if (view_ == View::Arrangement) hints.insert(hints.begin(), {"L1+Y", "pads"});
     if (view_ == View::Mixer) {
       hints.insert(hints.begin(), {"X", "insert"});
       hints.insert(hints.begin(), {"L1+X", "groups"});
-      hints.insert(hints.begin(), {"L1+Y", "capture"});
     }
   } else {
     hints = view_ == View::Arrangement ? arrangement_->hints()
             : view_ == View::PianoRoll ? roll_->hints()
             : view_ == View::Instrument ? instrument_->hints()
                                         : mixer_->hints();
-    // With no button held, say where the settings are, second so that small screens show it too:
-    // the panel is where to find everything else.
-    if (!input_.any_held()) hints.insert(hints.begin() + std::min<size_t>(1, hints.size()), {"Sel+X", "settings"});
-    if (session_prototype_ && view_ == View::Arrangement) hints.push_back({"L1+Y", "play pads"});
+    if (view_ == View::Arrangement) stick_hint = "LS:PAN R1+LS:ZM";
+    else if (view_ == View::PianoRoll) stick_hint = "RS:VEL/GATE";
+    else if (view_ == View::Instrument) stick_hint = "RS:CUT/TMB";
+    else stick_hint = "RS:LVL/PAN";
   }
-  // A message takes the right end; hints fill from the left, most important first, and stop
-  // before they would run into it or off the screen. Each hint is its buttons as a keycap, then
-  // what they do.
-  float limit = r.right() - u(14);
+
+  float limit = r.right() - u(8);
   std::string loading_name;
   int done = 0, total = 0;
   std::string shown = message_;
@@ -3827,20 +3881,298 @@ void App::draw_hint_bar(Canvas& c) {
   if (!shown.empty()) {
     const std::string m = caps(shown);
     const float w = fs.measure(m.c_str(), sp);
-    const Rect mp{int(limit - w - u(14)), r.y + int(u(5)), int(w + u(14)), r.h - int(u(10))};
-    c.fill_rounded(mp, mp.h * 0.5f, theme_.primary_container);
-    c.text(fs, mp.x + u(7), base, m.c_str(), theme_.on_primary_container, sp);
-    limit = float(mp.x) - u(12);
+    const Rect mp{int(limit - w - u(12)), r.y + int(u(5)), int(w + u(12)), r.h - int(u(10))};
+    c.fill(mp, shift ? theme_.tertiary : theme_.primary);
+    c.text(fs, mp.x + u(6), base, m.c_str(), theme_.background, sp);
+    limit = float(mp.x) - u(10);
+  } else if (stick_hint[0]) {
+    const float w = fm.measure(stick_hint);
+    const Rect hp{int(limit - w - u(10)), r.y + int(u(5)), int(w + u(10)), r.h - int(u(10))};
+    c.fill(hp, shift ? theme_.tertiary_container : theme_.surface_high);
+    c.stroke_rect(hp, 1, shift ? theme_.tertiary : theme_.divider);
+    c.text(fm, hp.x + u(5), fm.baseline_in(hp.y, hp.h), stick_hint, shift ? theme_.tertiary : theme_.secondary);
+    limit = float(hp.x) - u(8);
   }
-  float x = r.x + u(14);
+
+  float x = float(mr.right() + int(u(8)));
   const int cap_y = r.y + int(u(6)), cap_h = r.h - int(u(12));
   for (const Hint& h : hints) {
     const std::string keys = caps(h.keys), action = caps(h.action);
     const int kw = keycap_width(fb, keys.c_str(), u(1));
-    const float w = kw + u(5) + fs.measure(action.c_str(), sp);
+    const float w = kw + u(4) + fs.measure(action.c_str(), sp);
     if (x + w > limit) break;
-    draw_keycap(c, fb, int(x), cap_y, cap_h, keys.c_str(), theme_.keycap, theme_.keycap_text, false, u(1));
-    x = c.text(fs, x + kw + u(5), base, action.c_str(), theme_.hint_text, sp) + u(11);
+    c.fill(Rect{int(x), cap_y, kw, cap_h}, cap_bg);
+    c.text(fb, x + (kw - fb.measure(keys.c_str())) * 0.5f, fb.baseline_in(cap_y, cap_h), keys.c_str(), cap_fg);
+    x = c.text(fs, x + kw + u(4), base, action.c_str(), txt_col, sp) + u(9);
+  }
+}
+
+namespace {
+float shape_hall_axis(float raw) {
+  constexpr float kDz = 0.18f;
+  const float mag = std::fabs(raw);
+  if (mag < kDz) return 0.0f;
+  const float norm = std::min(1.0f, (mag - kDz) / (1.0f - kDz));
+  return std::copysign(std::pow(norm, 1.6f), raw);
+}
+}  // namespace
+
+Rect App::hud_rect() const {
+  const int hw = int(u(148)), hh = int(u(56));
+  return Rect{content_.right() - hw - int(u(8)), content_.bottom() - hh - int(u(8)), hw, hh};
+}
+
+void App::set_hud(bool is_left, float x, float y, const char* title,
+                  std::string x_lbl, std::string x_val,
+                  std::string y_lbl, std::string y_val, Color accent, uint64_t now) {
+  hud_.is_left = is_left;
+  hud_.x = x;
+  hud_.y = y;
+  hud_.title = title;
+  hud_.x_lbl = std::move(x_lbl);
+  hud_.x_val = std::move(x_val);
+  hud_.y_lbl = std::move(y_lbl);
+  hud_.y_val = std::move(y_val);
+  hud_.accent = accent;
+  hud_.until_us = now + 500000;
+  hud_was_visible_ = true;
+  invalidate(hud_rect());
+}
+
+bool App::handle_quick_jump(const InputState& state, uint64_t now) {
+  if (!l2_tracking_ && !quick_jump_open_) return false;
+  if (state.input_discontinuity || state.quit_requested || !session_prototype_) {
+    l2_tracking_ = false;
+    quick_jump_open_ = false;
+    invalidate_all();
+    return false;
+  }
+  const bool l2_down = (state.held & kL2) != 0;
+  if (l2_tracking_ && !quick_jump_open_) {
+    if (!l2_down) {
+      l2_tracking_ = false;
+      step_view(-1);  // short tap < 220ms: previous tab
+      return true;
+    }
+    if (now >= l2_down_us_ + 220000) {
+      quick_jump_open_ = true;
+      quick_jump_idx_ = view_ == View::Arrangement ? 0 : view_ == View::Session ? 1 :
+                        view_ == View::PianoRoll ? 2 : view_ == View::Instrument ? 3 : 4;
+      invalidate_all();
+      return true;
+    }
+    return false;
+  }
+  // Quick-Jump strip is open
+  if (input_.pressed(kLeft) || input_.pressed(kRight)) {
+    quick_jump_idx_ = (quick_jump_idx_ + (input_.pressed(kRight) ? 1 : 4)) % 5;
+    invalidate(content_);
+    return true;
+  }
+  if (state.stick_source && (state.stick_axis_mask & (1u << kStickLX))) {
+    const float lx = shape_hall_axis(state.stick_axes[kStickLX]);
+    if (std::fabs(lx) > 0.25f && now >= quick_jump_ls_cd_us_) {
+      quick_jump_idx_ = (quick_jump_idx_ + (lx > 0 ? 1 : 4)) % 5;
+      quick_jump_ls_cd_us_ = now + 160000;
+      invalidate(content_);
+    }
+  }
+  if (input_.pressed(kB)) {
+    quick_jump_open_ = false;
+    l2_tracking_ = false;
+    input_.wait_for_neutral();
+    invalidate_all();
+    return true;
+  }
+  if (input_.pressed(kA) || !l2_down) {
+    const int target = quick_jump_idx_;
+    quick_jump_open_ = false;
+    l2_tracking_ = false;
+    static constexpr View kOrder[5] = {View::Arrangement, View::Session, View::PianoRoll, View::Instrument, View::Mixer};
+    show(kOrder[std::clamp(target, 0, 4)]);
+    input_.wait_for_neutral();
+    invalidate_all();
+    return true;
+  }
+  return true;
+}
+
+void App::update_dual_sticks(const InputState& state, uint64_t now, bool eligible) {
+  if (hud_was_visible_ && now >= hud_.until_us) {
+    hud_was_visible_ = false;
+    invalidate(hud_rect());
+  }
+  const float dt = stick_last_us_ && now >= stick_last_us_
+      ? std::min(0.05f, float(now - stick_last_us_) / 1000000.0f) : (1.0f / 60.0f);
+  stick_last_us_ = now;
+  if (!eligible) {
+    if (stick_gesture_open_) { history_.end_gesture(); stick_gesture_open_ = false; }
+    return;
+  }
+  const bool shift = input_.held(kR);
+  // L3 click: Reset Zoom / Follow Live Scene
+  if (input_.pressed(kL3)) {
+    if (view_ == View::Arrangement) {
+      arrangement_->reset_zoom();
+      set_hud(true, 0, 0, "L3 / ZOOM RESET", "BAR", "1.0x", "ROW", "1.0x", theme_.primary, now);
+    } else if (view_ == View::PianoRoll) {
+      roll_->reset_zoom();
+      set_hud(true, 0, 0, "L3 / ZOOM RESET", "STEP", "1.0x", "ROW", "1.0x", theme_.primary, now);
+    } else if (view_ == View::Instrument) {
+      instrument_->reset_waveform_zoom();
+      set_hud(true, 0, 0, "L3 / WAVE RESET", "ZOOM", "1.0x", "VIEW", "FULL", theme_.primary, now);
+    }
+    return;
+  }
+  // R3 click: Reset focused value
+  if (input_.pressed(kR3)) {
+    if (view_ == View::PianoRoll) {
+      int v = 0, g = 0;
+      if (roll_->sculpt_note_stick(0, 0, true, v, g))
+        set_hud(false, 0, 0, "R3 / NOTE RESET", "GATE", std::to_string(g) + "/16", "VEL", std::to_string(v), theme_.secondary, now);
+    } else if (view_ == View::Instrument) {
+      std::string xl, xv, yl, yv;
+      if (instrument_->sculpt_stick(0, 0, true, xl, xv, yl, yv))
+        set_hud(false, 0, 0, "R3 / PARAM RESET", xl, xv, yl, yv, theme_.secondary, now);
+    } else if (view_ == View::Mixer) {
+      std::string xl, xv, yl, yv;
+      if (mixer_->sculpt_stick(0, 0, false, true, xl, xv, yl, yv))
+        set_hud(false, 0, 0, "R3 / STRIP RESET", xl, xv, yl, yv, theme_.secondary, now);
+    }
+    return;
+  }
+
+  if (!state.stick_source) {
+    if (stick_gesture_open_) { history_.end_gesture(); stick_gesture_open_ = false; }
+    return;
+  }
+  const auto read_ax = [&](StickAxis a) {
+    if (!(state.stick_axis_mask & (1u << a)) || !std::isfinite(state.stick_axes[a])) return 0.0f;
+    return shape_hall_axis(state.stick_axes[a]);
+  };
+  const float lx = read_ax(kStickLX), ly = read_ax(kStickLY);
+  const float rx = read_ax(kStickRX), ry = read_ax(kStickRY);
+  const bool ls_active = std::fabs(lx) > 0.0f || std::fabs(ly) > 0.0f;
+  const bool rs_active = std::fabs(rx) > 0.0f || std::fabs(ry) > 0.0f;
+
+  if (ls_active) {
+    char b1[20], b2[20];
+    if (view_ == View::Arrangement) {
+      if (shift) {
+        arrangement_->zoom_by(lx * dt * 1.45f, ly * dt * 1.45f);
+        std::snprintf(b1, sizeof b1, "%.2fx", arrangement_->bar_zoom());
+        std::snprintf(b2, sizeof b2, "%.2fx", arrangement_->row_zoom());
+        set_hud(true, lx, ly, "SHIFT+LS / ZOOM", "BAR", b1, "ROW", b2, theme_.tertiary, now);
+      } else {
+        arrangement_->pan_by(lx * dt * 8.0f, ly * dt * 4.0f);
+        std::snprintf(b1, sizeof b1, "B%d", arrangement_->scroll_bar() + 1);
+        std::snprintf(b2, sizeof b2, "T%d", arrangement_->top_track() + 1);
+        set_hud(true, lx, ly, "LS / PAN TIMELINE", "BAR", b1, "TRK", b2, theme_.text, now);
+      }
+    } else if (view_ == View::PianoRoll) {
+      if (shift) {
+        roll_->zoom_by(lx * dt * 1.45f, ly * dt * 1.45f);
+        std::snprintf(b1, sizeof b1, "%.2fx", roll_->step_zoom());
+        std::snprintf(b2, sizeof b2, "%.2fx", roll_->row_zoom());
+        set_hud(true, lx, ly, "SHIFT+LS / ZOOM", "STEP", b1, "ROW", b2, theme_.tertiary, now);
+      } else {
+        roll_->pan_by(lx * dt * 12.0f, ly * dt * 6.0f);
+        set_hud(true, lx, ly, "LS / PAN ROLL", "ROW", std::to_string(roll_->top_row() + 1),
+                "MODE", "ROLL", theme_.text, now);
+      }
+    } else if (view_ == View::Instrument) {
+      if (shift) {
+        instrument_->zoom_waveform(lx * dt * 2.2f);
+        std::snprintf(b1, sizeof b1, "%.1fx", instrument_->wave_zoom());
+        set_hud(true, lx, ly, "SHIFT+LS / ZOOM", "WAVE", b1, "VIEW", "SMP", theme_.tertiary, now);
+      } else if (instrument_->wave_zoom() > 1.02f) {
+        instrument_->pan_waveform(lx * dt * 1.2f);
+        std::snprintf(b1, sizeof b1, "%.1fx", instrument_->wave_zoom());
+        set_hud(true, lx, ly, "LS / PAN WAVE", "ZOOM", b1, "PAN", "ON", theme_.secondary, now);
+      }
+    }
+  }
+
+  if (rs_active) {
+    if (!stick_gesture_open_) {
+      history_.begin_group();
+      stick_gesture_open_ = true;
+    }
+    if (view_ == View::PianoRoll) {
+      int v = 0, g = 0;
+      if (roll_->sculpt_note_stick(rx * dt, ry * dt, false, v, g))
+        set_hud(false, rx, ry, "RS / NOTE SCULPT", "GATE", std::to_string(g) + "/16", "VEL", std::to_string(v), theme_.secondary, now);
+      else
+        set_hud(false, rx, ry, "RS / NO NOTE", "TIP", "PRESS A", "VEL", "---", theme_.text_secondary, now);
+    } else if (view_ == View::Instrument) {
+      std::string xl, xv, yl, yv;
+      if (instrument_->sculpt_stick(rx * dt, ry * dt, false, xl, xv, yl, yv))
+        set_hud(false, rx, ry, "RS / TONE SCULPT", xl, xv, yl, yv, theme_.secondary, now);
+    } else if (view_ == View::Mixer) {
+      std::string xl, xv, yl, yv;
+      if (mixer_->sculpt_stick(rx * dt, ry * dt, shift, false, xl, xv, yl, yv))
+        set_hud(false, rx, ry, shift ? "SHIFT+RS / SENDS" : "RS / MIX STRIP", xl, xv, yl, yv,
+                shift ? theme_.tertiary : theme_.secondary, now);
+    }
+  } else if (stick_gesture_open_) {
+    history_.end_gesture();
+    stick_gesture_open_ = false;
+  }
+}
+
+void App::draw_analog_hud(Canvas& c) {
+  if (!hud_was_visible_) return;
+  const Rect r = hud_rect();
+  c.fill(Rect{r.x - int(u(2)), r.y - int(u(2)), r.w + int(u(4)), r.h + int(u(4))}, theme_.background);
+  c.fill(r, Color::rgb(0x0C0D0B));
+  c.stroke_rect(r, std::max(1, int(u(1))), hud_.accent);
+  // 2D reticle box
+  const int rad = int(u(20));
+  const int cx = r.x + int(u(28)), cy = r.y + int(u(28));
+  c.stroke_rect(Rect{cx - rad, cy - rad, rad * 2, rad * 2}, 1, theme_.outline_var);
+  c.fill(Rect{cx - rad, cy, rad * 2, 1}, theme_.outline_var);
+  c.fill(Rect{cx, cy - rad, 1, rad * 2}, theme_.outline_var);
+  const int dot = std::max(4, int(u(6)));
+  const int dx = cx + int(hud_.x * (rad - 3)), dy = cy + int(hud_.y * (rad - 3));
+  c.fill(Rect{dx - dot / 2, dy - dot / 2, dot, dot}, hud_.accent);
+  // Telemetry readout
+  const Font& fh = Font::get(FontFace::CondensedBold, u(10));
+  const Font& fv = Font::get(FontFace::CondensedBold, u(11));
+  const int tx = r.x + int(u(56));
+  c.text(fh, tx, r.y + int(u(15)), hud_.title.c_str(), hud_.accent);
+  c.text(fh, tx, r.y + int(u(31)), (hud_.x_lbl + ":").c_str(), theme_.text_secondary);
+  c.text(fv, tx + int(u(34)), r.y + int(u(31)), hud_.x_val.c_str(), theme_.text);
+  c.text(fh, tx, r.y + int(u(46)), (hud_.y_lbl + ":").c_str(), theme_.text_secondary);
+  c.text(fv, tx + int(u(34)), r.y + int(u(46)), hud_.y_val.c_str(), theme_.text);
+}
+
+void App::draw_quick_jump(Canvas& c) {
+  if (!quick_jump_open_) return;
+  const int ow = int(u(440)), oh = int(u(92));
+  const int ox = content_.x + (content_.w - ow) / 2;
+  const int oy = content_.y + (content_.h - oh) / 2;
+  c.fill(content_, Color::rgb(0x0A0B09).with_alpha(150));
+  const Rect box{ox, oy, ow, oh};
+  c.fill(box, theme_.background);
+  c.stroke_rect(box, std::max(1, int(u(2))), theme_.text);
+  c.fill(Rect{ox + 1, oy + 1, ow - 2, int(u(22))}, theme_.surface_highest);
+  const Font& fh = Font::get(FontFace::CondensedBold, u(11));
+  const char* title = "L2 QUICK-JUMP // RELEASE L2 TO TELEPORT (L/R SELECT)";
+  c.text(fh, ox + (ow - fh.measure(title)) * 0.5f, fh.baseline_in(oy + 1, int(u(22))), title, theme_.text);
+  static constexpr const char* kNames[5] = {"ARRANGE", "SESSION", "ROLL", "SOUND", "MIX"};
+  const Font& fn = Font::get(FontFace::CondensedBold, u(14));
+  const int bw = int(u(78)), gap = int(u(8)), sx = ox + int(u(10));
+  for (int i = 0; i < 5; ++i) {
+    const bool sel = i == quick_jump_idx_;
+    const Rect br{sx + i * (bw + gap), oy + int(u(32)), bw, int(u(46))};
+    c.fill(br, sel ? theme_.text : theme_.surface_high);
+    c.stroke_rect(br, sel ? 2 : 1, sel ? theme_.text : theme_.divider);
+    c.text(fn, br.x + (br.w - fn.measure(kNames[i])) * 0.5f, fn.baseline_in(br.y, int(u(30))),
+           kNames[i], sel ? theme_.background : theme_.text_secondary);
+    char ttag[8];
+    std::snprintf(ttag, sizeof ttag, "T%d", i + 1);
+    c.text(fh, br.x + (br.w - fh.measure(ttag)) * 0.5f, fh.baseline_in(br.y + int(u(26)), int(u(16))),
+           ttag, sel ? theme_.background : theme_.text_secondary);
   }
 }
 

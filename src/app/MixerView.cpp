@@ -876,6 +876,55 @@ void MixerView::set_value(int strip, int row, float v) {
   else app_.history().set_track_param(strip, id, v);
 }
 
+bool MixerView::sculpt_stick(float rx, float ry, bool shift, bool reset, std::string& x_lbl, std::string& x_val,
+                             std::string& y_lbl, std::string& y_val) {
+  strip_ = std::clamp(strip_, 0, strips() - 1);
+  const bool mst = is_master(strip_);
+  auto get_v = [&](int r) -> float {
+    const ParamId id = param_at(strip_, r);
+    if (id == kParamNone) return 0.5f;
+    return mst ? app_.project().mix.get(id) : app_.project().track_param(strip_, id);
+  };
+  auto pct = [](float v) {
+    char b[16];
+    std::snprintf(b, sizeof b, "%d%%", int(std::round(v * 100.0f)));
+    return std::string(b);
+  };
+  if (reset) {
+    if (mst) {
+      set_value(strip_, kLevel, 0.85f);
+      set_value(strip_, kPan, 0.5f);
+      set_value(strip_, kChorus, 0.5f);
+      set_value(strip_, kDelay, 0.5f);
+      x_lbl = "EQ"; x_val = "0dB"; y_lbl = "LVL"; y_val = "85%";
+    } else {
+      set_value(strip_, kLevel, 0.80f);
+      set_value(strip_, kPan, 0.5f);
+      x_lbl = "PAN"; x_val = "C"; y_lbl = "LVL"; y_val = "80%";
+    }
+    stick_x_acc_ = stick_y_acc_ = 0.0f;
+    app_.invalidate(app_.content_rect());
+    return true;
+  }
+  const int row_x = mst ? (shift ? kPan : kChorus) : (shift ? kDelay : kPan);
+  const int row_y = mst ? (shift ? kDelay : kLevel) : (shift ? kReverb : kLevel);
+  const float vx = std::clamp(get_v(row_x) + rx * 0.85f, 0.0f, 1.0f);
+  const float vy = std::clamp(get_v(row_y) - ry * 0.85f, 0.0f, 1.0f);
+  set_value(strip_, row_x, vx);
+  set_value(strip_, row_y, vy);
+  if (mst) {
+    x_lbl = shift ? "LO" : "MID";
+    y_lbl = shift ? "HI" : "LVL";
+  } else {
+    x_lbl = shift ? "DEL" : "PAN";
+    y_lbl = shift ? "REV" : "LVL";
+  }
+  x_val = (!mst && !shift) ? (std::fabs(vx - 0.5f) < 0.04f ? "C" : (vx < 0.5f ? "L" + std::to_string(int((0.5f - vx) * 100)) : "R" + std::to_string(int((vx - 0.5f) * 100)))) : pct(vx);
+  y_val = pct(vy);
+  app_.invalidate(app_.content_rect());
+  return true;
+}
+
 bool MixerView::pointer_routing_button(const Gesture& g) {
   if (g.kind != Gesture::Press || g.button != 1) return false;
   const auto l = layout();

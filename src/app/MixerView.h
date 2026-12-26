@@ -42,6 +42,8 @@ class MixerView {
   bool groups_focused() const { return groups_focused_; }
   int strip() const { return strip_; }
   int row() const { return row_; }
+  bool sculpt_stick(float rx, float ry, bool shift, bool reset, std::string& x_lbl, std::string& x_val,
+                    std::string& y_lbl, std::string& y_val);
   static constexpr int kLevelRow = 0, kPanRow = 1, kMuteRow = 5, kSoloRow = 6;
 
  private:
@@ -104,6 +106,7 @@ class MixerView {
   float comp_shown_ = -1;  // the master compressor's gain reduction as last drawn (dB); -1 off
   bool sliding_ = false, pointer_group_ = false;  // a slider held with the pointer
   float wheel_acc_ = 0;
+  float stick_x_acc_ = 0.0f, stick_y_acc_ = 0.0f;
 };
 
 }  // namespace twill
